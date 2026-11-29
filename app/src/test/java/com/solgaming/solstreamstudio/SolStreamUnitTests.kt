@@ -1836,7 +1836,7 @@ class SolStreamUnitTests {
         assertFalse(banner.contains("⚡ ⚡"))
     }
 
-    // === v1.5.2 AUDIO HARDENING, RESAMPLER CONTINUITY & UPDATE CHECK TESTS ===
+    // === v1.5.2 AUDIO HARDENING, RESAMPLER CONTINUITY & PLAY STORE URL TESTS ===
 
     @Test
     fun micDspSustainedSpeechAndMute_freezeNoiseFloorAgainstDrift() {
@@ -2012,17 +2012,16 @@ class SolStreamUnitTests {
     }
 
     @Test
-    fun aacDrainTransientRetryAndRemoteVersionComparator_behaveCleanly() {
+    fun aacDrainTransientRetryAndPlayStoreUrlBuilder_behaveCleanly() {
         assertTrue(SolDualAudioEngine.shouldRetryTransientAacException(true, true, 0))
         assertTrue(SolDualAudioEngine.shouldRetryTransientAacException(true, true, SolDualAudioEngine.MAX_TRANSIENT_AAC_RETRIES - 1))
         assertFalse(SolDualAudioEngine.shouldRetryTransientAacException(true, true, SolDualAudioEngine.MAX_TRANSIENT_AAC_RETRIES))
         assertFalse(SolDualAudioEngine.shouldRetryTransientAacException(false, true, 0))
         assertFalse(SolDualAudioEngine.shouldRetryTransientAacException(true, false, 0))
 
-        assertTrue(DashboardDialogs.isRemoteVersionNewer("v1.6.0", "1.5.2"))
-        assertTrue(DashboardDialogs.isRemoteVersionNewer("1.10.0", "1.9.9"))
-        assertFalse(DashboardDialogs.isRemoteVersionNewer("v1.6.0", "1.6.0-debug"))
-        assertFalse(DashboardDialogs.isRemoteVersionNewer("1.5.2", "1.6.0"))
+        val (marketUrl, webUrl) = DashboardDialogs.buildPlayStoreListingUrls("com.solgaming.solstreamstudio")
+        assertEquals("market://details?id=com.solgaming.solstreamstudio", marketUrl)
+        assertEquals("https://play.google.com/store/apps/details?id=com.solgaming.solstreamstudio", webUrl)
     }
 
     // === v1.6.0 SOLSHORTS™ STUDIO & POST-CALL BT SCO SETTLE UNIT TESTS ===
@@ -2493,9 +2492,13 @@ class SolStreamUnitTests {
     }
 
     @Test
-    fun remoteVersionComparator_recognizesV161OverV160() {
-        assertTrue(DashboardDialogs.isRemoteVersionNewer("v1.6.1", "1.6.0"))
-        assertFalse(DashboardDialogs.isRemoteVersionNewer("v1.6.1", "1.6.1"))
-        assertFalse(DashboardDialogs.isRemoteVersionNewer("v1.6.0", "1.6.1"))
+    fun playStoreListingUrls_trimAndFallbackCleanlyOnBlankPackage() {
+        val (trimmedMarket, trimmedWeb) = DashboardDialogs.buildPlayStoreListingUrls("  com.solgaming.solstreamstudio  ")
+        assertEquals("market://details?id=com.solgaming.solstreamstudio", trimmedMarket)
+        assertEquals("https://play.google.com/store/apps/details?id=com.solgaming.solstreamstudio", trimmedWeb)
+
+        val (fallbackMarket, fallbackWeb) = DashboardDialogs.buildPlayStoreListingUrls("   ")
+        assertEquals("market://details?id=com.solgaming.solstreamstudio", fallbackMarket)
+        assertEquals("https://play.google.com/store/apps/details?id=com.solgaming.solstreamstudio", fallbackWeb)
     }
 }
