@@ -75,7 +75,7 @@ class MainActivity : AppCompatActivity() {
     private var activeStudioProfileSlot = -1
     private var suppressSeekBarCallback = false
     private var pendingAssetPickSlot: SolSceneAssetStore.AssetSlot = SolSceneAssetStore.AssetSlot.BRB_SCENE
-    private var benchmarkTargetAppName: String = "Glip / Other App"
+    private var benchmarkTargetAppName: String = "Other Streaming App"
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private val micTestBusy = AtomicBoolean(false)
@@ -793,7 +793,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         tvRestrictedHint = TextView(this).apply {
-            text = "Android 13–18 Tip (Sideloaded APK): Tap '3. Tap Accessibility 1st' → Accept disclosure → tap greyed-out SolStream Studio once & OK → then tap '4. Unlock Restricted (⋮)' → tap ⋮ at top-right → 'Allow restricted settings'."
+            text = "Setup Tip: Tap '3. Accessibility Dock' → Accept disclosure → switch SolStream Studio ON for the in-game floating broadcast pill. Use '4. App Info' anytime to review permissions or battery mode."
             setTextColor(Color.parseColor("#FDE68A"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setPadding(0, dp(3), 0, dp(6))
@@ -802,10 +802,10 @@ class MainActivity : AppCompatActivity() {
 
         btnGrantMicNotif = actionButton("1. Grant Mic & Notif", "#101929") { requestRuntimePermissions() }
         btnUnrestrictedBatt = actionButton("2. Battery Unrestricted", "#101929") { openBatteryUnrestricted() }
-        btnTapAccessibilityFirst = actionButton("3. Tap Accessibility 1st", "#101929") {
+        btnTapAccessibilityFirst = actionButton("3. Accessibility Dock", "#101929") {
             showPlayStoreCompliantAccessibilityDisclosure(allowSkipToStream = false)
         }
-        btnUnlockRestricted = actionButton("4. Unlock Restricted (⋮)", "#101929") { openAppInfoForRestrictedSettings() }
+        btnUnlockRestricted = actionButton("4. App Info (Battery/Perms)", "#101929") { openAppInfoForSetup() }
 
         boxPreflightButtonsContainer.addView(buttonRow(btnGrantMicNotif, btnUnrestrictedBatt))
         boxPreflightButtonsContainer.addView(buttonRow(btnTapAccessibilityFirst, btnUnlockRestricted))
@@ -1258,9 +1258,9 @@ class MainActivity : AppCompatActivity() {
         btnHudTelemetryCorner = actionButton("", "#13284A") { cycleHudTelemetryCorner() }
         boxSceneProDrawer.addView(buttonRow(btnHudTelemetryToggle, btnHudTelemetryCorner))
 
-        boxSceneProDrawer.addView(labelText("Corner QR Code Overlay (Offline UPI / YouTube / Discord — Max 200 Chars):"))
+        boxSceneProDrawer.addView(labelText("Corner QR Code Overlay (Offline YouTube / Discord / Creator Link — Max 200 Chars):"))
         etQrOverlayText = styledEditText(settings.qrOverlayText, isPassword = false).apply {
-            hint = "upi://pay?pa=name@upi&pn=Sol  or  https://youtube.com/@Sol_CODM"
+            hint = "https://youtube.com/@Sol_CODM  or  Discord / Creator Link"
         }
         btnQrOverlayToggle = actionButton("", "#101929") { toggleQrOverlayFromDashboard() }
         btnQrOverlayCorner = actionButton("", "#13284A") { cycleQrOverlayCorner() }
@@ -1579,9 +1579,7 @@ class MainActivity : AppCompatActivity() {
             buttonRow(
                 btnGlipBench,
                 actionButton("Refresh Mics / HW Scan", "#152338") { refreshHardwareAndMicsAsync() },
-                actionButton("Check GitHub Update", "#152338") {
-                    DashboardDialogs.checkGitHubReleaseUpdate(this, appVersionName)
-                }
+                actionButton("Check Play Store Update", "#152338") { openPlayStoreUpdatePage() }
             )
         )
         cardLaunch.addView(
@@ -2539,7 +2537,7 @@ class MainActivity : AppCompatActivity() {
             if (rawText.isEmpty()) {
                 Toast.makeText(
                     this,
-                    "Enter a UPI, YouTube, or Discord link in the QR box first!",
+                    "Enter a YouTube, Discord, or creator link in the QR box first!",
                     Toast.LENGTH_LONG
                 ).show()
                 return
@@ -3215,6 +3213,24 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun openPlayStoreUpdatePage() {
+        val marketUri = Uri.parse("market://details?id=$packageName")
+        val webUri = Uri.parse("https://play.google.com/store/apps/details?id=$packageName")
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, marketUri))
+        } catch (_: Exception) {
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW, webUri))
+            } catch (_: Exception) {
+                Toast.makeText(
+                    this,
+                    "Could not open Google Play Store on this device.",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
     private fun openDeveloperYouTubeChannel() {
         Toast.makeText(
             this,
@@ -3237,7 +3253,7 @@ class MainActivity : AppCompatActivity() {
             activity = this,
             allowSkipToStream = allowSkipToStream,
             onAcceptOpenSettings = { openAccessibilitySettingsDirect() },
-            onOpenAppInfoRestricted = { openAppInfoForRestrictedSettings() },
+            onOpenAppInfoRestricted = { openAppInfoForSetup() },
             onSkipToStream = { requestScreenCaptureAndGoLive() }
         )
     }
@@ -3247,7 +3263,7 @@ class MainActivity : AppCompatActivity() {
             if (!isAccessibilityServiceEnabled()) {
                 Toast.makeText(
                     this,
-                    "Installed apps -> SolStream Studio -> if greyed out, tap it once & press OK so Unlock Restricted appears in Step 4!",
+                    "Installed apps -> SolStream Studio -> switch ON to enable the floating broadcast dock.",
                     Toast.LENGTH_LONG
                 ).show()
             }
@@ -3276,10 +3292,10 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun openAppInfoForRestrictedSettings() {
+    private fun openAppInfoForSetup() {
         Toast.makeText(
             this,
-            "Tap ⋮ at top-right (or scroll to bottom of App Info on Xiaomi/POCO/Vivo) -> tap 'Allow restricted settings'!",
+            "Opening App Info — check Battery (Unrestricted) and Permissions here.",
             Toast.LENGTH_LONG
         ).show()
         openAppInfoSettings()
@@ -3469,9 +3485,9 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        val apps = arrayOf("Glip", "PRISM Live Studio", "Streamlabs", "Zero Lag", "Turnip / Other App")
+        val apps = arrayOf("Other Streaming App", "Built-in Screen Recorder", "External Recording App")
         AlertDialog.Builder(this)
-            .setTitle("Benchmark Another Streaming App")
+            .setTitle("Benchmark Another Broadcast / Recording App")
             .setItems(apps) { _, which ->
                 benchmarkTargetAppName = apps[which]
                 DiagnosticsLogger.log("BENCH_TARGET", "Selected $benchmarkTargetAppName for passive thermal/RAM comparison.")
