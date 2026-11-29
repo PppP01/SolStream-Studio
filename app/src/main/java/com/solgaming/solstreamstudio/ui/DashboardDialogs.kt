@@ -1131,7 +1131,7 @@ object DashboardDialogs {
             setTextColor(Color.parseColor("#F8FAFC"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             background = roundedDrawable(context, bgHex, "#00E5FF")
-            setPadding(dp(context, 10), dp(7), dp(context, 10), dp(7))
+            setPadding(dp(context, 10), dp(context, 7), dp(context, 10), dp(context, 7))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
