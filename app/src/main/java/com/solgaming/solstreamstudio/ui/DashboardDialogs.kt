@@ -13,14 +13,12 @@ import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.Intent
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.net.Uri
 import android.os.Build
 import android.os.PersistableBundle
 import android.util.TypedValue
@@ -38,7 +36,6 @@ import com.solgaming.solstreamstudio.SolStreamService
 import com.solgaming.solstreamstudio.SolVideoPipeline
 import com.solgaming.solstreamstudio.StreamSettings
 import com.solgaming.solstreamstudio.recorder.SolHudAndQrRenderer
-import org.json.JSONObject
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -56,15 +53,19 @@ import kotlin.math.roundToInt
 /**
 - Modular dashboard dialogs, visual user guide cards, YouTube Shorts 9:16 Safe-Zone Previewer,
 - Accessibility prominent disclosure, Session Reports / Saved Clips viewers,
-- 5-Metric Network Analyzer, and GitHub Update Checker.
+- and 5-Metric Network Analyzer.
  */
 object DashboardDialogs {
 
     private val netTestBusy = AtomicBoolean(false)
-    private val updateCheckBusy = AtomicBoolean(false)
 
     val isNetworkTestRunning: Boolean
         get() = netTestBusy.get()
+
+    internal fun buildPlayStoreListingUrls(packageName: String): Pair<String, String> {
+        val cleanPkg = packageName.trim().ifBlank { "com.solgaming.solstreamstudio" }
+        return "market://details?id=$cleanPkg" to "https://play.google.com/store/apps/details?id=$cleanPkg"
+    }
 
     fun copyPlainTextToClipboard(context: Context, label: String, text: String) {
         try {
@@ -118,6 +119,7 @@ object DashboardDialogs {
 
         val framing = settings.framingMode.uppercase(Locale.US)
         val zoomPct = settings.smartZoomPercent.coerceIn(100, 250)
+        val targetShortSidePx = min(settings.width, settings.height).coerceAtLeast(360)
         val sideCropPct = when {
             framing == "FILL" -> (((1.0f - (dstAspect / srcAspect)) * 50.0f).coerceIn(0f, 45f))
             framing == "SMART" && zoomPct > 100 -> (((1.0f - (100.0f / zoomPct.toFloat())) * 50.0f).coerceIn(0f, 40f))
@@ -128,7 +130,8 @@ object DashboardDialogs {
             rawH = panelShort,
             framingMode = framing,
             smartZoomPercent = zoomPct,
-            coolerEnabled = settings.shortsCaptureCooler
+            coolerEnabled = settings.shortsCaptureCooler,
+            outShortSidePx = targetShortSidePx
         )
         val rawPx = panelLong.toLong() * panelShort.toLong()
         val capPx = capW.toLong() * capH.toLong()
@@ -159,10 +162,15 @@ object DashboardDialogs {
             settings.minimapShieldEnabled,
             settings.minimapShieldCorner
         )
-        val coolerLine = if (settings.shortsCaptureCooler && bandwidthSavedPct > 0) {
-            "Capture Cooler: ON (${capW}×${capH} • -${bandwidthSavedPct}% capture bandwidth)"
-        } else {
-            "Capture Cooler: OFF (Full ${panelLong}×${panelShort} panel capture)"
+        val coolerLine = when {
+            !settings.shortsCaptureCooler ->
+                "Capture Cooler: OFF (Full ${panelLong}×${panelShort} panel capture)"
+            targetShortSidePx > 1080 ->
+                "Capture Cooler: ON (Auto-Bypassed >1080p • Full ${panelLong}×${panelShort} capture)"
+            bandwidthSavedPct > 0 ->
+                "Capture Cooler: ON (${capW}×${capH} • -${bandwidthSavedPct}% capture bandwidth)"
+            else ->
+                "Capture Cooler: ON (${capW}×${capH} • Panel already within cooler cap)"
         }
         val loupeLine = "Loupes: Score(55%)=${settings.shortsScoreLoupe} • Minimap(38%)=" +
             if (mapSuppressed) "${settings.shortsMinimapLoupe} (Paused by Blur Shield)" else settings.shortsMinimapLoupe
@@ -398,7 +406,7 @@ object DashboardDialogs {
                 }
             }
 
-            // 4. Active Pro Overlays (Exact Safe-Stack Rects when Shorts Pro Header ON; exact corners when OFF)
+            // 4. Active Pro Overlays (Exact Safe-Stack Rects when Shorts Pro Header ON; exact SolVideoPipeline corners when OFF)
             if (settings.shortsHeaderLayout) {
                 topLayout.hudRect?.let { drawNdcOverlayBadge(canvas, w, h, it, "HUD") }
                 topLayout.pngTuberRect?.let { drawNdcOverlayBadge(canvas, w, h, it, "AVATAR") }
@@ -412,12 +420,13 @@ object DashboardDialogs {
                         1080,
                         1920,
                         settings.hudTelemetryCorner,
-                        0.052f,
-                        0.46f
+                        0.042f,
+                        0.52f
                     )
                     drawNdcOverlayBadge(canvas, w, h, mvpToNdcRect(tmpMvp), "HUD")
                 }
                 if (settings.pngTuberEnabled) {
+                    val avSizeFrac = (settings.pngTuberSizePercent.coerceIn(12, 30) / 100.0f) * 0.78f
                     SolHudAndQrRenderer.computeCornerQuadMvp(
                         tmpMvp,
                         512,
@@ -425,8 +434,8 @@ object DashboardDialogs {
                         1080,
                         1920,
                         settings.pngTuberCorner,
-                        0.135f,
-                        0.26f
+                        avSizeFrac,
+                        0.34f
                     )
                     drawNdcOverlayBadge(canvas, w, h, mvpToNdcRect(tmpMvp), "AVATAR")
                 }
@@ -438,8 +447,8 @@ object DashboardDialogs {
                         1080,
                         1920,
                         settings.qrOverlayCorner,
-                        0.115f,
-                        0.22f
+                        0.13f,
+                        0.24f
                     )
                     drawNdcOverlayBadge(canvas, w, h, mvpToNdcRect(tmpMvp), "QR")
                 }
@@ -509,8 +518,7 @@ object DashboardDialogs {
             mfr.contains("xiaomi") || mfr.contains("redmi") || mfr.contains("poco") ->
                 "★ YOUR DEVICE: XIAOMI / POCO / REDMI (${Build.MODEL})\n" +
                     "1. App Info → Battery Saver → No restrictions.\n" +
-                    "2. Enable Autostart and Lock SolStream Studio in Recents.\n" +
-                    "3. Sideloaded APK Unlock: Scroll to bottom of App Info → 'Allow restricted settings'."
+                    "2. Enable Autostart and Lock SolStream Studio in Recents."
             mfr.contains("vivo") || mfr.contains("iqoo") ->
                 "★ YOUR DEVICE: VIVO / iQOO (${Build.MODEL})\n" +
                     "1. Enable High Background Power Consumption & lock SolStream in Recents.\n" +
@@ -578,9 +586,9 @@ object DashboardDialogs {
                 context = activity,
                 badgeText = "CARD 4 • SOLSHORTS™ STUDIO, PRO OVERLAYS & PILL",
                 titleText = "9:16 Tactical Loupes, Safe-Zone Anchor, SolHUD™ & Thumbnails",
-                bodyContent = "• SolShorts™ Studio (Opt-In, Zero Locks/Caps): Keep 135–150% zoomed gameplay big while docking zero-copy Score+Killfeed (55%) & tight-cropped Minimap (38%) Loupes strictly below YouTube's 15% top bar. Use the 1-tap Loupes: ON/OFF button in the Floating Pill to hide both Loupes in lobbies without losing your chosen crops.\n" +
+                bodyContent = "• SolShorts™ Studio (Opt-In, Zero Locks/Caps): Keep 135–150% zoomed gameplay big while docking zero-copy Score+Killfeed (55%) & tight-cropped Minimap (38%) Loupes strictly below YouTube's 15% top bar. Use the 1-tap Loupes: ON/HIDE button in the Floating Pill to hide both Loupes in lobbies without losing your chosen crops.\n" +
                     "• Floating Pill: Double-tap or hold the compact pill to open 3 tabs (Audio, Video, Bitrate/Net) with separate App CPU % and Android Thermal Pressure % telemetry. Tap 📸 Shot in Video tab to save a clean pill-free 1080p YouTube thumbnail to Pictures/SolStream/.\n" +
-                    "• Pro Overlays (Opt-In, 0 MB VRAM When OFF): Turn on SolHUD™ (smoothed live FPS • °C • Mbps visible even in Single-App Capture), offline Corner QR (UPI / YouTube / Discord), or zero-camera 2-PNG PNGTuber Avatar — Shorts Pro Header auto-stacks all three cleanly with zero overlap.\n" +
+                    "• Pro Overlays (Opt-In, 0 MB VRAM When OFF): Turn on SolHUD™ (smoothed live FPS • °C • Mbps visible even in Single-App Capture), offline Corner QR (YouTube / Discord / Creator Links), or zero-camera 2-PNG PNGTuber Avatar — Shorts Pro Header auto-stacks all three cleanly with zero overlap.\n" +
                     "• Safe Notification Shade: Exactly 3 quick actions (Mute Mic, Scene/BRB, ★ Clip) — Stop is safely locked inside the app & Floating Pill with 2-tap confirm.",
                 accentHex = "#38BDF8"
             )
@@ -591,11 +599,11 @@ object DashboardDialogs {
                 context = activity,
                 badgeText = "CARD 5 • PRIVACY POLICY & OPEN-SOURCE LICENSES",
                 titleText = "Data Safety, Accessibility & Credits",
-                bodyContent = "• Zero Developer Data Collection: All video/audio processing runs locally on-device and streams solely to your configured RTMP/RTMPS ingest. Zero developer servers, zero analytics, zero ads. Voluntary Cloudflare speed tests and GitHub update checks send standard network request metadata (IP/HTTP headers) directly to those services.\n" +
+                bodyContent = "• Zero Developer Data Collection: All video/audio processing runs locally on-device and streams solely to your configured RTMP/RTMPS ingest. Zero developer servers, zero analytics, zero ads. Voluntary Cloudflare speed tests send standard network request metadata (IP/HTTP headers) directly to Cloudflare; tapping Check Play Store Update opens the official Google Play Store listing.\n" +
                     "• Hardware Keystore: Stream keys are encrypted via Android Keystore (AES-256-GCM) and auto-redacted ([REDACTED_KEY]) from logs.\n" +
                     "• AccessibilityService Policy: Used optionally solely to display the assistive floating broadcast control dock over full-screen games (microphone capture uses Android's standard RECORD_AUDIO permission). Strictly sets isAccessibilityTool=\"false\", canRetrieveWindowContent=\"false\", canPerformGestures=\"false\", and subscribes to zero accessibility events — cannot read screen text or passwords.\n\n" +
                     "Open-Source Credits:\n" +
-                    "1. RootEncoder (Pedro Sánchez / pedroSG94) — Apache-2.0\n" +
+                    "1. RootEncoder 2.8.2 (Pedro Sánchez / pedroSG94) — Apache-2.0\n" +
                     "2. Xiph RNNoise v0.1.1 (Xiph.Org & Jean-Marc Valin) — BSD 3-Clause\n" +
                     "3. AndroidX (Core, AppCompat, ExifInterface), Material & Kotlin Coroutines — Apache-2.0",
                 accentHex = "#64748B"
@@ -627,8 +635,7 @@ object DashboardDialogs {
             "Privacy & Security Guarantee:\n" +
             "• SolStream Studio declares isAccessibilityTool=\"false\", canRetrieveWindowContent=\"false\", and canPerformGestures=\"false\", and subscribes to zero accessibility events.\n" +
             "• It CANNOT inspect, read, or collect screen text, passwords, messages, or personal data, and CANNOT perform automated taps or gestures.\n" +
-            "• Zero audio, video, or personal data is ever sent to developer servers; all streams go directly to your own configured RTMP/RTMPS server.\n\n" +
-            "Sideloaded APK Note (Android 13–18): If SolStream Studio is greyed out in Accessibility, tap it once -> tap 'Step 4: App Info (⋮)' -> tap ⋮ at top-right -> 'Allow restricted settings'."
+            "• Zero audio, video, or personal data is ever sent to developer servers; all streams go directly to your own configured RTMP/RTMPS server."
 
         val builder = AlertDialog.Builder(activity)
             .setTitle("Assistive Floating Broadcast Dock Disclosure")
@@ -636,7 +643,7 @@ object DashboardDialogs {
             .setPositiveButton("Accept & Open Settings") { _, _ ->
                 onAcceptOpenSettings()
             }
-            .setNeutralButton("Step 4: App Info (⋮)") { _, _ ->
+            .setNeutralButton("App Info (Battery/Perms)") { _, _ ->
                 onOpenAppInfoRestricted()
             }
 
@@ -664,7 +671,6 @@ object DashboardDialogs {
                     "• Game Booster: Plug in your 25W+ PPS charger BEFORE opening your game and enable 'Pause USB PD charging when gaming' for cooler sessions."
             mfr.contains("xiaomi") || mfr.contains("redmi") || mfr.contains("poco") ->
                 "★ DETECTED PHONE: XIAOMI / REDMI / POCO (HyperOS / MIUI)\n" +
-                    "• Unlocking Restricted Settings: Open App Info → scroll to the VERY BOTTOM → tap 'Allow restricted settings'.\n" +
                     "• Background Lock: Set Battery Saver to 'No restrictions', enable Autostart, and lock SolStream Studio in Recents."
             mfr.contains("vivo") || mfr.contains("iqoo") ->
                 "★ DETECTED PHONE: VIVO / iQOO (FuntouchOS / OriginOS)\n" +
@@ -682,11 +688,8 @@ object DashboardDialogs {
         val msg = "$detectedBrandTip\n\n" +
             "1. LONG-STREAM BATTERY PROTECTION (Zero Extra Permissions):\n" +
             "• Tap 'Battery / App Info' below → Battery → select 'Unrestricted'.\n\n" +
-            "2. ENABLE ACCESSIBILITY DOCK (Play Store & Sideloaded APK):\n" +
-            "• Play Store install: Tap 'Step 3: Accessibility' and switch SolStream Studio ON in 1 tap.\n" +
-            "• Sideloaded GitHub APK (Android 13–18):\n" +
-            "  a) Tap 'Step 3: Accessibility' → Installed apps → tap greyed-out SolStream Studio once & press OK.\n" +
-            "  b) Tap 'Step 4: App Info (⋮)' → tap ⋮ at top-right → 'Allow restricted settings', then switch ON.\n\n" +
+            "2. ENABLE ASSISTIVE FLOATING BROADCAST DOCK:\n" +
+            "• Tap 'Step 3: Accessibility' below → Accept disclosure → switch SolStream Studio ON in 1 tap to display the floating in-game control pill.\n\n" +
             "3. EARPHONES, WIRED & USB-C MICS (SolLuxe™ 3.0 Pure 4×3 Matrix):\n" +
             "• Bluetooth Earphones stay in 100% HD Stereo (A2DP) for footsteps while SolStream captures your phone's 48 kHz studio mic.\n" +
             "• Plugging in a Wired 3.5mm or USB-C mic auto-switches from Far-Field to Close-Talk tuning and forces hardware Speaker AEC OFF."
@@ -1078,126 +1081,6 @@ object DashboardDialogs {
         }, "SolNetProbe").start()
     }
 
-    internal fun isRemoteVersionNewer(remoteRaw: String, localRaw: String): Boolean {
-        val rParts = remoteRaw.trim().removePrefix("v").substringBefore('-').split('.').map { it.toIntOrNull() ?: 0 }
-        val lParts = localRaw.trim().removePrefix("v").substringBefore('-').split('.').map { it.toIntOrNull() ?: 0 }
-        val count = max(rParts.size, lParts.size)
-        for (i in 0 until count) {
-            val rv = rParts.getOrElse(i) { 0 }
-            val lv = lParts.getOrElse(i) { 0 }
-            if (rv != lv) return rv > lv
-        }
-        return false
-    }
-
-    fun checkGitHubReleaseUpdate(activity: Activity, appVersionName: String) {
-        if (!updateCheckBusy.compareAndSet(false, true)) {
-            Toast.makeText(activity, "Already checking GitHub releases...", Toast.LENGTH_SHORT).show()
-            return
-        }
-        Toast.makeText(activity, "Checking SolStream Studio releases...", Toast.LENGTH_SHORT).show()
-        Thread({
-            try {
-                // Queries public releases mirror first (stays working after main code repo goes private),
-                // with automatic fallback to the original repo.
-                val candidateRepos = listOf(
-                    "PppP01/SolStream-Studio-Releases",
-                    "PppP01/SolStream-Studio"
-                )
-                var responseBody: String? = null
-                var matchedRepo: String = candidateRepos.first()
-
-                for (repo in candidateRepos) {
-                    var conn: HttpsURLConnection? = null
-                    try {
-                        conn = (URL("https://api.github.com/repos/$repo/releases/latest")
-                            .openConnection() as HttpsURLConnection).apply {
-                            connectTimeout = 5000
-                            readTimeout = 5000
-                            setRequestProperty("Accept", "application/vnd.github+json")
-                            setRequestProperty("User-Agent", "SolStream-Studio/$appVersionName")
-                        }
-                        if (conn.responseCode == 200) {
-                            responseBody = conn.inputStream.bufferedReader().use { it.readText() }
-                            matchedRepo = repo
-                            break
-                        }
-                    } catch (_: Exception) {
-                        // Try next candidate repo
-                    } finally {
-                        try { conn?.disconnect() } catch (_: Exception) {}
-                    }
-                }
-
-                val body = responseBody
-                if (body.isNullOrBlank()) {
-                    activity.runOnUiThread {
-                        if (!activity.isFinishing && !activity.isDestroyed) {
-                            Toast.makeText(
-                                activity,
-                                "No newer GitHub Release found (running v$appVersionName).",
-                                Toast.LENGTH_LONG
-                            ).show()
-                        }
-                    }
-                    return@Thread
-                }
-
-                val json = JSONObject(body)
-                val latestTag = json.optString("tag_name", "").removePrefix("v")
-                val fallbackUrl = "https://github.com/$matchedRepo/releases"
-                var downloadUrl = json.optString("html_url", fallbackUrl)
-                val assets = json.optJSONArray("assets")
-                if (assets != null && assets.length() > 0) {
-                    var chosenAssetUrl: String? = null
-                    for (i in 0 until assets.length()) {
-                        val obj = assets.optJSONObject(i) ?: continue
-                        val name = obj.optString("name", "")
-                        if (name.endsWith(".apk", ignoreCase = true) && !name.contains("debug", ignoreCase = true)) {
-                            chosenAssetUrl = obj.optString("browser_download_url", "")
-                            break
-                        }
-                    }
-                    downloadUrl = chosenAssetUrl?.takeIf { it.startsWith("https://", ignoreCase = true) }
-                        ?: assets.optJSONObject(0)?.optString("browser_download_url", downloadUrl)
-                            ?.takeIf { it.startsWith("https://", ignoreCase = true) }
-                        ?: fallbackUrl
-                }
-                if (!downloadUrl.startsWith("https://", ignoreCase = true)) {
-                    downloadUrl = fallbackUrl
-                }
-                val finalUrl = downloadUrl
-                activity.runOnUiThread {
-                    if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
-                    if (latestTag.isNotBlank() && isRemoteVersionNewer(latestTag, appVersionName)) {
-                        AlertDialog.Builder(activity)
-                            .setTitle("Update Available: v$latestTag")
-                            .setMessage("You are on v$appVersionName. Download signed update from official SolStream Releases?")
-                            .setPositiveButton("Download APK") { _, _ ->
-                                try {
-                                    activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(finalUrl)))
-                                } catch (_: Exception) {
-                                    Toast.makeText(activity, "Could not open browser for download.", Toast.LENGTH_SHORT).show()
-                                }
-                            }
-                            .setNegativeButton("Later", null)
-                            .show()
-                    } else {
-                        Toast.makeText(activity, "You are on the latest version (v$appVersionName)!", Toast.LENGTH_SHORT).show()
-                    }
-                }
-            } catch (e: Exception) {
-                activity.runOnUiThread {
-                    if (!activity.isFinishing && !activity.isDestroyed) {
-                        Toast.makeText(activity, "Update check failed: ${e.javaClass.simpleName}", Toast.LENGTH_SHORT).show()
-                    }
-                }
-            } finally {
-                updateCheckBusy.set(false)
-            }
-        }, "SolUpdateCheck").start()
-    }
-
     private fun makeGuideCard(
         context: Context,
         badgeText: String,
@@ -1248,7 +1131,7 @@ object DashboardDialogs {
             setTextColor(Color.parseColor("#F8FAFC"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             background = roundedDrawable(context, bgHex, "#00E5FF")
-            setPadding(dp(context, 10), dp(context, 7), dp(context, 10), dp(context, 7))
+            setPadding(dp(context, 10), dp(7), dp(context, 10), dp(7))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
