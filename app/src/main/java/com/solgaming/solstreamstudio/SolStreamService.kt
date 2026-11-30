@@ -747,11 +747,16 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
         }
 
         // Start DiagnosticsLogger session BEFORE pipeline init so [GL_INIT], [VIDEO_FMT], [GAME_AUDIO] & [AUDIO_ENC] stay logged
+        val initDimLabel = formatInitializingDimensions(
+            width = activeSettings.width,
+            height = activeSettings.height,
+            isVertical = activeSettings.isVertical
+        )
         DiagnosticsLogger.activeSimulcastDesc = targetNames.joinToString(" + ")
         DiagnosticsLogger.startNewSession(
             context = this,
             modeTitle = "Live Broadcast",
-            pipelineDesc = "Initializing ${activeSettings.codec} ${activeSettings.width}x${activeSettings.height}@${activeSettings.fps}fps...",
+            pipelineDesc = "Initializing ${activeSettings.codec} $initDimLabel@${activeSettings.fps}fps...",
             saveInitialCheckpoint = false
         )
         DiagnosticsLogger.activeOverlaysDesc = buildActiveOverlaysSummary(activeSettings)
@@ -1192,8 +1197,9 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
         rtmpConnected = false
         rtmpConnectedSinceElapsedMs = 0L
         reconnectCount++
-        DiagnosticsLogger.reconnectAttempts = reconnectCount
-        currentLiveStateLabel = "RECONNECTING (#$reconnectCount)..."
+        DiagnosticsLogger.reconnectAttempts++
+        val totalReconnects = DiagnosticsLogger.reconnectAttempts
+        currentLiveStateLabel = "RECONNECTING (#$totalReconnects)..."
 
         val useBackupNow = (!immediateHandover && reconnectCount >= 2 && !backupStreamUrl.isNullOrBlank() && !usingBackupUrl)
         if (useBackupNow) {
@@ -1219,7 +1225,7 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
         val targetDesc = if (usingBackupUrl) "YouTube Backup Server (b.rtmps)" else "Primary Server"
         DiagnosticsLogger.log(
             "RECONNECT",
-            "Network hiccup ($reason). Auto-reconnecting (#$reconnectCount) via $targetDesc in ${delayMs / 1000.0}s while keeping game capture alive."
+            "Network hiccup ($reason). Auto-reconnecting (#$totalReconnects) via $targetDesc in ${delayMs / 1000.0}s while keeping game capture alive."
         )
         mainHandler.post {
             pillController?.updateTelemetry()
@@ -1549,10 +1555,12 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
 
                         if (physicallyCooledUnderStickySevere) {
                             stickySevereOverrideUntilElapsedMs = nowElapsed + 60_000L
+                            severeThermalEnteredElapsedMs = 0L
                             if (autoThermal30FpsActive) {
                                 autoThermal30FpsActive = false
                                 vPipe.thermalThrottle30Fps = manual30FpsSaverEnabled && activeNegotiatedFps > 30
                                 if (!manual30FpsSaverEnabled) {
+                                    vPipe.requestSyncFrame()
                                     DiagnosticsLogger.log(
                                         "THERMAL",
                                         "Physical temp cooled to ${String.format(Locale.US, "%.1f°C", tempC)}; restored full 60 FPS & 100% target bitrate."
@@ -1578,6 +1586,7 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
                                         autoThermal30FpsActive = true
                                         severeThermalEnteredElapsedMs = nowElapsed
                                         vPipe.thermalThrottle30Fps = true
+                                        vPipe.requestSyncFrame()
                                         val propMbps = String.format(Locale.US, "%.1f", (maxConfiguredBitrateBps * 0.60) / 1_000_000.0)
                                         DiagnosticsLogger.log(
                                             "THERMAL",
@@ -1611,8 +1620,10 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
 
                         if (autoThermal30FpsActive && cooldownSatisfied) {
                             autoThermal30FpsActive = false
+                            severeThermalEnteredElapsedMs = 0L
                             vPipe.thermalThrottle30Fps = manual30FpsSaverEnabled && activeNegotiatedFps > 30
                             if (!manual30FpsSaverEnabled) {
+                                vPipe.requestSyncFrame()
                                 DiagnosticsLogger.log(
                                     "THERMAL",
                                     "Device cooled safely (${String.format(Locale.US, "%.1f°C", tempC)}); restored full 60 FPS broadcast cadence & 100% target bitrate."
@@ -1621,6 +1632,7 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
                         }
                         if (autoThermalNative30BitrateTrimActive && cooldownSatisfied) {
                             autoThermalNative30BitrateTrimActive = false
+                            severeThermalEnteredElapsedMs = 0L
                             DiagnosticsLogger.log(
                                 "THERMAL",
                                 "Device cooled safely (${String.format(Locale.US, "%.1f°C", tempC)}); restored 100% target bitrate on 30 FPS stream."
@@ -1939,7 +1951,7 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
         if (!activeSettings.qrOverlayEnabled && activeSettings.qrOverlayText.isBlank()) {
             Toast.makeText(
                 this,
-                "Set a UPI, YouTube, or Discord link in Dashboard Card 3 first.",
+                "Set a YouTube, Discord, or creator link in Dashboard Card 3 first.",
                 Toast.LENGTH_SHORT
             ).show()
             return
@@ -2223,12 +2235,15 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
             return
         }
 
+        val prevThrottle30 = vPipe.thermalThrottle30Fps
         manual30FpsSaverEnabled = newThrottleState
         if (!newThrottleState) {
             autoThermal30FpsActive = false
             autoThermalNative30BitrateTrimActive = false
+            severeThermalEnteredElapsedMs = 0L
         }
-        vPipe.thermalThrottle30Fps = newThrottleState && activeNegotiatedFps > 30
+        val nextThrottle30 = newThrottleState && activeNegotiatedFps > 30
+        vPipe.thermalThrottle30Fps = nextThrottle30
         wasThermalThrottledLastTick = newThrottleState
 
         if (newThrottleState) {
@@ -2256,6 +2271,22 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
                 vPipe.setBitrateOnFly(activeBitrateBps)
             }
             vPipe.setCompanionBitrateOnFly(maxConfiguredCompanionBps)
+        }
+        if (nextThrottle30 != prevThrottle30) {
+            vPipe.requestSyncFrame()
+        }
+        val mbpsTag = String.format(Locale.US, "%.1f", activeBitrateBps / 1_000_000.0)
+        if (newThrottleState) {
+            val modeTag = if (activeNegotiatedFps > 30) "30 FPS & $mbpsTag Mbps" else "$mbpsTag Mbps"
+            DiagnosticsLogger.log(
+                "THERMAL",
+                "Manual Cool Mode enabled from floating menu ($modeTag)."
+            )
+        } else {
+            DiagnosticsLogger.log(
+                "THERMAL",
+                "Manual Cool Mode disabled from floating menu; restored ${activeNegotiatedFps} FPS & $mbpsTag Mbps."
+            )
         }
         pillController?.refreshExpandedControls()
     }
@@ -2526,6 +2557,12 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
             if (svc.broadcastActive) {
                 svc.mainHandler.post { svc.saveAndPushSettings(settings) }
             }
+        }
+
+        internal fun formatInitializingDimensions(width: Int, height: Int, isVertical: Boolean): String {
+            val longSide = max(width, height)
+            val shortSide = min(width, height)
+            return if (isVertical) "${shortSide}x${longSide}" else "${longSide}x${shortSide}"
         }
 
         internal fun shouldBlockManual30FpsRelease(
