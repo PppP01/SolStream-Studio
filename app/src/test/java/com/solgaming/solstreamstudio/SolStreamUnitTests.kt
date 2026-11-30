@@ -20,6 +20,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.TimeZone
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -1022,13 +1023,14 @@ class SolStreamUnitTests {
         assertEquals("SOL LUXE 3.0 (Pure Condenser)", MicDspProcessor.presetDisplayName("SOL_LUXE"))
     }
 
-    // === PHASE 1 (v1.5.0 / v1.5.1 / v1.5.2 / v1.6.0 / v1.6.1) UNIT TESTS ===
+    // === PHASE 1 (v1.5.0 – v1.6.2) UNIT TESTS ===
 
     @Test
     fun diagnosticsReportFreeze_stopsResamplingAfterSessionFinalized() {
-        assertEquals("v1.6.1", DiagnosticsLogger.ENGINE_VERSION)
+        assertEquals("v1.6.2", DiagnosticsLogger.ENGINE_VERSION)
         try {
             DiagnosticsLogger.resetSessionLifecycleForTests()
+            assertEquals(0, DiagnosticsLogger.reconnectAttempts)
             // Before any session starts -> allowed to sample idle hardware health
             assertTrue(DiagnosticsLogger.shouldSampleHealthOnReport(isLive = false))
 
@@ -1198,7 +1200,7 @@ class SolStreamUnitTests {
     }
 
     @Test
-    fun qrEncoder_generatesValidIsoMatricesForYoutubeUpiAndMax213Bytes() {
+    fun qrEncoder_generatesValidIsoMatricesForYoutubeDiscordAndMax213Bytes() {
         assertNull(SolHudAndQrRenderer.encodeQrMatrix(""))
         assertNull(SolHudAndQrRenderer.encodeQrMatrix("   "))
         assertNull(SolHudAndQrRenderer.encodeQrMatrix("A".repeat(214)))
@@ -1216,13 +1218,14 @@ class SolStreamUnitTests {
         assertFalse(ytQr.modules[0][7])
         assertTrue(ytQr.modules[ytQr.size - 8][8])
 
-        val upiQr = SolHudAndQrRenderer.encodeQrMatrix(
-            "upi://pay?pa=solgaming@okaxis&pn=Sol%20Gaming%20CODM&cu=INR&tn=Stream%20Support"
+        // 74-byte creator invite URL exercises Version 5 Level M (37x37 matrix)
+        val discordQr = SolHudAndQrRenderer.encodeQrMatrix(
+            "https://discord.gg/solgaming-codm-community?ref=solstream_studio_live_v162"
         )
-        assertNotNull(upiQr)
-        assertEquals(5, upiQr!!.version)
-        assertEquals(37, upiQr.size)
-        assertTrue(upiQr.modules[upiQr.size - 8][8])
+        assertNotNull(discordQr)
+        assertEquals(5, discordQr!!.version)
+        assertEquals(37, discordQr.size)
+        assertTrue(discordQr.modules[discordQr.size - 8][8])
 
         // Boundary test: exact 213-byte Version 10 Level M payload (exercises 16-bit length + BCH version blocks)
         val maxQr = SolHudAndQrRenderer.encodeQrMatrix("A".repeat(213))
@@ -2500,5 +2503,102 @@ class SolStreamUnitTests {
         val (fallbackMarket, fallbackWeb) = DashboardDialogs.buildPlayStoreListingUrls("   ")
         assertEquals("market://details?id=com.solgaming.solstreamstudio", fallbackMarket)
         assertEquals("https://play.google.com/store/apps/details?id=com.solgaming.solstreamstudio", fallbackWeb)
+    }
+
+    // === v1.6.2 YOUTUBE MOBILE GOP GUARD, 12-HOUR AM/PM CLOCK & VERTICAL INIT TESTS ===
+
+    @Test
+    fun pacingSyncFrameGuard_forcesIdrOnThermalRecoveryAndEvery2sAt30Fps() {
+        // Immediate IDR on 60 -> 30 FPS step-down
+        assertTrue(
+            SolVideoPipeline.shouldRequestPacingSyncFrame(
+                sceneChanged = false,
+                fpsChanged = true,
+                effectiveFps = 30,
+                targetFps = 60,
+                elapsedSinceLastSyncMs = 0L,
+                keyframeIntervalSec = 2
+            )
+        )
+        // Immediate IDR on 30 -> 60 FPS thermal recovery (prevents YouTube mobile black screen)
+        assertTrue(
+            SolVideoPipeline.shouldRequestPacingSyncFrame(
+                sceneChanged = false,
+                fpsChanged = true,
+                effectiveFps = 60,
+                targetFps = 60,
+                elapsedSinceLastSyncMs = 0L,
+                keyframeIntervalSec = 2
+            )
+        )
+        // Immediate IDR on LIVE <-> BRB scene switch
+        assertTrue(
+            SolVideoPipeline.shouldRequestPacingSyncFrame(
+                sceneChanged = true,
+                fpsChanged = false,
+                effectiveFps = 30,
+                targetFps = 60,
+                elapsedSinceLastSyncMs = 100L,
+                keyframeIntervalSec = 2
+            )
+        )
+        // Periodic 2-second IDR while paced at 30 FPS on a 60 FPS encoder
+        assertFalse(
+            SolVideoPipeline.shouldRequestPacingSyncFrame(
+                sceneChanged = false,
+                fpsChanged = false,
+                effectiveFps = 30,
+                targetFps = 60,
+                elapsedSinceLastSyncMs = 1999L,
+                keyframeIntervalSec = 2
+            )
+        )
+        assertTrue(
+            SolVideoPipeline.shouldRequestPacingSyncFrame(
+                sceneChanged = false,
+                fpsChanged = false,
+                effectiveFps = 30,
+                targetFps = 60,
+                elapsedSinceLastSyncMs = 2000L,
+                keyframeIntervalSec = 2
+            )
+        )
+        // Native 60 FPS steady state leaves hardware encoder GOP untouched (no redundant IDR spam)
+        assertFalse(
+            SolVideoPipeline.shouldRequestPacingSyncFrame(
+                sceneChanged = false,
+                fpsChanged = false,
+                effectiveFps = 60,
+                targetFps = 60,
+                elapsedSinceLastSyncMs = 5000L,
+                keyframeIntervalSec = 2
+            )
+        )
+    }
+
+    @Test
+    fun wallClock12HourFormatter_rendersMidnightNoonAndEveningWithAmPm() {
+        val utc = TimeZone.getTimeZone("UTC")
+        assertEquals("12:00:00 AM", DiagnosticsLogger.formatWallClock12Hour(0L, utc))
+        assertEquals(
+            "09:05:03 AM",
+            DiagnosticsLogger.formatWallClock12Hour((9L * 3600L + 5L * 60L + 3L) * 1000L, utc)
+        )
+        assertEquals(
+            "12:00:00 PM",
+            DiagnosticsLogger.formatWallClock12Hour(12L * 3600_000L, utc)
+        )
+        assertEquals(
+            "05:16:05 PM",
+            DiagnosticsLogger.formatWallClock12Hour((17L * 3600L + 16L * 60L + 5L) * 1000L, utc)
+        )
+    }
+
+    @Test
+    fun initializingDimensionsFormatter_matchesPortraitAndLandscapeTargets() {
+        assertEquals("1080x1920", SolStreamService.formatInitializingDimensions(1920, 1080, isVertical = true))
+        assertEquals("1080x1920", SolStreamService.formatInitializingDimensions(1080, 1920, isVertical = true))
+        assertEquals("1920x1080", SolStreamService.formatInitializingDimensions(1920, 1080, isVertical = false))
+        assertEquals("2560x1440", SolStreamService.formatInitializingDimensions(1440, 2560, isVertical = false))
     }
 }
