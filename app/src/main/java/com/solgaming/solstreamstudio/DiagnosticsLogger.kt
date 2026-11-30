@@ -26,6 +26,7 @@ import java.text.SimpleDateFormat
 import java.util.ArrayDeque
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -91,7 +92,7 @@ data class BenchmarkSnapshot(
 
 object DiagnosticsLogger {
 
-    const val ENGINE_VERSION = "v1.6.1"
+    const val ENGINE_VERSION = "v1.6.2"
 
     private const val MAX_EVENTS = 160
     private const val MAX_CLIPS = 60
@@ -110,7 +111,7 @@ object DiagnosticsLogger {
     private val events = ArrayDeque<SessionEvent>(MAX_EVENTS)
     private val clipHighlights = ArrayList<String>(MAX_CLIPS)
     private val timeFmtLock = Any()
-    private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+    private val timeFmt = SimpleDateFormat("hh:mm:ss a", Locale.US)
 
     private val secretUrlRegex = Regex("(rtmps?://[^/\\s]+/[^/\\s]+/)([^\\s?\"']+)", RegexOption.IGNORE_CASE)
     private val queryKeyRegex = Regex("(stream_?key=|key=|token=|auth=)([^&\\s\"']+)", RegexOption.IGNORE_CASE)
@@ -160,11 +161,18 @@ object DiagnosticsLogger {
     @Volatile var micStatusLabel: String = "Ready"
     @Volatile var lastActiveAudioPolicySnapshot: String = ""
 
-    private fun formatWallClockNow(): String {
+    internal fun formatWallClock12Hour(timeMs: Long, timeZone: TimeZone? = null): String {
+        if (timeZone != null) {
+            val fmt = SimpleDateFormat("hh:mm:ss a", Locale.US)
+            fmt.timeZone = timeZone
+            return fmt.format(Date(timeMs))
+        }
         synchronized(timeFmtLock) {
-            return timeFmt.format(Date())
+            return timeFmt.format(Date(timeMs))
         }
     }
+
+    private fun formatWallClockNow(): String = formatWallClock12Hour(System.currentTimeMillis())
 
     private fun formatTempOrNa(tempC: Float): String {
         return if (tempC > 0f) String.format(Locale.US, "%.1f°C", tempC) else "N/A"
@@ -224,6 +232,7 @@ object DiagnosticsLogger {
         activeOverlaysDesc = "None"
         droppedVideoFrames = 0
         droppedAudioFrames = 0
+        reconnectAttempts = 0
         lastBitrateKbps = 0
         bitrateSamplesSumKbps = 0L
         bitrateSamplesCount = 0L
