@@ -134,7 +134,7 @@ class SolVideoPipeline(private val context: Context) {
     @Volatile var liveVoiceGenderProfile = "NEUTRAL"
     @Volatile var liveVoiceSpeaking = false
 
-    // v1.6.1 SolShorts™ Studio Controls (all freely toggleable live with 0-ms GPU latency)
+    // v1.6.1+ SolShorts™ Studio Controls (all freely toggleable live with 0-ms GPU latency)
     @Volatile var liveShortsVerticalAnchor = "CENTER"   // "CENTER" or "ABOVE_CHAT"
     @Volatile var liveShortsMinimapLoupe = "OFF"        // "OFF", "TOP_RIGHT", "TOP_LEFT"
     @Volatile var liveShortsScoreLoupe = "OFF"          // "OFF", "TOP_LEFT_FEED", "TOP_LEFT", "TOP_CENTER"
@@ -215,7 +215,7 @@ class SolVideoPipeline(private val context: Context) {
     }
 
     /**
-- 1-Tap Lobby Loupe Pause (v1.6.1): temporarily hides both Score+Killfeed and Minimap Loupes
+- 1-Tap Lobby Loupe Pause (v1.6.1+): temporarily hides both Score+Killfeed and Minimap Loupes
 - while preserving the user's exact selected crop modes for instant re-enable when a match starts.
      */
     fun setLoupesPaused(paused: Boolean) {
@@ -253,7 +253,7 @@ class SolVideoPipeline(private val context: Context) {
         livePngTuberSizePercent = s.pngTuberSizePercent.coerceIn(12, 30)
         liveVoiceGenderProfile = s.voiceGenderProfile.uppercase(Locale.US)
 
-        // v1.6.1 SolShorts™ Studio Controls
+        // v1.6.1+ SolShorts™ Studio Controls
         liveShortsVerticalAnchor = KeystoreVault.sanitizeShortsVerticalAnchor(s.shortsVerticalAnchor)
         liveShortsMinimapLoupe = KeystoreVault.sanitizeShortsMinimapLoupe(s.shortsMinimapLoupe)
         liveShortsScoreLoupe = KeystoreVault.sanitizeShortsScoreLoupe(s.shortsScoreLoupe)
@@ -633,7 +633,7 @@ class SolVideoPipeline(private val context: Context) {
         val panelLong = evenDimension(max(rawScreenW, rawScreenH).coerceAtLeast(1280))
         val panelShort = evenDimension(min(rawScreenW, rawScreenH).coerceAtLeast(720))
 
-        // v1.6.1 SolShorts™ Capture Cooler + Landscape-First Startup (gated to <=1080p vertical):
+        // v1.6.1+ SolShorts™ Capture Cooler + Landscape-First Startup (gated to <=1080p vertical):
         // When streaming <=1080p 9:16 gaming Shorts with Shorts Capture Cooler ON, start VirtualDisplay in
         // landscape at ~50% lighter capture resolution (e.g. 1600x738 instead of 2340x1080) to slash
         // SurfaceFlinger bandwidth and avoid a startup portrait->landscape resize spike when opening games.
@@ -786,14 +786,14 @@ class SolVideoPipeline(private val context: Context) {
             return null
         }
 
+        val activeCompCfg = compConfigured
         val activeCompReport = selectedCompReport
-        val verifiedCompanionActive = compConfigured != null &&
+        val verifiedCompanionActive = if (activeCompCfg != null &&
             activeCompReport != null &&
             eglInitResult.companionReady &&
             onCompanionConfig != null &&
             onCompanionVideo != null
-
-        if (verifiedCompanionActive && compConfigured != null && activeCompReport != null && onCompanionConfig != null && onCompanionVideo != null) {
+        ) {
             val modeDesc = if (companionIsLandscapeH264) "Split-Encode 16:9 H.264 Simulcast" else "Dual-Format 9:16 Shorts Companion"
             DiagnosticsLogger.log(
                 "DUAL_ENC",
@@ -802,7 +802,7 @@ class SolVideoPipeline(private val context: Context) {
             )
             companionDrainThread = Thread({
                 runEncoderDrainLoop(
-                    codec = compConfigured.codec,
+                    codec = activeCompCfg.codec,
                     codecKey = activeCompReport.codecKey,
                     originTimeUs = originTimeNs / 1000L,
                     isPrimaryStream = false,
@@ -810,8 +810,12 @@ class SolVideoPipeline(private val context: Context) {
                     onEncodedVideo = onCompanionVideo
                 )
             }, "SolCompanionDrain").apply { start() }
-        } else if (compConfigured != null) {
-            releaseCompanionCodecSafely()
+            true
+        } else {
+            if (activeCompCfg != null) {
+                releaseCompanionCodecSafely()
+            }
+            false
         }
 
         val finalHdrActive = finalConfigured.actualIsHdr10 && eglInitResult.actualIs10Bit
@@ -1457,6 +1461,7 @@ class SolVideoPipeline(private val context: Context) {
             var activeCapW = initialCapWidth
             var activeCapH = initialCapHeight
             var hasFirstFrame = false
+            @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
             val frameSync = Object()
             var frameAvailable = false
 
@@ -1545,12 +1550,13 @@ class SolVideoPipeline(private val context: Context) {
 
             var nextRenderNs = System.nanoTime()
             var lastSurfaceTsNs = -1L
-            var freshWindowStartMs = System.currentTimeMillis()
+            var freshWindowStartMs = SystemClock.elapsedRealtime()
             var lastRoiPushMs = 0L
-            var lastWallKeyframePushMs = System.currentTimeMillis()
+            var lastWallKeyframePushMs = SystemClock.elapsedRealtime()
             var freshFramesInWindow = 0
             var repeatedFramesTotal = 0L
             var prevSceneMode = "LIVE"
+            var prevEffectiveFps = targetFps
             var consecutivePrimaryEglErrors = 0
 
             while (isRunning) {
@@ -1652,14 +1658,13 @@ class SolVideoPipeline(private val context: Context) {
                     repeatedFramesTotal++
                 }
 
-                val nowMs = System.currentTimeMillis()
                 val monoMs = SystemClock.elapsedRealtime()
-                val elapsedMs = nowMs - freshWindowStartMs
+                val elapsedMs = monoMs - freshWindowStartMs
                 if (elapsedMs >= 1000L) {
                     actualFreshCaptureFps = ((freshFramesInWindow * 1000L) / elapsedMs).toInt()
                     DiagnosticsLogger.freshCaptureFps = actualFreshCaptureFps
                     DiagnosticsLogger.repeatedFramesCount = repeatedFramesTotal
-                    freshWindowStartMs = nowMs
+                    freshWindowStartMs = monoMs
                     freshFramesInWindow = 0
 
                     if (isVerticalPrimary &&
@@ -1683,18 +1688,29 @@ class SolVideoPipeline(private val context: Context) {
                     }
                 }
 
-                if (primarySupportsRoi && nowMs - lastRoiPushMs > 2500L) {
-                    lastRoiPushMs = nowMs
+                if (primarySupportsRoi && monoMs - lastRoiPushMs > 2500L) {
+                    lastRoiPushMs = monoMs
                     videoCodecInstance?.let { pushHardwareRoiIfSupported(it, primaryOutW, primaryOutH, liveRoiMode) }
                 }
 
+                // v1.6.2 YouTube Mobile GOP Guard:
+                // Force an immediate IDR sync keyframe on every 60<->30 FPS or LIVE<->BRB transition
+                // AND every configuredKeyframeSec (2s) while paced at 30 FPS so mobile players never
+                // encounter a 4-second GOP stretch or stall after thermal recovery.
                 val sceneChanged = (sceneNow != prevSceneMode)
-                if (sceneChanged) {
-                    prevSceneMode = sceneNow
-                    lastWallKeyframePushMs = nowMs
-                    requestSyncFrame()
-                } else if (effectiveFps < targetFps && nowMs - lastWallKeyframePushMs >= configuredKeyframeSec * 1000L) {
-                    lastWallKeyframePushMs = nowMs
+                val fpsChanged = (effectiveFps != prevEffectiveFps)
+                if (sceneChanged) prevSceneMode = sceneNow
+                if (fpsChanged) prevEffectiveFps = effectiveFps
+                if (shouldRequestPacingSyncFrame(
+                        sceneChanged = sceneChanged,
+                        fpsChanged = fpsChanged,
+                        effectiveFps = effectiveFps,
+                        targetFps = targetFps,
+                        elapsedSinceLastSyncMs = monoMs - lastWallKeyframePushMs,
+                        keyframeIntervalSec = configuredKeyframeSec
+                    )
+                ) {
+                    lastWallKeyframePushMs = monoMs
                     requestSyncFrame()
                 }
 
@@ -1800,7 +1816,7 @@ class SolVideoPipeline(private val context: Context) {
                     loadedBannerSig = ""
                 }
 
-                // === Zero-Allocation SolHUD™ Live GPU Telemetry Texture (with v1.6.1 EMA Bitrate Smoother) ===
+                // === Zero-Allocation SolHUD™ Live GPU Telemetry Texture (with v1.6.1+ EMA Bitrate Smoother) ===
                 if (liveHudTelemetryEnabled) {
                     if (hudTexId == 0 || monoMs - lastHudUpdateMs >= HUD_REFRESH_INTERVAL_MS) {
                         lastHudUpdateMs = monoMs
@@ -2465,7 +2481,7 @@ class SolVideoPipeline(private val context: Context) {
             isHdr10 = isHdr10Surface
         )
 
-        // Shared v1.6.1 9:16 Top-Area Safe-Stack Calculation (Row 1 Pro Overlays + Row 2 55%/38% Loupes)
+        // Shared v1.6.1+ 9:16 Top-Area Safe-Stack Calculation (Row 1 Pro Overlays + Row 2 55%/38% Loupes)
         val allowLoupes = dstIsVertical && srcIsLandscape && framing != "FILL"
         val scoreCrop = if (allowLoupes) {
             resolveShortsLoupeSourceCrop(liveShortsScoreLoupe, isMinimap = false)
@@ -2506,7 +2522,7 @@ class SolVideoPipeline(private val context: Context) {
             null
         }
 
-        // 1b. v1.6.1 SolShorts™ Zero-Copy Tactical HUD Loupes (55% Left Score+Feed + 38% Right Minimap)
+        // 1b. SolShorts™ Zero-Copy Tactical HUD Loupes (55% Left Score+Feed + 38% Right Minimap)
         if (shortsTopLayout != null && shortsTopLayout.hasLoupeBand) {
             if (scoreCrop != null) {
                 val cropAspect = ((scoreCrop.x1 - scoreCrop.x0) * srcW) /
@@ -2636,11 +2652,12 @@ class SolVideoPipeline(private val context: Context) {
         }
 
         // 4. Pro Broadcast Overlays (SolHUD™, Corner QR, PNGTuber) — zero-overlap Shorts Pro Header in 9:16
-        val useShortsHeader = dstIsVertical && liveShortsHeaderLayout && shortsTopLayout != null
+        val activeShortsHeader = if (dstIsVertical && liveShortsHeaderLayout) shortsTopLayout else null
 
         if (hudTexId != 0) {
-            if (useShortsHeader && shortsTopLayout?.hudRect != null) {
-                SolHudAndQrRenderer.computeRectQuadMvp(overlayMvpMatrix, shortsTopLayout.hudRect)
+            val hdrHudRect = activeShortsHeader?.hudRect
+            if (hdrHudRect != null) {
+                SolHudAndQrRenderer.computeRectQuadMvp(overlayMvpMatrix, hdrHudRect)
             } else {
                 val maxH = if (dstIsVertical) 0.042f else 0.062f
                 val maxW = if (dstIsVertical) 0.52f else 0.30f
@@ -2659,8 +2676,9 @@ class SolVideoPipeline(private val context: Context) {
         }
 
         if (qrTexId != 0) {
-            if (useShortsHeader && shortsTopLayout?.qrRect != null) {
-                SolHudAndQrRenderer.computeRectQuadMvp(overlayMvpMatrix, shortsTopLayout.qrRect)
+            val hdrQrRect = activeShortsHeader?.qrRect
+            if (hdrQrRect != null) {
+                SolHudAndQrRenderer.computeRectQuadMvp(overlayMvpMatrix, hdrQrRect)
             } else {
                 val qrMaxH = if (dstIsVertical) 0.13f else 0.18f
                 val qrMaxW = if (dstIsVertical) 0.24f else 0.14f
@@ -2679,8 +2697,9 @@ class SolVideoPipeline(private val context: Context) {
         }
 
         if (pngTuberTexId != 0) {
-            if (useShortsHeader && shortsTopLayout?.pngTuberRect != null) {
-                SolHudAndQrRenderer.computeRectQuadMvp(overlayMvpMatrix, shortsTopLayout.pngTuberRect)
+            val hdrAvatarRect = activeShortsHeader?.pngTuberRect
+            if (hdrAvatarRect != null) {
+                SolHudAndQrRenderer.computeRectQuadMvp(overlayMvpMatrix, hdrAvatarRect)
             } else {
                 val sizeFrac = (livePngTuberSizePercent.coerceIn(12, 30) / 100.0f) * (if (dstIsVertical) 0.78f else 1.0f)
                 val hopNdcY = pngTuberBounceFrac * 0.032f
@@ -2972,7 +2991,7 @@ class SolVideoPipeline(private val context: Context) {
         var lastLoggedFormatSig = ""
         var lastSentConfigSig: ByteArray? = null
 
-        var statsWindowStartMs = System.currentTimeMillis()
+        var statsWindowStartMs = SystemClock.elapsedRealtime()
         var framesInWindow = 0
         var bytesInWindow = 0L
         var qpSumInWindow = 0L
@@ -3112,7 +3131,7 @@ class SolVideoPipeline(private val context: Context) {
                 codec.releaseOutputBuffer(outIdx, false)
 
                 if (isPrimaryStream) {
-                    val nowMs = System.currentTimeMillis()
+                    val nowMs = SystemClock.elapsedRealtime()
                     val elapsedMs = nowMs - statsWindowStartMs
                     if (elapsedMs >= 1000L) {
                         actualEncodedFps = ((framesInWindow * 1000L) / elapsedMs).toInt()
@@ -3337,6 +3356,25 @@ class SolVideoPipeline(private val context: Context) {
         internal const val MAX_TRANSIENT_CODEC_RETRIES = 5
 
         /**
+- v1.6.2 YouTube Mobile GOP Guard:
+- Requests an immediate IDR sync frame on any scene transition or 60<->30 FPS pacing switch,
+- and maintains exact configuredKeyframeSec (2s) intervals while paced below targetFps so
+- mobile HLS/DASH players never hit a 4-second GOP gap or black-screen stall after cooldown.
+         */
+        internal fun shouldRequestPacingSyncFrame(
+            sceneChanged: Boolean,
+            fpsChanged: Boolean,
+            effectiveFps: Int,
+            targetFps: Int,
+            elapsedSinceLastSyncMs: Long,
+            keyframeIntervalSec: Int
+        ): Boolean {
+            if (sceneChanged || fpsChanged) return true
+            val intervalMs = keyframeIntervalSec.coerceIn(1, 4) * 1000L
+            return effectiveFps < targetFps && elapsedSinceLastSyncMs >= intervalMs
+        }
+
+        /**
 - Bounded retry gate for transient MediaCodec.CodecException errors inside the drain loop:
 - retries up to MAX_TRANSIENT_CODEC_RETRIES consecutive times while running, then escalates
 - cleanly to fatal error handling instead of silently stopping the encoder in LIVE state.
@@ -3350,7 +3388,7 @@ class SolVideoPipeline(private val context: Context) {
         }
 
         /**
-- v1.6.1 SolShorts™ Capture Bandwidth Saver (gated strictly to <=1080p vertical outputs):
+- v1.6.1+ SolShorts™ Capture Bandwidth Saver (gated strictly to <=1080p vertical outputs):
 - Scales VirtualDisplay capture smoothly down to <=1600 long side for FIT/SMART (<=160% zoom)
 - or <=1920 long side for FILL/high zoom while preserving exact aspect ratio and even dimensions.
 - Automatically bypasses the cap whenever outShortSidePx > 1080 so 1440p/4K vertical streams never downscale.
@@ -3404,7 +3442,7 @@ class SolVideoPipeline(private val context: Context) {
 
         /**
 - Resolves visual normalized crop rectangles (0..1 left-to-right, 0..1 top-to-bottom)
-- for zero-copy SolShorts™ Tactical HUD Loupes (v1.6.1 pixel-tuned from native 1080x1920 frames):
+- for zero-copy SolShorts™ Tactical HUD Loupes (v1.6.1+ pixel-tuned from native 1080x1920 frames):
 - - Minimap TOP_RIGHT (0.835..1.00 x 0.015..0.265): clears Settings/TEAM/Mic/Emote/Chat/ms icons
 -   and keeps the full right edge of radar + callout text unclipped.
 - - Score TOP_LEFT_FEED (0.00..0.28 x 0.00..0.27): trims lower sprint icon & empty wall space.
