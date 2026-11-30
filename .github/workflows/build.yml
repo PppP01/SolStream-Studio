@@ -94,7 +94,7 @@ jobs:
           APKSIGNER="$BUILD_TOOLS_DIR/apksigner"
           ZIPALIGN="$BUILD_TOOLS_DIR/zipalign"
           APP_VER="$(grep 'versionName =' app/build.gradle.kts | head -1 | cut -d'"' -f2)"
-          APP_VER="${APP_VER:-1.5.2}"
+          APP_VER="${APP_VER:-1.6.1}"
           REL_APK="$(ls app/build/outputs/apk/release/*.apk | head -1)"
           CERT_INFO="$("$APKSIGNER" verify --verbose --print-certs "$REL_APK")"
           echo "$CERT_INFO"
@@ -145,29 +145,43 @@ jobs:
           unzip -q "$REL_AAB" "base/lib/*" -d /tmp/aab_so_check
           verify_elf_16kb "Play Store AAB" "/tmp/aab_so_check/base/lib"
 
-          mkdir -p dist/release dist/debug dist/bundle
+          mkdir -p dist/release dist/debug dist/bundle dist/mapping
           cp "$REL_APK" "dist/release/SolStream-Studio-v${APP_VER}.apk"
           DBG_APK="$(ls app/build/outputs/apk/debug/*.apk | head -1)"
           cp "$DBG_APK" "dist/debug/SolStream-Studio-v${APP_VER}-debug.apk"
           cp "$REL_AAB" "dist/bundle/SolStream-Studio-v${APP_VER}-PlayStore.aab"
+          if [ -f "app/build/outputs/mapping/release/mapping.txt" ]; then
+            cp "app/build/outputs/mapping/release/mapping.txt" "dist/mapping/SolStream-Studio-v${APP_VER}-mapping.txt"
+          fi
 
       - name: Upload SolStream Studio Signed Release APK
         uses: actions/upload-artifact@v4
         with:
           name: SolStream-Studio-Release-APK
           path: dist/release/*.apk
+          retention-days: 7
 
       - name: Upload SolStream Studio Google Play Store Bundle (.aab)
         uses: actions/upload-artifact@v4
         with:
           name: SolStream-Studio-PlayStore-AAB
           path: dist/bundle/*.aab
+          retention-days: 14
+
+      - name: Upload R8 ProGuard Mapping (For Play Console Crash Reports)
+        uses: actions/upload-artifact@v4
+        with:
+          name: SolStream-Studio-R8-Mapping
+          path: dist/mapping/*.txt
+          retention-days: 30
+          if-no-files-found: warn
 
       - name: Upload SolStream Studio Debug Fallback APK
         uses: actions/upload-artifact@v4
         with:
           name: SolStream-Studio-Debug-APK
           path: dist/debug/*.apk
+          retention-days: 3
 
       - name: Upload Gradle Lint Report
         if: always()
@@ -175,6 +189,7 @@ jobs:
         with:
           name: SolStream-Lint-Report
           path: app/build/reports/lint-results-debug.html
+          retention-days: 5
 
       - name: Publish APK & AAB to GitHub Releases (When Tagged v*)
         if: startsWith(github.ref, 'refs/tags/v')
