@@ -309,8 +309,7 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
             ACTION_START_STREAM -> {
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
                 val resultData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    intent.getParcelableExtra(EXTRA_RESULT_CODE_UNUSED_COMPAT, Intent::class.java)
-                        ?: intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
+                    intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
                 } else {
                     @Suppress("DEPRECATION")
                     intent.getParcelableExtra(EXTRA_RESULT_DATA)
@@ -374,6 +373,26 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
         mainHandler.post {
             try { onStateChangedListener?.invoke() } catch (_: Exception) {}
         }
+    }
+
+    /**
+     * Archives any unfinished OS-killed 60s checkpoint (including its exact Android 11+
+     * ApplicationExitInfo kill verdict) into Past History before a new or reconnected session starts,
+     * so neither the killed stream's diagnosis nor the new stream's report is ever lost.
+     */
+    private fun archiveUnfinishedCheckpointIfPresent() {
+        if (!DiagnosticsLogger.hasUnfinishedLiveCheckpoint(this)) return
+        val recoveredBody = DiagnosticsLogger.getRecoveredLiveCheckpointReport(this)
+        val recoveredLabel = DiagnosticsLogger.getRecoveredLiveCheckpointSummaryLabel(this)
+            ?: "SolStream (OS-Killed Recovery)"
+        if (!recoveredBody.isNullOrBlank()) {
+            saveReportToLocalArchive(
+                context = this,
+                header = "⚠️ $recoveredLabel",
+                body = recoveredBody
+            )
+        }
+        DiagnosticsLogger.clearLiveCheckpoint(this)
     }
 
     // === v1.6.3 OVER-GAME OS-KILL RECOVERY PROMPT + BAL-SAFE FALLBACK NOTIFICATION ===
@@ -570,6 +589,7 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
         stickySevereOverrideUntilElapsedMs = 0L
         lastCheckpointSavedElapsedMs = SystemClock.elapsedRealtime()
 
+        archiveUnfinishedCheckpointIfPresent()
         DiagnosticsLogger.startNewSession(
             this,
             "Competitor App Benchmark",
@@ -870,6 +890,9 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
         ) {
             splitEncodeSimulcastActive = true
         }
+
+        // Preserve any unfinished OS-killed 60s checkpoint (+ exact ApplicationExitInfo verdict) in Past History
+        archiveUnfinishedCheckpointIfPresent()
 
         // Start DiagnosticsLogger session BEFORE pipeline init so [GL_INIT], [VIDEO_FMT], [GAME_AUDIO] & [AUDIO_ENC] stay logged
         val initDimLabel = formatInitializingDimensions(
@@ -2677,7 +2700,6 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
 
         const val EXTRA_RESULT_CODE = "extra_result_code"
         const val EXTRA_RESULT_DATA = "extra_result_data"
-        private const val EXTRA_RESULT_CODE_UNUSED_COMPAT = "extra_result_data_compat"
 
         private const val CHANNEL_ID = "solstream_live_channel"
         private const val RECONNECT_CHANNEL_ID = "solstream_reconnect_channel"
