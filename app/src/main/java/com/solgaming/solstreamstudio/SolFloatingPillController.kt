@@ -1,9 +1,9 @@
 /*
-- ॐ नमः शिवाय (Om Namah Shivaya)
-- SolStream Studio — Ultra-Lightweight Mobile Gaming Broadcast Engine
-- Copyright (c) 2026 Sol (@Sol_CODM / github.com/PppP01). All rights reserved.
-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-- Commercial redistribution, rebranding, or app-store monetization prohibited without written license.
+ * ॐ नमः शिवाय (Om Namah Shivaya)
+ * SolStream Studio — Ultra-Lightweight Mobile Gaming Broadcast Engine
+ * Copyright (c) 2026 Sol (@Sol_CODM / github.com/PppP01). All rights reserved.
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * Commercial redistribution, rebranding, or app-store monetization prohibited without written license.
  */
 
 package com.solgaming.solstreamstudio
@@ -68,7 +68,8 @@ internal data class PillTelemetrySnapshot(
     val totalRamGb: Int,
     val availRamGb: Float,
     val activeAuxCount: Int,
-    val loupesPaused: Boolean = false
+    val loupesPaused: Boolean = false,
+    val cinemaGradeMode: String = ""
 )
 
 internal interface PillActions {
@@ -125,8 +126,9 @@ internal interface PillActions {
 }
 
 /**
-- Self-contained 3-tab Accessibility Ghost Floating Pill & IME Keyboard Blur detector.
-- Keeps SolStreamService focused purely on broadcast lifecycle, networking, ABR, and thermal control.
+ * Self-contained 3-tab Accessibility Ghost Floating Pill, IME Keyboard Blur detector,
+ * and v1.6.3 Over-Game OS-Kill Reconnect Banner.
+ * Keeps SolStreamService focused purely on broadcast lifecycle, networking, ABR, and thermal control.
  */
 internal class SolFloatingPillController(
     private val context: Context,
@@ -136,6 +138,7 @@ internal class SolFloatingPillController(
 ) {
     private var pillRootView: LinearLayout? = null
     private var imeDetectorView: View? = null
+    private var killRecoveryBannerView: LinearLayout? = null
     private var pillHeaderRow: LinearLayout? = null
     private var pillStatusDot: TextView? = null
     private var pillStatusText: TextView? = null
@@ -226,6 +229,10 @@ internal class SolFloatingPillController(
         btnOvStopConfirm?.text = "⏹ Stop Stream"
     }
 
+    private val killBannerAutoDismissRunnable = Runnable {
+        dismissKillRecoveryBanner()
+    }
+
     private fun dp(v: Int): Int = (v * context.resources.displayMetrics.density).roundToInt()
 
     private fun clampOverlayCoords(rawX: Int, rawY: Int, useExpandedWidth: Boolean = false): Pair<Int, Int> {
@@ -254,8 +261,107 @@ internal class SolFloatingPillController(
         }
     }
 
+    /**
+     * Shows a compact top-center floating reconnect prompt directly over the game when Android
+     * unexpectedly killed SolStream during a live stream and Accessibility restarted the service.
+     * Auto-dismisses after 90 seconds if ignored so it never lingers over gameplay.
+     */
+    fun showKillRecoveryBanner(
+        killReasonHint: String?,
+        onReconnectYes: () -> Unit,
+        onDismiss: () -> Unit
+    ) {
+        if (!SolStreamService.isAccessibilityEnabled(context)) return
+        dismissKillRecoveryBanner()
+
+        val screenMinPx = min(context.resources.displayMetrics.widthPixels, context.resources.displayMetrics.heightPixels)
+        val bannerWidthPx = min(dp(336), (screenMinPx * 0.92f).roundToInt().coerceAtLeast(dp(260)))
+
+        val bannerRoot = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(Color.parseColor("#F7091224"), Color.parseColor("#F7050A14"))
+            ).apply {
+                cornerRadius = dp(14).toFloat()
+                setStroke(dp(1), Color.parseColor("#F59E0B"))
+            }
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+
+        val hintSuffix = if (!killReasonHint.isNullOrBlank()) " ($killReasonHint)" else ""
+        val titleTv = TextView(context).apply {
+            text = "⚠️ Android closed SolStream$hintSuffix"
+            setTextColor(Color.parseColor("#FDE68A"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val subTv = TextView(context).apply {
+            text = "Reconnect your live stream right over the game?"
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setPadding(0, dp(2), 0, dp(8))
+        }
+        bannerRoot.addView(titleTv)
+        bannerRoot.addView(subTv)
+
+        val btnYes = makePillMiniBtn("✓ Yes, Reconnect", "#040812", padHdp = 10, textSp = 11f) {
+            dismissKillRecoveryBanner()
+            onReconnectYes()
+        }.apply {
+            (background as? GradientDrawable)?.apply {
+                setColor(Color.parseColor("#00E5FF"))
+                setStroke(1, Color.parseColor("#38BDF8"))
+            }
+        }
+        val btnNo = makePillMiniBtn("Dismiss", "#CBD5E1", padHdp = 10, textSp = 11f) {
+            dismissKillRecoveryBanner()
+            onDismiss()
+        }
+        bannerRoot.addView(makeAlignedGridRow(btnYes, btnNo))
+
+        val lp = WindowManager.LayoutParams(
+            bannerWidthPx,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_SPLIT_TOUCH or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            x = 0
+            y = dp(40)
+        }
+
+        try {
+            windowManager.addView(bannerRoot, lp)
+            killRecoveryBannerView = bannerRoot
+            mainHandler.removeCallbacks(killBannerAutoDismissRunnable)
+            mainHandler.postDelayed(killBannerAutoDismissRunnable, 90_000L)
+        } catch (e: Exception) {
+            DiagnosticsLogger.log("OVERLAY_ERR", "Could not show kill-recovery banner (${e.javaClass.simpleName}).")
+        }
+    }
+
+    fun dismissKillRecoveryBanner() {
+        mainHandler.removeCallbacks(killBannerAutoDismissRunnable)
+        val banner = killRecoveryBannerView
+        killRecoveryBannerView = null
+        if (banner != null) {
+            try {
+                windowManager.removeView(banner)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     fun attach() {
+        dismissKillRecoveryBanner()
         if (!SolStreamService.isAccessibilityEnabled(context) || pillRootView != null) return
 
         val screenMinPx = min(context.resources.displayMetrics.widthPixels, context.resources.displayMetrics.heightPixels)
@@ -401,11 +507,11 @@ internal class SolFloatingPillController(
         videoPane.addView(makeAlignedGridRow(btnOvSceneSelect!!, btnOvFraming!!, btnOvZoom!!))
 
         btnOvUpscaler = makePillMiniBtn("Scale:BICUBIC", "#38BDF8") { actions.onCycleUpscaler() }
-        btnOvSharpen = makePillMiniBtn("Sharp:OFF", "#94A3B8") { actions.onToggleGpuSharpen() }
+        btnOvSharpen = makePillMiniBtn("RCAS:OFF", "#94A3B8") { actions.onToggleGpuSharpen() }
         btnOvFlip180 = makePillMiniBtn("Rot:0°", "#38BDF8") { actions.onToggleLandscapeFlip() }
         videoPane.addView(makeAlignedGridRow(btnOvUpscaler!!, btnOvSharpen!!, btnOvFlip180!!))
 
-        // v1.6.1 SolShorts™ Studio live controls (auto-shown for 9:16 Shorts & Dual-Format Companion)
+        // SolShorts™ Studio live controls (auto-shown for 9:16 Shorts & Dual-Format Companion)
         val shortsSection = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
@@ -422,8 +528,8 @@ internal class SolFloatingPillController(
         shortsStudioSection = shortsSection
         videoPane.addView(shortsSection)
 
-        videoPane.addView(makePillSectionMicroHeader("STACKABLE GPU COLOR GRADING"))
-        btnOvFilmic = makePillMiniBtn("Filmic:OFF", "#94A3B8") { actions.onToggleCinematicFilmic() }
+        videoPane.addView(makePillSectionMicroHeader("STACKABLE GPU CINEMA GRADING"))
+        btnOvFilmic = makePillMiniBtn("Grade:OFF", "#94A3B8") { actions.onToggleCinematicFilmic() }
         btnOvVivid = makePillMiniBtn("Vivid:OFF", "#94A3B8") { actions.onToggleAmoledVivid() }
         btnOvShadowBoost = makePillMiniBtn("Shadow+:OFF", "#94A3B8") { actions.onToggleShadowBoost() }
         btnOvColorTemp = makePillMiniBtn("Temp:NEUT", "#38BDF8") { actions.onCycleColorTemp() }
@@ -591,9 +697,9 @@ internal class SolFloatingPillController(
     }
 
     /**
-- Orientation-safe IME keyboard detector:
-- - Android 11+ (API 30+): strictly uses WindowInsets.Type.ime() (never false-triggers on screen rotation).
-- - Android 10 (API 29): tracks max viewport height separately per portrait/landscape orientation.
+     * Orientation-safe IME keyboard detector:
+     * - Android 11+ (API 30+): strictly uses WindowInsets.Type.ime() (never false-triggers on screen rotation).
+     * - Android 10 (API 29): tracks max viewport height separately per portrait/landscape orientation.
      */
     private fun attachInvisibleImeDetectorView() {
         if (imeDetectorView != null) return
@@ -645,6 +751,7 @@ internal class SolFloatingPillController(
     }
 
     fun detach() {
+        dismissKillRecoveryBanner()
         mainHandler.removeCallbacks(ghostAlphaRunnable)
         mainHandler.removeCallbacks(stopConfirmResetRunnable)
         pillExpanded = false
@@ -807,12 +914,21 @@ internal class SolFloatingPillController(
         stylePillControlBtn(btnOvUpscaler, "Scale:${s.upscalerMode}", isOn = s.upscalerMode != "BILINEAR", isSelector = true)
         stylePillControlBtn(btnOvFraming, "Frame:${s.framingMode}", isOn = s.framingMode != "FIT", isSelector = true)
         stylePillControlBtn(btnOvZoom, "Zoom:${s.smartZoomPercent}%", isOn = s.framingMode == "SMART" && s.smartZoomPercent > 100, isSelector = true)
-        stylePillControlBtn(btnOvFilmic, if (s.cinematicFilmic) "Filmic:ON" else "Filmic:OFF", isOn = s.cinematicFilmic)
+
+        val resolvedGrade = snap.cinemaGradeMode.ifBlank { if (s.cinematicFilmic) "AGX" else "OFF" }
+        val gradeTag = formatCompactCinemaGradeTag(resolvedGrade)
+        stylePillControlBtn(btnOvFilmic, gradeTag, isOn = !resolvedGrade.equals("OFF", ignoreCase = true), isSelector = true)
+
         stylePillControlBtn(btnOvVivid, if (s.amoledVivid) "Vivid:ON" else "Vivid:OFF", isOn = s.amoledVivid)
         stylePillControlBtn(btnOvShadowBoost, if (s.shadowBoost) "Shadow+:ON" else "Shadow+:OFF", isOn = s.shadowBoost)
-        stylePillControlBtn(btnOvColorTemp, "Temp:${s.colorTempFilter.take(4)}", isOn = s.colorTempFilter != "NEUTRAL", isSelector = true)
+        stylePillControlBtn(
+            btnOvColorTemp,
+            formatCompactColorTempTag(s.colorTempFilter),
+            isOn = !s.colorTempFilter.equals("NEUTRAL", ignoreCase = true),
+            isSelector = true
+        )
         stylePillControlBtn(btnOvFlip180, "Rot:${s.landscapeFlip}°", isOn = s.landscapeFlip == 180, isSelector = true)
-        stylePillControlBtn(btnOvSharpen, if (s.gpuSharpen) "Sharp:ON" else "Sharp:OFF", isOn = s.gpuSharpen)
+        stylePillControlBtn(btnOvSharpen, if (s.gpuSharpen) "RCAS:ON" else "RCAS:OFF", isOn = s.gpuSharpen)
 
         val showShortsControls = s.isVertical || s.dualFormatCompanionEnabled
         shortsStudioSection?.visibility = if (showShortsControls) View.VISIBLE else View.GONE
@@ -1130,5 +1246,20 @@ internal class SolFloatingPillController(
         private const val OVERLAY_PREFS = "solstream_overlay_ui_prefs"
         private const val KEY_OV_X = "ov_pos_x"
         private const val KEY_OV_Y = "ov_pos_y"
+
+        internal fun formatCompactCinemaGradeTag(mode: String): String = when (mode.uppercase(Locale.US)) {
+            "AGX" -> "Grade:AgX"
+            "BLOCKBUSTER" -> "Grade:BLKB"
+            "ESPORTS" -> "Grade:ESPT"
+            else -> "Grade:OFF"
+        }
+
+        internal fun formatCompactColorTempTag(temp: String): String = when (temp.uppercase(Locale.US)) {
+            "ICY" -> "Temp:ICY"
+            "COOL" -> "Temp:COOL"
+            "GOLDEN" -> "Temp:GOLD"
+            "WARM" -> "Temp:WARM"
+            else -> "Temp:NEUT"
+        }
     }
 }
