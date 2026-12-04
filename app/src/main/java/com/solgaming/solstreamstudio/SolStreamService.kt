@@ -1,9 +1,9 @@
 /*
-- ॐ नमः शिवाय (Om Namah Shivaya)
-- SolStream Studio — Ultra-Lightweight Mobile Gaming Broadcast Engine
-- Copyright (c) 2026 Sol (@Sol_CODM / github.com/PppP01). All rights reserved.
-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-- Commercial redistribution, rebranding, or app-store monetization prohibited without written license.
+ * ॐ नमः शिवाय (Om Namah Shivaya)
+ * SolStream Studio — Ultra-Lightweight Mobile Gaming Broadcast Engine
+ * Copyright (c) 2026 Sol (@Sol_CODM / github.com/PppP01). All rights reserved.
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * Commercial redistribution, rebranding, or app-store monetization prohibited without written license.
  */
 
 package com.solgaming.solstreamstudio
@@ -95,6 +95,7 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
     private var usingBackupUrl = false
 
     private val broadcastStarting = AtomicBoolean(false)
+    private val killRecoveryCheckedThisProcess = AtomicBoolean(false)
     @Volatile private var broadcastActive = false
     @Volatile private var benchmarkOnlyActive = false
     @Volatile private var rtmpConnected = false
@@ -173,9 +174,9 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
     }
 
     /**
-- Per-session primary RTMP callback wrapper holding a direct reference to the exact
-- RtmpClient instance it was created for (clientRef), so a delayed callback from a stopped
-- or replaced client can only disconnect its own old socket and never the active client.
+     * Per-session primary RTMP callback wrapper holding a direct reference to the exact
+     * RtmpClient instance it was created for (clientRef), so a delayed callback from a stopped
+     * or replaced client can only disconnect its own old socket and never the active client.
      */
     private class PrimaryRtmpCallback(
         private val sessionGen: Long,
@@ -245,7 +246,7 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
         override fun onCycleUpscaler() = cycleUpscalerLive()
         override fun onCycleFramingMode() = cycleFramingModeLive()
         override fun onCycleSmartZoom() = cycleSmartZoomLive()
-        override fun onToggleCinematicFilmic() = toggleCinematicFilmicLive()
+        override fun onToggleCinematicFilmic() = cycleCinemaGradeLive()
         override fun onToggleAmoledVivid() = toggleAmoledVividLive()
         override fun onToggleShadowBoost() = toggleShadowBoostLive()
         override fun onCycleColorTemp() = cycleColorTempLive()
@@ -291,6 +292,10 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
         super.onServiceConnected()
         instance = this
         notifyDashboardStateChanged()
+        // Wait 700ms so the Accessibility overlay token settles before checking for an unexpected OS kill
+        if (killRecoveryCheckedThisProcess.compareAndSet(false, true)) {
+            mainHandler.postDelayed({ maybeShowKillRecoveryPrompt() }, 700L)
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -304,7 +309,8 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
             ACTION_START_STREAM -> {
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
                 val resultData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
+                    intent.getParcelableExtra(EXTRA_RESULT_CODE_UNUSED_COMPAT, Intent::class.java)
+                        ?: intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
                 } else {
                     @Suppress("DEPRECATION")
                     intent.getParcelableExtra(EXTRA_RESULT_DATA)
@@ -325,8 +331,8 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
     }
 
     /**
-- Mandatory Android 15 / 16 / 17 (API 35+) Foreground Service timeout handler:
-- Saves the Session Report and stops the service cleanly so Google Play Vitals never flags an ANR.
+     * Mandatory Android 15 / 16 / 17 (API 35+) Foreground Service timeout handler:
+     * Saves the Session Report and stops the service cleanly so Google Play Vitals never flags an ANR.
      */
     override fun onTimeout(startId: Int, fgsType: Int) {
         DiagnosticsLogger.log(
@@ -353,6 +359,8 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
 
     override fun onDestroy() {
         unregisterThermalStatusListenerIfSupported()
+        cancelReconnectNotification()
+        pillController?.dismissKillRecoveryBanner()
         stopLiveBroadcast("Service destroyed")
         mainHandler.removeCallbacksAndMessages(null)
         try { rttProbeExecutor.shutdownNow() } catch (_: Exception) {}
@@ -365,6 +373,113 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
     private fun notifyDashboardStateChanged() {
         mainHandler.post {
             try { onStateChangedListener?.invoke() } catch (_: Exception) {}
+        }
+    }
+
+    // === v1.6.3 OVER-GAME OS-KILL RECOVERY PROMPT + BAL-SAFE FALLBACK NOTIFICATION ===
+
+    private fun maybeShowKillRecoveryPrompt() {
+        if (broadcastActive || benchmarkOnlyActive || broadcastStarting.get()) return
+        if (!DiagnosticsLogger.hasFreshUnfinishedLiveCheckpoint(this)) return
+
+        val recoveredReport = DiagnosticsLogger.getRecoveredLiveCheckpointReport(this).orEmpty()
+        if (recoveredReport.contains("Passive Thermal & Memory Profiler", ignoreCase = true)) {
+            return
+        }
+
+        val savedSettings = KeystoreVault.loadSettings(this)
+        if (KeystoreVault.buildActivePrimaryEndpoint(this, savedSettings).isNullOrBlank()) {
+            return
+        }
+
+        val hint = DiagnosticsLogger.readShortOsKillBannerHint(this)
+        postReconnectFallbackNotification(hint)
+
+        val ctrl = ensurePillController() ?: return
+        ctrl.showKillRecoveryBanner(
+            killReasonHint = hint,
+            onReconnectYes = { launchCaptureResumeOverGame(hint) },
+            onDismiss = {
+                cancelReconnectNotification()
+                if (!broadcastActive && !benchmarkOnlyActive) {
+                    detachFloatingOverlayPill()
+                }
+            }
+        )
+    }
+
+    private fun launchCaptureResumeOverGame(killHint: String?) {
+        val resumeIntent = Intent(this, CaptureResumeActivity::class.java).apply {
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_NO_ANIMATION or
+                    Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
+            )
+        }
+        try {
+            startActivity(resumeIntent)
+        } catch (e: Exception) {
+            // Strict OEM Android 15-17 BAL fallback: heads-up notification is always BAL-exempt
+            DiagnosticsLogger.log(
+                "RECONNECT_BAL",
+                "Direct overlay activity launch blocked (${e.javaClass.simpleName}); showing 1-tap reconnect notification."
+            )
+            postReconnectFallbackNotification(killHint)
+            Toast.makeText(
+                this,
+                "Tap the SolStream Reconnect notification at the top to resume live!",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    private fun postReconnectFallbackNotification(killHint: String?) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) return
+        }
+        try {
+            val resumeIntent = Intent(this, CaptureResumeActivity::class.java).apply {
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_NO_ANIMATION or
+                        Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
+                )
+            }
+            val pending = PendingIntent.getActivity(
+                this,
+                21,
+                resumeIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Notification.Builder(this, RECONNECT_CHANNEL_ID)
+            } else {
+                @Suppress("DEPRECATION")
+                Notification.Builder(this)
+            }
+            val hintSuffix = if (!killHint.isNullOrBlank()) " ($killHint)" else ""
+            val notif = builder
+                .setSmallIcon(R.drawable.ic_stat_stream)
+                .setContentTitle("Android closed SolStream$hintSuffix")
+                .setContentText("Tap here to reconnect your live stream over the game.")
+                .setContentIntent(pending)
+                .setAutoCancel(true)
+                .build()
+            (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
+                .notify(RECONNECT_NOTIF_ID, notif)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun cancelReconnectNotification() {
+        try {
+            (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
+                .cancel(RECONNECT_NOTIF_ID)
+        } catch (_: Exception) {
         }
     }
 
@@ -412,6 +527,9 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
 
     private fun startPassiveCompetitorBenchmark() {
         if (broadcastActive || benchmarkOnlyActive || broadcastStarting.get()) return
+        cancelReconnectNotification()
+        pillController?.dismissKillRecoveryBanner()
+
         val hasMicPerm = ContextCompat.checkSelfPermission(
             this,
             Manifest.permission.RECORD_AUDIO
@@ -495,10 +613,10 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
     }
 
     /**
-- Builds a fresh, clean RtmpClient instance configured with TLS Hostname Verification,
-- active RTMP Ping RTT tracking, setCheckServerAlive(false) (disabling Pedro's ICMP probe),
-- Network-Adaptive RTMP write chunk sizing (65535 Wi-Fi / 4096 Cellular & Custom),
-- negotiated video resolution/FPS/codec, and cached SPS/PPS/VPS headers.
+     * Builds a fresh, clean RtmpClient instance configured with TLS Hostname Verification,
+     * active RTMP Ping RTT tracking, setCheckServerAlive(false) (disabling Pedro's ICMP probe),
+     * Network-Adaptive RTMP write chunk sizing (65535 Wi-Fi / 4096 Cellular & Custom),
+     * negotiated video resolution/FPS/codec, and cached SPS/PPS/VPS headers.
      */
     private fun buildConfiguredPrimaryRtmpClient(sessionGen: Long, targetUrl: String): RtmpClient {
         val cb = PrimaryRtmpCallback(sessionGen, this)
@@ -531,6 +649,9 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
 
     private fun startLiveBroadcast(resultCode: Int, resultData: Intent) {
         if (broadcastActive || !broadcastStarting.compareAndSet(false, true)) return
+        cancelReconnectNotification()
+        pillController?.dismissKillRecoveryBanner()
+
         if (benchmarkOnlyActive) {
             stopLiveBroadcast("Switching to Live Broadcast")
             broadcastStarting.set(true)
@@ -539,11 +660,15 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
         CodecCapabilityProbe.isBroadcastStartingOrLive = true
 
         // Promote foreground service FIRST before any background wait or hardware setup
+        val hasMicPerm = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
         val notif = buildStreamNotification("Starting SolApex™ HyperStream broadcast...")
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 var fgMask = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && hasMicPerm) {
                     fgMask = fgMask or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
                 }
                 startForeground(NOTIF_ID, notif, fgMask)
@@ -1084,9 +1209,9 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
     }
 
     /**
-- Fast Network Handover Watcher (Wi-Fi <-> Cellular):
-- Detects when Android switches default internet routes and triggers a fast 300 ms
-- RTMP reconnect over the new network (re-evaluating adaptive chunk size).
+     * Fast Network Handover Watcher (Wi-Fi <-> Cellular):
+     * Detects when Android switches default internet routes and triggers a fast 300 ms
+     * RTMP reconnect over the new network (re-evaluating adaptive chunk size).
      */
     private fun registerFastNetworkHandoverWatcher(sessionGen: Long) {
         unregisterFastNetworkHandoverWatcher()
@@ -1266,6 +1391,8 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
         val wasLive = broadcastActive
         val wasBench = benchmarkOnlyActive
         broadcastStarting.set(false)
+        cancelReconnectNotification()
+        pillController?.dismissKillRecoveryBanner()
         if (!wasLive && !wasBench) {
             CodecCapabilityProbe.isBroadcastStartingOrLive = false
             return
@@ -1738,15 +1865,20 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
         videoPipeline?.keyboardBlurActive = shouldBlurBottomHalf
     }
 
-    private fun attachFloatingOverlayPill() {
-        if (pillController != null) return
-        val wm = windowManager ?: return
-        pillController = SolFloatingPillController(
+    private fun ensurePillController(): SolFloatingPillController? {
+        val existing = pillController
+        if (existing != null) return existing
+        val wm = windowManager ?: return null
+        return SolFloatingPillController(
             context = this,
             windowManager = wm,
             mainHandler = mainHandler,
             actions = pillActions
-        ).apply { attach() }
+        ).also { pillController = it }
+    }
+
+    private fun attachFloatingOverlayPill() {
+        ensurePillController()?.attach()
     }
 
     private fun detachFloatingOverlayPill() {
@@ -1800,7 +1932,8 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
             totalRamGb = cachedTotalRamGb,
             availRamGb = cachedAvailRamGb,
             activeAuxCount = activeAuxCount,
-            loupesPaused = vPipe?.liveShortsLoupesPaused == true
+            loupesPaused = vPipe?.liveShortsLoupesPaused == true,
+            cinemaGradeMode = activeSettings.cinemaGradeMode
         )
     }
 
@@ -1847,6 +1980,16 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
         }
         pillController?.refreshExpandedControls()
         notifyDashboardStateChanged()
+    }
+
+    private fun showFilterClashTipIfAny(s: StreamSettings) {
+        KeystoreVault.resolveFilterClashTip(
+            cinemaGradeMode = s.cinemaGradeMode,
+            colorTempFilter = s.colorTempFilter,
+            amoledVivid = s.amoledVivid
+        )?.let { tip ->
+            Toast.makeText(this, tip, Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun toggleMicMuteLive() {
@@ -2065,19 +2208,34 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
         saveAndPushSettings(activeSettings.copy(smartZoomPercent = next, framingMode = nextFraming))
     }
 
-    private fun toggleCinematicFilmicLive() =
-        saveAndPushSettings(activeSettings.copy(cinematicFilmic = !activeSettings.cinematicFilmic))
+    private fun cycleCinemaGradeLive() {
+        val order = KeystoreVault.CINEMA_GRADE_ORDER
+        val curIdx = order.indexOf(activeSettings.cinemaGradeMode.uppercase(Locale.US))
+        val next = order[(curIdx + 1) % order.size]
+        val updated = activeSettings.copy(
+            cinemaGradeMode = next,
+            cinematicFilmic = (next != "OFF")
+        )
+        saveAndPushSettings(updated)
+        showFilterClashTipIfAny(updated)
+    }
 
-    private fun toggleAmoledVividLive() =
-        saveAndPushSettings(activeSettings.copy(amoledVivid = !activeSettings.amoledVivid))
+    private fun toggleAmoledVividLive() {
+        val updated = activeSettings.copy(amoledVivid = !activeSettings.amoledVivid)
+        saveAndPushSettings(updated)
+        if (updated.amoledVivid) showFilterClashTipIfAny(updated)
+    }
 
     private fun toggleShadowBoostLive() =
         saveAndPushSettings(activeSettings.copy(shadowBoost = !activeSettings.shadowBoost))
 
     private fun cycleColorTempLive() {
-        val order = listOf("NEUTRAL", "WARM", "COOL")
-        val next = order[(order.indexOf(activeSettings.colorTempFilter) + 1) % order.size]
-        saveAndPushSettings(activeSettings.copy(colorTempFilter = next))
+        val order = KeystoreVault.COLOR_TEMP_ORDER
+        val curIdx = order.indexOf(activeSettings.colorTempFilter.uppercase(Locale.US))
+        val next = order[(curIdx + 1) % order.size]
+        val updated = activeSettings.copy(colorTempFilter = next)
+        saveAndPushSettings(updated)
+        showFilterClashTipIfAny(updated)
     }
 
     private fun toggleLandscapeFlipLive() {
@@ -2439,6 +2597,16 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
                 setShowBadge(false)
             }
             nm.createNotificationChannel(ch)
+
+            val reconnCh = NotificationChannel(
+                RECONNECT_CHANNEL_ID,
+                "Stream Recovery Alerts",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "1-tap reconnect alert if Android closes SolStream during a live broadcast"
+                setShowBadge(false)
+            }
+            nm.createNotificationChannel(reconnCh)
         }
     }
 
@@ -2509,9 +2677,12 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
 
         const val EXTRA_RESULT_CODE = "extra_result_code"
         const val EXTRA_RESULT_DATA = "extra_result_data"
+        private const val EXTRA_RESULT_CODE_UNUSED_COMPAT = "extra_result_data_compat"
 
         private const val CHANNEL_ID = "solstream_live_channel"
+        private const val RECONNECT_CHANNEL_ID = "solstream_reconnect_channel"
         private const val NOTIF_ID = 1001
+        private const val RECONNECT_NOTIF_ID = 1002
 
         val MASTER_BITRATE_LADDER_KBPS = intArrayOf(
             500, 800, 1000, 1500, 2000, 3000, 4500, 6000, 8000, 10000, 12000, 14000,
@@ -2551,6 +2722,17 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
 
         val isGlipBenchmarkRunning: Boolean
             get() = instance?.benchmarkOnlyActive == true
+
+        fun cancelReconnectPromptIfVisible(context: Context) {
+            try {
+                (context.applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
+                    .cancel(RECONNECT_NOTIF_ID)
+            } catch (_: Exception) {
+            }
+            instance?.let { svc ->
+                svc.mainHandler.post { svc.pillController?.dismissKillRecoveryBanner() }
+            }
+        }
 
         fun pushLiveSettingsIfRunning(settings: StreamSettings) {
             val svc = instance ?: return
@@ -2652,9 +2834,9 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
             SolReportArchiveStore.clearReports(context)
 
         /**
-- Network-Adaptive RTMP Write Chunk Size:
-- 65,535 bytes (64 KB) on Wi-Fi/Ethernet for major broadcast ingests (YouTube, Twitch, Kick)
-- 4,096 bytes (4 KB) on Mobile Data/Cellular AND unknown custom RTMP relays
+         * Network-Adaptive RTMP Write Chunk Size:
+         * 65,535 bytes (64 KB) on Wi-Fi/Ethernet for major broadcast ingests (YouTube, Twitch, Kick)
+         * 4,096 bytes (4 KB) on Mobile Data/Cellular AND unknown custom RTMP relays
          */
         internal fun resolveAdaptiveRtmpChunkSize(
             isWifiOrEthernet: Boolean,
