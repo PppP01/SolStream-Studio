@@ -1,15 +1,15 @@
 /*
-- ॐ नमः शिवाय (Om Namah Shivaya)
-- SolStream Studio — Ultra-Lightweight Mobile Gaming Broadcast Engine
-- Copyright (c) 2026 Sol (@Sol_CODM / github.com/PppP01). All rights reserved.
-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-- Commercial redistribution, rebranding, or app-store monetization prohibited without written license.
+ * ॐ नमः शिवाय (Om Namah Shivaya)
+ * SolStream Studio — Ultra-Lightweight Mobile Gaming Broadcast Engine
+ * Copyright (c) 2026 Sol (@Sol_CODM / github.com/PppP01). All rights reserved.
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * Commercial redistribution, rebranding, or app-store monetization prohibited without written license.
  */
 
 package com.solgaming.solstreamstudio
 
+import android.app.ActivityManager
 import android.content.Context
-import android.content.Intent
 import android.content.IntentFilter
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
@@ -92,7 +92,26 @@ data class BenchmarkSnapshot(
 
 object DiagnosticsLogger {
 
-    const val ENGINE_VERSION = "v1.6.2"
+    const val ENGINE_VERSION = "v1.6.3"
+    const val RECONNECT_FRESH_WINDOW_MS = 180_000L // 3 minutes (60s checkpoint + OS restart headroom)
+
+    // Standard AOSP ApplicationExitInfo reason codes (kept as pure constants for Android 10 & JVM unit test safety)
+    internal const val EXIT_REASON_EXIT_SELF = 1
+    internal const val EXIT_REASON_SIGNALED = 2
+    internal const val EXIT_REASON_LOW_MEMORY = 3
+    internal const val EXIT_REASON_CRASH = 4
+    internal const val EXIT_REASON_CRASH_NATIVE = 5
+    internal const val EXIT_REASON_ANR = 6
+    internal const val EXIT_REASON_INITIALIZATION_FAILURE = 7
+    internal const val EXIT_REASON_PERMISSION_CHANGE = 8
+    internal const val EXIT_REASON_EXCESSIVE_RESOURCE_USAGE = 9
+    internal const val EXIT_REASON_USER_REQUESTED = 10
+    internal const val EXIT_REASON_USER_STOPPED = 11
+    internal const val EXIT_REASON_DEPENDENCY_DIED = 12
+    internal const val EXIT_REASON_OTHER = 13
+    internal const val EXIT_REASON_FREEZER = 14
+    internal const val EXIT_REASON_PACKAGE_STATE_CHANGE = 15
+    internal const val EXIT_REASON_PACKAGE_UPDATED = 16
 
     private const val MAX_EVENTS = 160
     private const val MAX_CLIPS = 60
@@ -179,16 +198,16 @@ object DiagnosticsLogger {
     }
 
     /**
-- Prevents idle post-stop report views from overwriting locked end-of-stream power,
-- thermal headroom, battery %, and heap metrics.
+     * Prevents idle post-stop report views from overwriting locked end-of-stream power,
+     * thermal headroom, battery %, and heap metrics.
      */
     internal fun shouldSampleHealthOnReport(isLive: Boolean): Boolean {
         return isLive || sessionStartMs == 0L || !isSessionFinalized
     }
 
     /**
-- Shows "COMPETITOR vs. SOLSTREAM" only when a competitor benchmark actually exists;
-- otherwise labels the saved SolStream entry clearly as a previous SolStream session.
+     * Shows "COMPETITOR vs. SOLSTREAM" only when a competitor benchmark actually exists;
+     * otherwise labels the saved SolStream entry clearly as a previous SolStream session.
      */
     internal fun resolveBenchmarkSectionHeader(hasCompetitorBenchmark: Boolean): String {
         return if (hasCompetitorBenchmark) {
@@ -199,8 +218,143 @@ object DiagnosticsLogger {
     }
 
     /**
-- Verifies a sysfs /sys/class/thermal/thermal_zoneN/type string represents a real CPU/SoC/GPU
-- silicon sensor and explicitly rejects battery, charger, USB, skin, and RF sensors.
+     * Returns true when an unfinished live checkpoint was written recently enough to warrant
+     * showing the over-game Reconnect banner (allows a -15s guard for minor NTP clock syncs).
+     */
+    internal fun isCheckpointFreshForReconnect(
+        savedMs: Long,
+        nowMs: Long,
+        maxAgeMs: Long = RECONNECT_FRESH_WINDOW_MS
+    ): Boolean {
+        if (savedMs <= 0L || maxAgeMs <= 0L) return false
+        val ageMs = nowMs - savedMs
+        return ageMs in -15_000L..maxAgeMs
+    }
+
+    /**
+     * Translates an Android 11+ ApplicationExitInfo record into a plain-English diagnostic verdict
+     * showing the exact kernel/OS kill reason, memory footprint at death, and 12-hour timestamp.
+     */
+    internal fun formatApplicationExitSummary(
+        reason: Int,
+        status: Int,
+        pssKb: Long,
+        rssKb: Long,
+        description: String?,
+        timestampMs: Long,
+        timeZone: TimeZone? = null
+    ): String {
+        val reasonText = when (reason) {
+            EXIT_REASON_LOW_MEMORY ->
+                "Killed by Android Low Memory Killer (LMKD) — Game + OS filled device RAM"
+            EXIT_REASON_SIGNALED -> {
+                if (status == 9) {
+                    "Terminated by OS kernel signal SIGKILL (9) — Memory (LMKD) or OEM thermal/battery reaper"
+                } else {
+                    "Terminated by OS signal ($status)"
+                }
+            }
+            EXIT_REASON_CRASH_NATIVE ->
+                "Native C / GPU driver crash (status=$status)"
+            EXIT_REASON_CRASH ->
+                "Unhandled Java/Kotlin exception crash"
+            EXIT_REASON_ANR ->
+                "Main thread timeout (ANR)"
+            EXIT_REASON_EXCESSIVE_RESOURCE_USAGE ->
+                "Killed by OS for excessive CPU/thermal resource usage"
+            EXIT_REASON_USER_REQUESTED ->
+                "Closed by user (swiped from Recents or Force Stopped)"
+            EXIT_REASON_USER_STOPPED ->
+                "Stopped because Android user profile stopped"
+            EXIT_REASON_FREEZER ->
+                "Killed while frozen by Android Cached App Freezer"
+            EXIT_REASON_PERMISSION_CHANGE ->
+                "Restarted after runtime permission change"
+            EXIT_REASON_PACKAGE_STATE_CHANGE, EXIT_REASON_PACKAGE_UPDATED ->
+                "Stopped due to app update or package state change"
+            EXIT_REASON_DEPENDENCY_DIED ->
+                "Stopped because a system dependency process died"
+            EXIT_REASON_EXIT_SELF ->
+                "Process exited normally (status=$status)"
+            EXIT_REASON_OTHER ->
+                "Killed by Android / OEM background manager (REASON_OTHER)"
+            else ->
+                "OS Exit Reason #$reason (status=$status)"
+        }
+        val memParts = mutableListOf<String>()
+        if (pssKb > 0L) memParts.add("PSS ${pssKb / 1024L} MB")
+        if (rssKb > 0L) memParts.add("RSS ${rssKb / 1024L} MB")
+        val memStr = if (memParts.isNotEmpty()) " | At Exit: ${memParts.joinToString(", ")}" else ""
+        val cleanDesc = redactSecrets(description?.trim().orEmpty()).take(120)
+        val descStr = if (cleanDesc.isNotEmpty()) " | OS Detail: $cleanDesc" else ""
+        val timeStr = if (timestampMs > 0L) " at ${formatWallClock12Hour(timestampMs, timeZone)}" else ""
+        return "$reasonText$timeStr$memStr$descStr"
+    }
+
+    /**
+     * Compact 2–4 word kill cause label for the floating over-game Reconnect banner.
+     */
+    internal fun formatShortKillReasonBannerHint(
+        reason: Int,
+        status: Int,
+        description: String?
+    ): String {
+        val descLow = description?.lowercase(Locale.US).orEmpty()
+        return when {
+            reason == EXIT_REASON_LOW_MEMORY || descLow.contains("lmk") -> "Low RAM (LMKD)"
+            reason == EXIT_REASON_SIGNALED && status == 9 -> "OS SIGKILL / RAM"
+            reason == EXIT_REASON_EXCESSIVE_RESOURCE_USAGE || descLow.contains("therm") -> "Thermal / CPU Limit"
+            reason == EXIT_REASON_CRASH_NATIVE -> "GPU / Native Crash"
+            reason == EXIT_REASON_ANR -> "App Timeout (ANR)"
+            reason == EXIT_REASON_CRASH -> "App Crash"
+            reason == EXIT_REASON_FREEZER -> "OS App Freezer"
+            reason == EXIT_REASON_OTHER -> "OEM Reaper"
+            else -> "OS Closed App"
+        }
+    }
+
+    /**
+     * Reads the most recent Android 11+ ApplicationExitInfo record for this package.
+     * Safe no-op (returns null) on Android 10 (API 29) and requires zero permissions.
+     */
+    fun readLastOsKillDiagnosis(context: Context): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        return try {
+            val appCtx = context.applicationContext ?: context
+            val am = appCtx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return null
+            val reasons = am.getHistoricalProcessExitReasons(appCtx.packageName, 0, 5)
+            val exit = reasons.firstOrNull() ?: return null
+            formatApplicationExitSummary(
+                reason = exit.reason,
+                status = exit.status,
+                pssKb = exit.pss,
+                rssKb = exit.rss,
+                description = exit.description,
+                timestampMs = exit.timestamp
+            )
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * Reads a compact kill cause hint from Android 11+ ApplicationExitInfo for the over-game banner.
+     */
+    fun readShortOsKillBannerHint(context: Context): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        return try {
+            val appCtx = context.applicationContext ?: context
+            val am = appCtx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return null
+            val exit = am.getHistoricalProcessExitReasons(appCtx.packageName, 0, 3).firstOrNull() ?: return null
+            formatShortKillReasonBannerHint(exit.reason, exit.status, exit.description)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * Verifies a sysfs /sys/class/thermal/thermal_zoneN/type string represents a real CPU/SoC/GPU
+     * silicon sensor and explicitly rejects battery, charger, USB, skin, and RF sensors.
      */
     internal fun isVerifiedSocThermalZoneType(rawType: String): Boolean {
         val t = rawType.trim().lowercase(Locale.US)
@@ -212,8 +366,8 @@ object DiagnosticsLogger {
     }
 
     /**
-- Parses sysfs thermal_zone temp readings reported in millidegrees (42500 -> 42.5°C),
-- decidegrees (425 -> 42.5°C), or whole degrees (42 -> 42.0°C). Returns -1f if out of range.
+     * Parses sysfs thermal_zone temp readings reported in millidegrees (42500 -> 42.5°C),
+     * decidegrees (425 -> 42.5°C), or whole degrees (42 -> 42.0°C). Returns -1f if out of range.
      */
     internal fun parseThermalZoneTempC(rawValue: Long): Float {
         val degC = when {
@@ -294,8 +448,8 @@ object DiagnosticsLogger {
     }
 
     /**
-- Snapshots the live active microphone status right BEFORE cleanupResources() stops the audio
-- engine so the final Session Report header always shows the true active mic status instead of "MIC STOPPED".
+     * Snapshots the live active microphone status right BEFORE cleanupResources() stops the audio
+     * engine so the final Session Report header always shows the true active mic status instead of "MIC STOPPED".
      */
     @Synchronized
     fun lockFinalMicStatusBeforeStop() {
@@ -460,6 +614,21 @@ object DiagnosticsLogger {
         }
     }
 
+    fun hasFreshUnfinishedLiveCheckpoint(
+        context: Context,
+        maxAgeMs: Long = RECONNECT_FRESH_WINDOW_MS
+    ): Boolean {
+        return try {
+            val prefs = (context.applicationContext ?: context).getSharedPreferences(PREFS_BENCH, Context.MODE_PRIVATE)
+            if (!prefs.getBoolean(KEY_LIVE_CHECKPOINT_ACTIVE, false)) return false
+            if (prefs.getString(KEY_LIVE_CHECKPOINT_REPORT, null).isNullOrBlank()) return false
+            val savedMs = prefs.getLong(KEY_LIVE_CHECKPOINT_SAVED_MS, 0L)
+            isCheckpointFreshForReconnect(savedMs, System.currentTimeMillis(), maxAgeMs)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     fun getRecoveredLiveCheckpointSummaryLabel(context: Context): String? {
         return try {
             val prefs = (context.applicationContext ?: context).getSharedPreferences(PREFS_BENCH, Context.MODE_PRIVATE)
@@ -475,7 +644,13 @@ object DiagnosticsLogger {
             val prefs = (context.applicationContext ?: context).getSharedPreferences(PREFS_BENCH, Context.MODE_PRIVATE)
             if (!prefs.getBoolean(KEY_LIVE_CHECKPOINT_ACTIVE, false)) return null
             val raw = prefs.getString(KEY_LIVE_CHECKPOINT_REPORT, null)?.takeIf { it.isNotBlank() } ?: return null
-            "=== RECOVERED 60s LIVE CHECKPOINT (Session Ended Unexpectedly by OS) ===\n$raw"
+            val exitVerdict = readLastOsKillDiagnosis(context)
+            val exitLine = if (!exitVerdict.isNullOrBlank()) {
+                "OS Kill Verdict (Android ApplicationExitInfo): $exitVerdict\n"
+            } else {
+                ""
+            }
+            "=== RECOVERED 60s LIVE CHECKPOINT (Session Ended Unexpectedly by OS) ===\n$exitLine$raw"
         } catch (_: Exception) {
             null
         }
@@ -543,8 +718,8 @@ object DiagnosticsLogger {
     }
 
     /**
-- Updates the negotiated hardware pipeline summary after video/audio initialization succeeds
-- without clearing early [GL_INIT], [VIDEO_FMT], [GAME_AUDIO], or [AUDIO_ENC] startup events.
+     * Updates the negotiated hardware pipeline summary after video/audio initialization succeeds
+     * without clearing early [GL_INIT], [VIDEO_FMT], [GAME_AUDIO], or [AUDIO_ENC] startup events.
      */
     @Synchronized
     fun updateActivePipelineAndCheckpoint(context: Context, pipelineDesc: String) {
@@ -667,7 +842,7 @@ object DiagnosticsLogger {
 
     fun readBatteryTempC(context: Context): Float {
         return try {
-            val intent = (context.applicationContext ?: context).registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val intent = (context.applicationContext ?: context).registerReceiver(null, IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED))
             val tenths = intent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1) ?: -1
             if (tenths in 50..850) tenths / 10.0f else 0f
         } catch (_: Exception) {
@@ -676,9 +851,9 @@ object DiagnosticsLogger {
     }
 
     /**
-- Reads peak temperature across verified CPU/SoC/GPU thermal zones only (checking each zone's `type`
-- file first). Per-zone error handling prevents a single unreadable sysfs node from aborting the scan.
-- Supports millidegrees, decidegrees, and whole degrees. Returns -1f if SELinux blocks /sys/class/thermal.
+     * Reads peak temperature across verified CPU/SoC/GPU thermal zones only (checking each zone's `type`
+     * file first). Per-zone error handling prevents a single unreadable sysfs node from aborting the scan.
+     * Supports millidegrees, decidegrees, and whole degrees. Returns -1f if SELinux blocks /sys/class/thermal.
      */
     private fun readOptionalSocTempC(): Float {
         var maxSocTemp = -1f
@@ -705,7 +880,7 @@ object DiagnosticsLogger {
 
     fun readBatteryPercentage(context: Context): Int {
         return try {
-            val intent = (context.applicationContext ?: context).registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val intent = (context.applicationContext ?: context).registerReceiver(null, IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED))
             val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
             val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
             if (level >= 0 && scale > 0) ((level * 100) / scale).coerceIn(0, 100) else 100
@@ -716,7 +891,7 @@ object DiagnosticsLogger {
 
     fun isBatteryChargingOrPlugged(context: Context): Boolean {
         return try {
-            val intent = (context.applicationContext ?: context).registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val intent = (context.applicationContext ?: context).registerReceiver(null, IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED))
             val plugged = intent?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0
             plugged != 0
         } catch (_: Exception) {
