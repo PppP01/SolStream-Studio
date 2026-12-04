@@ -1,9 +1,9 @@
 /*
-- ॐ नमः शिवाय (Om Namah Shivaya)
-- SolStream Studio — Ultra-Lightweight Mobile Gaming Broadcast Engine
-- Copyright (c) 2026 Sol (@Sol_CODM / github.com/PppP01). All rights reserved.
-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-- Commercial redistribution, rebranding, or app-store monetization prohibited without written license.
+ * ॐ नमः शिवाय (Om Namah Shivaya)
+ * SolStream Studio — Ultra-Lightweight Mobile Gaming Broadcast Engine
+ * Copyright (c) 2026 Sol (@Sol_CODM / github.com/PppP01). All rights reserved.
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * Commercial redistribution, rebranding, or app-store monetization prohibited without written license.
  */
 
 package com.solgaming.solstreamstudio.ui
@@ -51,9 +51,9 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
-- Modular dashboard dialogs, visual user guide cards, YouTube Shorts 9:16 Safe-Zone Previewer,
-- Accessibility prominent disclosure, Session Reports / Saved Clips viewers,
-- and 5-Metric Network Analyzer.
+ * Modular dashboard dialogs, visual user guide cards, YouTube Shorts 9:16 Safe-Zone Previewer,
+ * Accessibility prominent disclosure, Session Reports / Saved Clips viewers,
+ * and 5-Metric Network Analyzer.
  */
 object DashboardDialogs {
 
@@ -102,10 +102,9 @@ object DashboardDialogs {
     }
 
     /**
-- In-App 9:16 YouTube Shorts Safe-Zone Visual Previewer (v1.6.1 SolShorts™ Studio).
-- Mirrors SolHudAndQrRenderer.computeShortsTopLayout() and SolVideoPipeline.kt's exact NDC math
-- so users can inspect gameplay height, ABOVE_CHAT shift, 55%/38% Tactical Loupes,
-- Shorts Pro Header safe-stacking below YT's 15% top bar, and Shorts UI dead zones before going live.
+     * In-App 9:16 YouTube Shorts Safe-Zone Visual Previewer (v1.6.3 SolShorts™ Studio).
+     * Mirrors SolHudAndQrRenderer.computeShortsTopLayout() and SolVideoPipeline.kt's exact NDC math
+     * across phones (16:9..21:9) AND Android tablets (4:3..16:10).
      */
     fun showShortsSafeZonePreviewDialog(
         activity: Activity,
@@ -114,7 +113,7 @@ object DashboardDialogs {
         val dm = activity.resources.displayMetrics
         val panelLong = max(dm.widthPixels, dm.heightPixels).coerceAtLeast(1280)
         val panelShort = min(dm.widthPixels, dm.heightPixels).coerceAtLeast(720)
-        val srcAspect = (panelLong.toFloat() / panelShort.toFloat()).coerceIn(1.75f, 2.35f)
+        val srcAspect = (panelLong.toFloat() / panelShort.toFloat()).coerceIn(1.25f, 2.40f)
         val dstAspect = 9.0f / 16.0f
 
         val framing = settings.framingMode.uppercase(Locale.US)
@@ -334,7 +333,7 @@ object DashboardDialogs {
             val mainText = if (framing == "SMART") "GAMEPLAY ($framing $zoomPct%)" else "GAMEPLAY ($framing)"
             canvas.drawText(mainText, w * 0.5f, gameCenterY + (3.5f * density), labelPaint)
 
-            // 3. Shared v1.6.1 Shorts Top-Area Safe Stack (Row 1 Pro Overlays + Row 2 55%/38% Loupes)
+            // 3. Shared Shorts Top-Area Safe Stack (Row 1 Pro Overlays + Row 2 55%/38% Loupes)
             val scoreCrop = if (framing != "FILL") {
                 SolVideoPipeline.resolveShortsLoupeSourceCrop(settings.shortsScoreLoupe, isMinimap = false)
             } else {
@@ -544,7 +543,7 @@ object DashboardDialogs {
                 badgeText = "CARD 1 • 3-STEP QUICK START",
                 titleText = "Go Live in Under 60 Seconds",
                 bodyContent = "1. Paste your YouTube, Twitch, or Kick Stream Key in Card 2 (AES-256 Hardware Keystore encrypted).\n" +
-                    "2. Pick your Device Tier (Card 0), One-Tap Studio Profile (Card 2), and Gender Voice Profile (Card 4) — HPF, bitrate, and platform limits auto-sync.\n" +
+                    "2. Pick your Device Tier (Card 0), One-Tap Studio Profile (Card 2), and Gender Voice Profile (Card 4) — HPF, cinema grading, bitrate, and platform limits auto-sync.\n" +
                     "3. Tap GO LIVE. In YouTube Studio, keep 'Turn on manual settings' OFF so one key works for both 16:9 and 9:16 Shorts. (Internal game audio capture depends on each game permitting Android AudioPlaybackCapture.)",
                 accentHex = "#00E5FF"
             )
@@ -568,9 +567,9 @@ object DashboardDialogs {
         val antiKillCard = makeGuideCard(
             context = activity,
             badgeText = "CARD 3 • PREVENT 3-HOUR STREAM CUTS",
-            titleText = "Long-Stream Anti-Kill Checklist",
+            titleText = "Long-Stream Anti-Kill & Over-Game Reconnect",
             bodyContent = "$detectedAntiKillBlock\n\n" +
-                "• 60-Second Auto-Checkpoint: Even if Android forcefully kills the process, your live telemetry and ★ Saved Clips are safely checkpointed every 60 seconds without overwriting past report history.\n" +
+                "• Exact OS Kill Diagnostics (Android 11+) & Over-Game Reconnect: If Android unexpectedly closes SolStream during a marathon stream, SolStream logs the exact kernel kill reason (ApplicationExitInfo), auto-archives your 60s checkpoint into Past History, and pops an over-game Reconnect prompt so you can resume live without leaving your match.\n" +
                 "• Fast Network Handover: Switching between Wi-Fi and 5G triggers a fast automatic RTMP reconnect over the new route.",
             accentHex = "#10B981"
         )
@@ -584,12 +583,12 @@ object DashboardDialogs {
         guideContainer.addView(
             makeGuideCard(
                 context = activity,
-                badgeText = "CARD 4 • SOLSHORTS™ STUDIO, PRO OVERLAYS & PILL",
-                titleText = "9:16 Tactical Loupes, Safe-Zone Anchor, SolHUD™ & Thumbnails",
-                bodyContent = "• SolShorts™ Studio (Opt-In, Zero Locks/Caps): Keep 135–150% zoomed gameplay big while docking zero-copy Score+Killfeed (55%) & tight-cropped Minimap (38%) Loupes strictly below YouTube's 15% top bar. Use the 1-tap Loupes: ON/HIDE button in the Floating Pill to hide both Loupes in lobbies without losing your chosen crops.\n" +
-                    "• Floating Pill: Double-tap or hold the compact pill to open 3 tabs (Audio, Video, Bitrate/Net) with separate App CPU % and Android Thermal Pressure % telemetry. Tap 📸 Shot in Video tab to save a clean pill-free 1080p YouTube thumbnail to Pictures/SolStream/.\n" +
-                    "• Pro Overlays (Opt-In, 0 MB VRAM When OFF): Turn on SolHUD™ (smoothed live FPS • °C • Mbps visible even in Single-App Capture), offline Corner QR (YouTube / Discord / Creator Links), or zero-camera 2-PNG PNGTuber Avatar — Shorts Pro Header auto-stacks all three cleanly with zero overlap.\n" +
-                    "• Safe Notification Shade: Exactly 3 quick actions (Mute Mic, Scene/BRB, ★ Clip) — Stop is safely locked inside the app & Floating Pill with 2-tap confirm.",
+                badgeText = "CARD 4 • SOLCORE™ CINEMA, SOLPHASELOCK™ & SOLSHORTS™",
+                titleText = "Cinema Grading, AMD RCAS, 9:16 Loupes & SolHUD™",
+                bodyContent = "• Single-Pass Cinema Video Engine (0% CPU): Stack AgX Cinema, Blockbuster (Gold & Teal 256×16 3D LUT), or Esports Clarity with True AMD RCAS (halo-free sharpen), Adaptive Dark-Corner Boost, Perceptual Vivid Pop, and 5-Step Kelvin Temp (ICY / COOL / NEUTRAL / GOLDEN / WARM) across 360p–4K.\n" +
+                    "• SolPhaseLock™ & 5-Tap Kawase Blur: Locks 60/30 FPS capture cleanly to 60/120 Hz display VSYNC windows while cutting Shorts/Privacy blur GPU load by ~44%.\n" +
+                    "• SolShorts™ Studio & Pro Overlays: Dock zero-copy Score+Killfeed (55%) & Minimap (38%) Loupes below YouTube's 15% header (with 1-tap Lobby Pause), opt-in SolHUD™, offline Corner QR, PNGTuber Avatar, and pill-free 1080p 📸 Shot thumbnails.\n" +
+                    "• Safe Notification Shade: Exactly 3 quick actions (Mute Mic, Scene/BRB, ★ Clip) — Stop stays safely locked inside the app & Floating Pill with 2-tap confirm.",
                 accentHex = "#38BDF8"
             )
         )
