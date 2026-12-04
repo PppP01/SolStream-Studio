@@ -38,6 +38,16 @@
             </intent-filter>
         </activity>
 
+        <!-- Translucent over-game MediaProjection re-approval bridge for unexpected OS-kill recovery (no orientation lock for Android 17 tablets/foldables) -->
+        <activity
+            android:name=".CaptureResumeActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:launchMode="singleTop"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|uiMode"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
         <service
             android:name=".SolStreamService"
             android:exported="true"
