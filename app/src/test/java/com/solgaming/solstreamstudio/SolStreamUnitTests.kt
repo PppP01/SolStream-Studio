@@ -12,6 +12,7 @@ import android.media.MediaCodec
 import android.media.MediaFormat
 import android.os.BatteryManager
 import android.os.PowerManager
+import com.pedro.common.VideoCodec
 import com.solgaming.solstreamstudio.recorder.SolHudAndQrRenderer
 import com.solgaming.solstreamstudio.ui.DashboardDialogs
 import org.junit.Assert.assertEquals
@@ -21,9 +22,12 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.nio.ByteBuffer
 import java.util.TimeZone
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -1007,11 +1011,11 @@ class SolStreamUnitTests {
         assertEquals("SOL LUXE 3.0 (Pure Condenser)", MicDspProcessor.presetDisplayName("SOL_LUXE"))
     }
 
-    // === PHASE 1 (v1.5.0 – v1.6.3) UNIT TESTS ===
+    // === PHASE 1 (v1.5.0 – v1.6.4) UNIT TESTS ===
 
     @Test
     fun diagnosticsReportFreeze_stopsResamplingAfterSessionFinalized() {
-        assertEquals("v1.6.3", DiagnosticsLogger.ENGINE_VERSION)
+        assertEquals("v1.6.4", DiagnosticsLogger.ENGINE_VERSION)
         try {
             DiagnosticsLogger.resetSessionLifecycleForTests()
             assertEquals(0, DiagnosticsLogger.reconnectAttempts)
@@ -1193,7 +1197,7 @@ class SolStreamUnitTests {
         assertTrue(ytQr.modules[ytQr.size - 8][8])
 
         val discordQr = SolHudAndQrRenderer.encodeQrMatrix(
-            "https://discord.gg/solgaming-codm-community?ref=solstream_studio_live_v163"
+            "https://discord.gg/solgaming-codm-community?ref=solstream_studio_live_v164"
         )
         assertNotNull(discordQr)
         assertEquals(5, discordQr!!.version)
@@ -1958,34 +1962,53 @@ class SolStreamUnitTests {
         assertEquals("https://play.google.com/store/apps/details?id=com.solgaming.solstreamstudio", webUrl)
     }
 
-    // === v1.6.0 SOLSHORTS™ STUDIO & POST-CALL BT SCO SETTLE UNIT TESTS ===
+    // === v1.6.0 – v1.6.4 SOLSHORTS™ STUDIO & POST-CALL BT SCO SETTLE UNIT TESTS ===
 
     @Test
-    fun shortsCaptureCooler_scales2340x1080To1600x738AndRespectsOffToggle() {
-        val (wSmart, hSmart) = SolVideoPipeline.scaleCaptureForShortsCooler(
+    fun shortsCaptureCooler_adapts1600CoolAnd1920SharpForZoomLoupesAndOffToggle() {
+        // FIT or mild zoom (<=125%) without Loupes -> 1600x738 (-53% SurfaceFlinger bandwidth)
+        val (wFit, hFit) = SolVideoPipeline.scaleCaptureForShortsCooler(
             rawW = 2340,
             rawH = 1080,
-            framingMode = "SMART",
-            smartZoomPercent = 150,
-            coolerEnabled = true
+            framingMode = "FIT",
+            smartZoomPercent = 100,
+            coolerEnabled = true,
+            hasActiveLoupes = false
         )
-        assertEquals(1600, wSmart)
-        assertEquals(738, hSmart)
-        assertEquals(0, wSmart % 2)
-        assertEquals(0, hSmart % 2)
+        assertEquals(1600, wFit)
+        assertEquals(738, hFit)
+        assertEquals(0, wFit % 2)
+        assertEquals(0, hFit % 2)
 
         assertEquals(
+            1600 to 738,
+            SolVideoPipeline.scaleCaptureForShortsCooler(2340, 1080, "SMART", 115, coolerEnabled = true, hasActiveLoupes = false)
+        )
+
+        // SMART >= 135%, FILL, OR active Tactical Loupes -> 1920x886 (zero double-upscaling + sharper Minimap)
+        assertEquals(
             1920 to 886,
-            SolVideoPipeline.scaleCaptureForShortsCooler(2340, 1080, "SMART", 175, coolerEnabled = true)
+            SolVideoPipeline.scaleCaptureForShortsCooler(2340, 1080, "SMART", 135, coolerEnabled = true, hasActiveLoupes = false)
         )
         assertEquals(
             1920 to 886,
-            SolVideoPipeline.scaleCaptureForShortsCooler(2340, 1080, "FILL", 100, coolerEnabled = true)
+            SolVideoPipeline.scaleCaptureForShortsCooler(2340, 1080, "SMART", 150, coolerEnabled = true, hasActiveLoupes = false)
         )
+        assertEquals(
+            1920 to 886,
+            SolVideoPipeline.scaleCaptureForShortsCooler(2340, 1080, "FILL", 100, coolerEnabled = true, hasActiveLoupes = false)
+        )
+        assertEquals(
+            1920 to 886,
+            SolVideoPipeline.scaleCaptureForShortsCooler(2340, 1080, "FIT", 100, coolerEnabled = true, hasActiveLoupes = true)
+        )
+
+        // Cooler OFF preserves full raw panel capture untouched
         assertEquals(
             2340 to 1080,
             SolVideoPipeline.scaleCaptureForShortsCooler(2340, 1080, "SMART", 150, coolerEnabled = false)
         )
+        // Smaller displays never upscale
         assertEquals(
             1280 to 720,
             SolVideoPipeline.scaleCaptureForShortsCooler(1280, 720, "FIT", 100, coolerEnabled = true)
@@ -2310,6 +2333,17 @@ class SolStreamUnitTests {
             SolVideoPipeline.scaleCaptureForShortsCooler(
                 rawW = 2340,
                 rawH = 1080,
+                framingMode = "FIT",
+                smartZoomPercent = 100,
+                coolerEnabled = true,
+                outShortSidePx = 1080
+            )
+        )
+        assertEquals(
+            1920 to 886,
+            SolVideoPipeline.scaleCaptureForShortsCooler(
+                rawW = 2340,
+                rawH = 1080,
                 framingMode = "SMART",
                 smartZoomPercent = 150,
                 coolerEnabled = true,
@@ -2501,7 +2535,7 @@ class SolStreamUnitTests {
         assertEquals("2560x1440", SolStreamService.formatInitializingDimensions(1440, 2560, isVertical = false))
     }
 
-    // === v1.6.3 KILL DIAGNOSTICS, RECONNECT, CINEMA LUT/AGX, 5-STEP KELVIN & SOLPHASELOCK™ TESTS ===
+    // === v1.6.3 – v1.6.4 KILL DIAGNOSTICS, RECONNECT, SOLCLARITY™ ULTRA, HLG10 & FIRST-KEYFRAME GATE TESTS ===
 
     @Test
     fun applicationExitInfoFormatter_mapsKernelReasonsMemoryAndShortBannerHints() {
@@ -2553,7 +2587,7 @@ class SolStreamUnitTests {
         val now = 1_750_000_000_000L
         assertTrue(DiagnosticsLogger.isCheckpointFreshForReconnect(now - 65_000L, now))
         assertTrue(DiagnosticsLogger.isCheckpointFreshForReconnect(now - DiagnosticsLogger.RECONNECT_FRESH_WINDOW_MS, now))
-        assertTrue(DiagnosticsLogger.isCheckpointFreshForReconnect(now + 10_000L, now)) // minor NTP clock sync guard
+        assertTrue(DiagnosticsLogger.isCheckpointFreshForReconnect(now + 10_000L, now))
         assertFalse(DiagnosticsLogger.isCheckpointFreshForReconnect(now - DiagnosticsLogger.RECONNECT_FRESH_WINDOW_MS - 1L, now))
         assertFalse(DiagnosticsLogger.isCheckpointFreshForReconnect(0L, now))
         assertFalse(DiagnosticsLogger.isCheckpointFreshForReconnect(now + 25_000L, now))
@@ -2561,8 +2595,9 @@ class SolStreamUnitTests {
 
     @Test
     fun cinemaGradeAndKelvinSanitizers_andBlockbusterClashTip_behaveAccurately() {
-        assertEquals("AGX", KeystoreVault.sanitizeCinemaGradeMode("agx"))
-        assertEquals("AGX", KeystoreVault.sanitizeCinemaGradeMode("filmic"))
+        assertEquals("SOL_CINEMA", KeystoreVault.sanitizeCinemaGradeMode("sol_cinema"))
+        assertEquals("SOL_CINEMA", KeystoreVault.sanitizeCinemaGradeMode("agx"))
+        assertEquals("SOL_CINEMA", KeystoreVault.sanitizeCinemaGradeMode("filmic"))
         assertEquals("BLOCKBUSTER", KeystoreVault.sanitizeCinemaGradeMode(" blockbuster "))
         assertEquals("ESPORTS", KeystoreVault.sanitizeCinemaGradeMode("ESPORTS"))
         assertEquals("OFF", KeystoreVault.sanitizeCinemaGradeMode("unknown"))
@@ -2573,11 +2608,11 @@ class SolStreamUnitTests {
         assertEquals("GOLDEN", KeystoreVault.sanitizeColorTempFilter("golden"))
         assertEquals("WARM", KeystoreVault.sanitizeColorTempFilter("warm"))
 
-        // Legacy cinematicFilmic=true with default cinemaGradeMode="OFF" migrates cleanly to AGX
+        // Legacy cinematicFilmic=true with default cinemaGradeMode="OFF" migrates cleanly to SOL_CINEMA
         val (migrated, _) = KeystoreVault.enforcePlatformLimits(
             StreamSettings(cinematicFilmic = true, cinemaGradeMode = "OFF")
         )
-        assertEquals("AGX", migrated.cinemaGradeMode)
+        assertEquals("SOL_CINEMA", migrated.cinemaGradeMode)
         assertTrue(migrated.cinematicFilmic)
 
         // Blockbuster clash tips warn gently on COOL/ICY or Vivid ON, stay null on NEUTRAL/GOLDEN + Vivid OFF
@@ -2586,14 +2621,15 @@ class SolStreamUnitTests {
         assertNotNull(KeystoreVault.resolveFilterClashTip("BLOCKBUSTER", "NEUTRAL", true))
         assertNull(KeystoreVault.resolveFilterClashTip("BLOCKBUSTER", "NEUTRAL", false))
         assertNull(KeystoreVault.resolveFilterClashTip("BLOCKBUSTER", "GOLDEN", false))
-        assertNull(KeystoreVault.resolveFilterClashTip("AGX", "COOL", true))
+        assertNull(KeystoreVault.resolveFilterClashTip("SOL_CINEMA", "COOL", true))
     }
 
     @Test
-    fun tierDefaultsV163_assignSmartUpscalerAndCinemaGradePerTier() {
+    fun tierDefaultsV164_assignSmartUpscalerCinemaGradeAndAmoledVividPerTier() {
         val base = StreamSettings(platformPreset = "YOUTUBE")
         val lite = KeystoreVault.applyPlatformAndVoiceAwareTierPreset(base, DeviceTier.LITE, null)
         val balanced = KeystoreVault.applyPlatformAndVoiceAwareTierPreset(base, DeviceTier.BALANCED, null)
+        val high = KeystoreVault.applyPlatformAndVoiceAwareTierPreset(base, DeviceTier.HIGH, null)
         val flagship = KeystoreVault.applyPlatformAndVoiceAwareTierPreset(base, DeviceTier.FLAGSHIP, null)
         val ultra = KeystoreVault.applyPlatformAndVoiceAwareTierPreset(base, DeviceTier.ULTRA, null)
 
@@ -2605,85 +2641,218 @@ class SolStreamUnitTests {
         assertEquals("ESPORTS", balanced.cinemaGradeMode)
         assertFalse(balanced.amoledVivid)
 
+        assertEquals("BICUBIC", high.upscalerMode)
+        assertEquals("ESPORTS", high.cinemaGradeMode)
+        assertTrue(high.amoledVivid)
+
         assertEquals("BICUBIC", flagship.upscalerMode)
-        assertEquals("AGX", flagship.cinemaGradeMode)
-        assertFalse(flagship.amoledVivid)
+        assertEquals("SOL_CINEMA", flagship.cinemaGradeMode)
+        assertTrue(flagship.amoledVivid)
 
         assertEquals("LANCZOS", ultra.upscalerMode)
-        assertEquals("AGX", ultra.cinemaGradeMode)
+        assertEquals("SOL_CINEMA", ultra.cinemaGradeMode)
         assertTrue(ultra.amoledVivid)
     }
 
     @Test
-    fun agxSdrCinemaMath_preservesZeroBlackAndPureWhiteWithoutFp16Nan() {
-        val black = GlShaderBank.applyAgxSdrCinemaCpu(0f, 0f, 0f)
+    fun solClaritySpatialModeAndScaleRatio_autoSelectsRgssDownscaleAndCleanUpscale() {
+        // 2340x1080 -> 1920x1080 FIT is downscaling (<0.95) -> auto RGSS
+        val downRatio = SolVideoPipeline.computeFramingPixelScaleRatio(2340, 1080, 1920, 1080, "FIT", 100)
+        assertTrue("2340x1080 -> 1920x1080 ratio ($downRatio) must be < 0.95", downRatio < 0.95f)
+        assertEquals(
+            GlShaderBank.SPATIAL_RGSS_DOWNSCALE,
+            GlShaderBank.resolveSpatialMode("BICUBIC", downRatio, false, false, false),
+            1e-4f
+        )
+        assertEquals(
+            GlShaderBank.SPATIAL_RGSS_DOWNSCALE,
+            GlShaderBank.resolveSpatialMode("LANCZOS", downRatio, false, false, false),
+            1e-4f
+        )
+
+        // 1920x886 Shorts Cooler -> 1080x1920 SMART 150% -> ~0.844 (<0.95) -> auto RGSS
+        val shortsRatio = SolVideoPipeline.computeFramingPixelScaleRatio(1920, 886, 1080, 1920, "SMART", 150)
+        assertTrue("1920x886 -> 1080x1920 SMART 150% ratio ($shortsRatio) must be < 0.95", shortsRatio < 0.95f)
+        assertEquals(
+            GlShaderBank.SPATIAL_RGSS_DOWNSCALE,
+            GlShaderBank.resolveSpatialMode("BICUBIC", shortsRatio, false, false, false),
+            1e-4f
+        )
+
+        // 2340x1080 -> 2560x1440 FIT is upscaling (>=0.95) -> Bicubic or Lanczos
+        val upRatio = SolVideoPipeline.computeFramingPixelScaleRatio(2340, 1080, 2560, 1440, "FIT", 100)
+        assertTrue("2340x1080 -> 2560x1440 ratio ($upRatio) must be >= 0.95", upRatio >= 0.95f)
+        assertEquals(
+            GlShaderBank.SPATIAL_BICUBIC_UPSCALE,
+            GlShaderBank.resolveSpatialMode("BICUBIC", upRatio, false, false, false),
+            1e-4f
+        )
+        assertEquals(
+            GlShaderBank.SPATIAL_LANCZOS_UPSCALE,
+            GlShaderBank.resolveSpatialMode("LANCZOS", upRatio, false, false, false),
+            1e-4f
+        )
+
+        // BILINEAR, blur, forceBilinear, or moderate-cooler repeat frames stay on 1-tap Bilinear
+        assertEquals(GlShaderBank.SPATIAL_BILINEAR, GlShaderBank.resolveSpatialMode("BILINEAR", upRatio, false, false, false), 1e-4f)
+        assertEquals(GlShaderBank.SPATIAL_BILINEAR, GlShaderBank.resolveSpatialMode("LANCZOS", upRatio, true, false, false), 1e-4f)
+        assertEquals(GlShaderBank.SPATIAL_BILINEAR, GlShaderBank.resolveSpatialMode("LANCZOS", upRatio, false, true, false), 1e-4f)
+        assertEquals(GlShaderBank.SPATIAL_BILINEAR, GlShaderBank.resolveSpatialMode("LANCZOS", upRatio, false, false, true), 1e-4f)
+    }
+
+    @Test
+    fun lumaCasCpu_preservesBlackWhiteBoundsAndBoostsEdgeContrast() {
+        assertEquals(0.0f, GlShaderBank.computeLumaCasOutputCpu(0f, 0f, 0f, 0f, 0f, 0.72f), 1e-5f)
+        assertEquals(1.0f, GlShaderBank.computeLumaCasOutputCpu(1f, 1f, 1f, 1f, 1f, 0.72f), 1e-5f)
+
+        val brightEdge = GlShaderBank.computeLumaCasOutputCpu(0.65f, 0.35f, 0.35f, 0.35f, 0.35f, 0.72f)
+        assertTrue("Luma-CAS must sharpen bright edge above center (was $brightEdge)", brightEdge > 0.65f && brightEdge <= 1.0f)
+
+        val darkEdge = GlShaderBank.computeLumaCasOutputCpu(0.30f, 0.65f, 0.65f, 0.65f, 0.65f, 0.72f)
+        assertTrue("Luma-CAS must deepen dark edge cleanly (was $darkEdge)", darkEdge < 0.30f && darkEdge >= 0.0f)
+    }
+
+    @Test
+    fun solClarityCinemaGrades_neverDarkenNativeShadowsAndKeepEndpointsExact() {
+        val grades = listOf("SOL_CINEMA", "BLOCKBUSTER", "ESPORTS")
+        for (grade in grades) {
+            val black = GlShaderBank.applyCinemaGradeCpu(grade, 0f, 0f, 0f)
+            assertEquals("$grade black R", 0f, black[0], 1e-5f)
+            assertEquals("$grade black G", 0f, black[1], 1e-5f)
+            assertEquals("$grade black B", 0f, black[2], 1e-5f)
+
+            val white = GlShaderBank.applyCinemaGradeCpu(grade, 1f, 1f, 1f)
+            assertEquals("$grade white R", 1f, white[0], 1e-4f)
+            assertEquals("$grade white G", 1f, white[1], 1e-4f)
+            assertEquals("$grade white B", 1f, white[2], 1e-4f)
+
+            // Zero-darkening guarantee across shadows & midtones
+            for (v in listOf(0.10f, 0.20f, 0.35f, 0.50f, 0.70f)) {
+                val out = GlShaderBank.applyCinemaGradeCpu(grade, v, v, v)
+                val outLuma = 0.2126f * out[0] + 0.7152f * out[1] + 0.0722f * out[2]
+                assertTrue(
+                    "$grade must never darken native grey $v (outLuma=$outLuma)",
+                    outLuma >= v - 0.001f
+                )
+            }
+        }
+
+        // RRR Blockbuster: cool sapphire-teal shadows (B > R) + warm golden highlights (R > B)
+        val rrrShadow = GlShaderBank.applyCinemaGradeCpu("BLOCKBUSTER", 0.20f, 0.20f, 0.20f)
+        assertTrue("RRR Blockbuster shadows must lean sapphire-teal (B=${rrrShadow[2]} > R=${rrrShadow[0]})", rrrShadow[2] > rrrShadow[0])
+
+        val rrrHighlight = GlShaderBank.applyCinemaGradeCpu("BLOCKBUSTER", 0.70f, 0.70f, 0.70f)
+        assertTrue("RRR Blockbuster highlights must lean warm gold (R=${rrrHighlight[0]} > B=${rrrHighlight[2]})", rrrHighlight[0] > rrrHighlight[2])
+
+        // Esports Clarity: zero hue tint on neutral grey + dark-corner readability lift
+        val espMid = GlShaderBank.applyCinemaGradeCpu("ESPORTS", 0.50f, 0.50f, 0.50f)
+        assertEquals(espMid[0], espMid[1], 1e-4f)
+        assertEquals(espMid[1], espMid[2], 1e-4f)
+        val espDark = GlShaderBank.applyCinemaGradeCpu("ESPORTS", 0.20f, 0.20f, 0.20f)
+        val espDarkL = 0.2126f * espDark[0] + 0.7152f * espDark[1] + 0.0722f * espDark[2]
+        assertTrue("Esports Clarity must lift dark corners above 0.20 (was $espDarkL)", espDarkL > 0.205f)
+    }
+
+    @Test
+    fun amoledVivid2Cpu_preservesBlackWhiteAndBoostsColorVolumeAndClarity() {
+        val black = GlShaderBank.applyAmoledVivid2Cpu(0f, 0f, 0f)
         assertEquals(0f, black[0], 1e-5f)
         assertEquals(0f, black[1], 1e-5f)
         assertEquals(0f, black[2], 1e-5f)
 
-        val white = GlShaderBank.applyAgxSdrCinemaCpu(1f, 1f, 1f)
-        assertEquals(1f, white[0], 1e-3f)
-        assertEquals(1f, white[1], 1e-3f)
-        assertEquals(1f, white[2], 1e-3f)
+        val white = GlShaderBank.applyAmoledVivid2Cpu(1f, 1f, 1f)
+        assertEquals(1f, white[0], 1e-4f)
+        assertEquals(1f, white[1], 1e-4f)
+        assertEquals(1f, white[2], 1e-4f)
 
-        val midGrey = GlShaderBank.applyAgxSdrCinemaCpu(0.5f, 0.5f, 0.5f)
-        for (c in midGrey) {
-            assertTrue("Mid-grey must remain finite", c.isFinite())
-            assertTrue("Mid-grey must stay balanced (0.42..0.58), was $c", c in 0.42f..0.58f)
-        }
+        // Neutral mid-grey gains AMOLED gloss clarity with zero color cast
+        val mid = GlShaderBank.applyAmoledVivid2Cpu(0.5f, 0.5f, 0.5f)
+        assertTrue("AMOLED Vivid 2.0 midtone must be brighter than 0.50 (was ${mid[0]})", mid[0] > 0.505f)
+        assertEquals(mid[0], mid[1], 1e-5f)
+        assertEquals(mid[1], mid[2], 1e-5f)
 
-        // Bright saturated flame/red must roll smoothly without NaN or clipping out of [0, 1]
-        val flame = GlShaderBank.applyAgxSdrCinemaCpu(1.0f, 0.35f, 0.02f)
-        for (c in flame) {
-            assertTrue(c.isFinite())
-            assertTrue(c in 0f..1f)
-        }
+        // Colored sample expands chroma volume cleanly inside [0, 1]
+        val colIn = floatArrayOf(0.25f, 0.55f, 0.85f)
+        val colOut = GlShaderBank.applyAmoledVivid2Cpu(colIn[0], colIn[1], colIn[2])
+        val inChroma = max(colIn[0], max(colIn[1], colIn[2])) - min(colIn[0], min(colIn[1], colIn[2]))
+        val outChroma = max(colOut[0], max(colOut[1], colOut[2])) - min(colOut[0], min(colOut[1], colOut[2]))
+        assertTrue("AMOLED Vivid 2.0 must expand chroma ($outChroma > $inChroma)", outChroma > inChroma)
+        for (c in colOut) assertTrue(c.isFinite() && c in 0f..1f)
     }
 
     @Test
-    fun cinema256x16Luts_generateExact16KiBWithGoldTealAndNeutralEsports() {
-        assertEquals(16_384, GlShaderBank.LUT_BYTE_SIZE)
-        assertTrue(GlShaderBank.isLutCinemaGrade("BLOCKBUSTER"))
-        assertTrue(GlShaderBank.isLutCinemaGrade("ESPORTS"))
-        assertFalse(GlShaderBank.isLutCinemaGrade("AGX"))
-        assertFalse(GlShaderBank.isLutCinemaGrade("OFF"))
+    fun hdr10Bt2020HlgTransform_matchesOfficialItuBt2087AndBt2100Continuity() {
+        val black = GlShaderBank.applySdrToHdr10HlgCpu(0f, 0f, 0f)
+        assertEquals(0f, black[0], 1e-5f)
+        assertEquals(0f, black[1], 1e-5f)
+        assertEquals(0f, black[2], 1e-5f)
 
-        val blockLut = GlShaderBank.buildCinemaLutRgbaBytes("BLOCKBUSTER")
-        val esportsLut = GlShaderBank.buildCinemaLutRgbaBytes("ESPORTS")
-        assertEquals(16_384, blockLut.size)
-        assertEquals(16_384, esportsLut.size)
+        val white = GlShaderBank.applySdrToHdr10HlgCpu(1f, 1f, 1f)
+        assertEquals(1.0f, white[0], 1e-4f)
+        assertEquals(1.0f, white[1], 1e-4f)
+        assertEquals(1.0f, white[2], 1e-4f)
 
-        // Endpoints (0,0,0) and (15,15,15) stay pure black and pure white for crisp HUD readability
-        for (lut in listOf(blockLut, esportsLut)) {
-            assertEquals(0, lut[0].toInt() and 0xFF)
-            assertEquals(0, lut[1].toInt() and 0xFF)
-            assertEquals(0, lut[2].toInt() and 0xFF)
-            assertEquals(255, lut[3].toInt() and 0xFF)
+        // Exact ARIB STD-B67 / BT.2100 HLG OETF continuity at E = 1/12 -> 0.500000 and E = 1.0 -> 1.000000
+        assertEquals(0.5000f, GlShaderBank.hlgOetfChannelCpu(1.0 / 12.0), 1e-4f)
+        assertEquals(0.5000f, GlShaderBank.hlgOetfChannelCpu((1.0 / 12.0) + 1e-6), 1e-3f)
+        assertEquals(1.0000f, GlShaderBank.hlgOetfChannelCpu(1.0), 1e-4f)
 
-            val lastPx = (15 * GlShaderBank.LUT_WIDTH + 255) * 4
-            assertEquals(255, lut[lastPx].toInt() and 0xFF)
-            assertEquals(255, lut[lastPx + 1].toInt() and 0xFF)
-            assertEquals(255, lut[lastPx + 2].toInt() and 0xFF)
-            assertEquals(255, lut[lastPx + 3].toInt() and 0xFF)
+        // D65 neutral grey stays neutral across BT.709 -> BT.2020 matrix (every row sums to exact 1.0000)
+        val greyHlg = GlShaderBank.applySdrToHdr10HlgCpu(0.5f, 0.5f, 0.5f)
+        assertEquals(greyHlg[0], greyHlg[1], 1e-4f)
+        assertEquals(greyHlg[1], greyHlg[2], 1e-4f)
+        assertTrue(greyHlg[0] in 0.50f..0.75f)
+    }
+
+    @Test
+    fun firstKeyframeConnectGate_detectsFlagAndAnnexBNalsAndFailsOpenAt2500Ms() {
+        assertTrue(SolStreamService.shouldReleaseFirstKeyframeGate(isKeyFrame = true, elapsedWaitingMs = 0L))
+        assertFalse(SolStreamService.shouldReleaseFirstKeyframeGate(isKeyFrame = false, elapsedWaitingMs = 1_000L))
+        assertFalse(
+            SolStreamService.shouldReleaseFirstKeyframeGate(
+                isKeyFrame = false,
+                elapsedWaitingMs = SolStreamService.FIRST_KEYFRAME_GATE_TIMEOUT_MS - 1L
+            )
+        )
+        assertTrue(
+            SolStreamService.shouldReleaseFirstKeyframeGate(
+                isKeyFrame = false,
+                elapsedWaitingMs = SolStreamService.FIRST_KEYFRAME_GATE_TIMEOUT_MS
+            )
+        )
+
+        // Direct MediaCodec.BufferInfo field assignment (Android local JVM stub treats info.set() as a no-op)
+        fun makeInfo(size: Int, flags: Int): MediaCodec.BufferInfo = MediaCodec.BufferInfo().apply {
+            this.offset = 0
+            this.size = size
+            this.flags = flags
         }
 
-        // Blockbuster: shadows (3,3,3) shift cool teal (B > R), bright highlights (11,11,11) shift warm gold (R > B)
-        val shadowOff = (3 * GlShaderBank.LUT_WIDTH + (3 * 16 + 3)) * 4
-        val shR = blockLut[shadowOff].toInt() and 0xFF
-        val shB = blockLut[shadowOff + 2].toInt() and 0xFF
-        assertTrue("Blockbuster shadows must be cool teal (B=$shB > R=$shR)", shB > shR)
+        // Fast path: BUFFER_FLAG_KEY_FRAME set
+        val dummyBytes = byteArrayOf(0, 0, 0, 1, 0x41, 0x00)
+        assertTrue(
+            SolStreamService.isKeyFrameByFlagOrNal(
+                ByteBuffer.wrap(dummyBytes),
+                makeInfo(dummyBytes.size, MediaCodec.BUFFER_FLAG_KEY_FRAME),
+                VideoCodec.H264
+            )
+        )
 
-        val hiOff = (11 * GlShaderBank.LUT_WIDTH + (11 * 16 + 11)) * 4
-        val hiR = blockLut[hiOff].toInt() and 0xFF
-        val hiB = blockLut[hiOff + 2].toInt() and 0xFF
-        assertTrue("Blockbuster highlights must be warm gold (R=$hiR > B=$hiB)", hiR > hiB)
+        // Buggy OEM fallback (flags == 0): detects H.264 IDR (NAL type 5) without mutating buffer position
+        val h264Idr = byteArrayOf(0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68, 0xCE.toByte(), 0, 0, 0, 1, 0x65, 0x88.toByte())
+        val h264Buf = ByteBuffer.wrap(h264Idr)
+        assertTrue(SolStreamService.isKeyFrameByFlagOrNal(h264Buf, makeInfo(h264Idr.size, 0), VideoCodec.H264))
+        assertEquals(0, h264Buf.position())
 
-        // Esports Clarity: neutral mid-grey (8,8,8) must preserve zero color tint
-        val midOff = (8 * GlShaderBank.LUT_WIDTH + (8 * 16 + 8)) * 4
-        val esR = esportsLut[midOff].toInt() and 0xFF
-        val esG = esportsLut[midOff + 1].toInt() and 0xFF
-        val esB = esportsLut[midOff + 2].toInt() and 0xFF
-        assertTrue("Esports Clarity mid-grey must stay neutral (R=$esR G=$esG B=$esB)", abs(esR - esG) <= 1 && abs(esG - esB) <= 1)
+        val h264PFrame = byteArrayOf(0, 0, 0, 1, 0x41, 0x9A.toByte())
+        assertFalse(SolStreamService.isKeyFrameByFlagOrNal(ByteBuffer.wrap(h264PFrame), makeInfo(h264PFrame.size, 0), VideoCodec.H264))
+
+        // Buggy OEM fallback (flags == 0): detects HEVC IDR_W_RADL (NAL type 19 -> 0x26) and rejects TRAIL_R (type 1 -> 0x02)
+        val hevcIdr = byteArrayOf(0, 0, 0, 1, 0x26, 0x01, 0xAF.toByte())
+        assertTrue(SolStreamService.isKeyFrameByFlagOrNal(ByteBuffer.wrap(hevcIdr), makeInfo(hevcIdr.size, 0), VideoCodec.H265))
+
+        val hevcPFrame = byteArrayOf(0, 0, 0, 1, 0x02, 0x01, 0x55)
+        assertFalse(SolStreamService.isKeyFrameByFlagOrNal(ByteBuffer.wrap(hevcPFrame), makeInfo(hevcPFrame.size, 0), VideoCodec.H265))
     }
 
     @Test
@@ -2705,7 +2874,6 @@ class SolStreamUnitTests {
         val interval60Fps = 16_666_667L
         val interval30Fps = 33_333_333L
 
-        // 120 Hz -> 60 FPS: too close to arrival cliff (0.5 ms) nudges later (+0.25 ms max)
         val nudgeEarly = SolVideoPipeline.computePhaseLockNudgeNs(
             wakeNs = 100_500_000L,
             lastArrivalNs = 100_000_000L,
@@ -2715,7 +2883,6 @@ class SolStreamUnitTests {
         )
         assertEquals(SolVideoPipeline.PHASE_LOCK_MAX_NUDGE_NS, nudgeEarly)
 
-        // 120 Hz -> 60 FPS: too close to next frame boundary (7.8 ms) nudges earlier (-0.25 ms max)
         val nudgeLate = SolVideoPipeline.computePhaseLockNudgeNs(
             wakeNs = 107_800_000L,
             lastArrivalNs = 100_000_000L,
@@ -2725,7 +2892,6 @@ class SolStreamUnitTests {
         )
         assertEquals(-SolVideoPipeline.PHASE_LOCK_MAX_NUDGE_NS, nudgeLate)
 
-        // Inside deadband (3.75 ms center) -> exact 0 nudge
         assertEquals(
             0L,
             SolVideoPipeline.computePhaseLockNudgeNs(
@@ -2737,7 +2903,6 @@ class SolStreamUnitTests {
             )
         )
 
-        // 90 Hz -> 60 FPS (uneven 1.5x ratio) -> auto-neutral (0)
         assertEquals(
             0L,
             SolVideoPipeline.computePhaseLockNudgeNs(
@@ -2749,7 +2914,6 @@ class SolStreamUnitTests {
             )
         )
 
-        // 90 Hz -> 30 FPS (clean 3.0x ratio) -> actively locks
         assertTrue(
             SolVideoPipeline.computePhaseLockNudgeNs(
                 wakeNs = 100_500_000L,
@@ -2760,7 +2924,6 @@ class SolStreamUnitTests {
             ) > 0L
         )
 
-        // High jitter (>2.5 ms) -> auto-neutral (0)
         assertEquals(
             0L,
             SolVideoPipeline.computePhaseLockNudgeNs(
@@ -2774,21 +2937,25 @@ class SolStreamUnitTests {
     }
 
     @Test
-    fun hudDirtySignatureAndV163UiLabels_formatCinemaAndKelvinCleanly() {
+    fun hudDirtySignatureAndV164UiLabels_formatCinemaAndKelvinCleanly() {
         val sigA = SolVideoPipeline.buildHudDirtySignature(60, 41.24f, 12.31f, throttled30 = false)
         val sigB = SolVideoPipeline.buildHudDirtySignature(60, 41.21f, 12.34f, throttled30 = false)
         val sigC = SolVideoPipeline.buildHudDirtySignature(60, 41.30f, 12.31f, throttled30 = false)
         assertEquals(sigA, sigB)
         assertNotEquals(sigA, sigC)
 
-        assertEquals("Cinema: AgX Film", MainActivity.formatCinemaGradeButtonLabel("AGX"))
-        assertEquals("Cinema: Blockbuster", MainActivity.formatCinemaGradeButtonLabel("BLOCKBUSTER"))
+        assertEquals("Cinema: Sol Cinema", MainActivity.formatCinemaGradeButtonLabel("SOL_CINEMA"))
+        assertEquals("Cinema: Sol Cinema", MainActivity.formatCinemaGradeButtonLabel("AGX"))
+        assertEquals("Cinema: RRR Blockbuster", MainActivity.formatCinemaGradeButtonLabel("BLOCKBUSTER"))
         assertEquals("Cinema: Esports Clarity", MainActivity.formatCinemaGradeButtonLabel("ESPORTS"))
         assertEquals("Cinema Grade: OFF", MainActivity.formatCinemaGradeButtonLabel("OFF"))
 
         assertEquals("Temp: ICY (7500K)", MainActivity.formatColorTempButtonLabel("ICY"))
         assertEquals("Temp: GOLDEN (5600K)", MainActivity.formatColorTempButtonLabel("GOLDEN"))
-        assertEquals("Grade:BLKB", SolFloatingPillController.formatCompactCinemaGradeTag("BLOCKBUSTER"))
+        assertEquals("Grade:CINE", SolFloatingPillController.formatCompactCinemaGradeTag("SOL_CINEMA"))
+        assertEquals("Grade:CINE", SolFloatingPillController.formatCompactCinemaGradeTag("AGX"))
+        assertEquals("Grade:RRR", SolFloatingPillController.formatCompactCinemaGradeTag("BLOCKBUSTER"))
+        assertEquals("Grade:ESPT", SolFloatingPillController.formatCompactCinemaGradeTag("ESPORTS"))
         assertEquals("Temp:GOLD", SolFloatingPillController.formatCompactColorTempTag("GOLDEN"))
     }
 }
