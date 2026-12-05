@@ -2868,7 +2868,7 @@ class SolVideoPipeline(private val context: Context) {
             srcH = srcH,
             scaleRatio = loupeScaleRatio,
             isBlurPass = false,
-            isFreshFrame = isFreshGameFrame,
+            isFreshFrame = isFreshFrame,
             isHdr10 = isHdr10,
             forceBilinear = false
         )
