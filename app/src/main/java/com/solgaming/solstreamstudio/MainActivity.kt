@@ -1,9 +1,9 @@
 /*
-- ॐ नमः शिवाय (Om Namah Shivaya)
-- SolStream Studio — Ultra-Lightweight Mobile Gaming Broadcast Engine
-- Copyright (c) 2026 Sol (@Sol_CODM / github.com/PppP01). All rights reserved.
-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-- Commercial redistribution, rebranding, or app-store monetization prohibited without written license.
+ * ॐ नमः शिवाय (Om Namah Shivaya)
+ * SolStream Studio — Ultra-Lightweight Mobile Gaming Broadcast Engine
+ * Copyright (c) 2026 Sol (@Sol_CODM / github.com/PppP01). All rights reserved.
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * Commercial redistribution, rebranding, or app-store monetization prohibited without written license.
  */
 
 package com.solgaming.solstreamstudio
@@ -749,7 +749,7 @@ class MainActivity : AppCompatActivity() {
                     updateSetting(updated, requiresRestartIfLive = true)
                     Toast.makeText(
                         this@MainActivity,
-                        "${tier.title} Tier applied! (Platform & Voice HPF synced automatically.)",
+                        "${tier.title} Tier applied! (Platform, Cinema Grade & Voice HPF synced automatically.)",
                         Toast.LENGTH_SHORT
                     ).show()
                 }
@@ -1046,14 +1046,14 @@ class MainActivity : AppCompatActivity() {
         cardStream.addView(tvNetTestResult)
         container.addView(cardStream)
 
-        // === CARD 3: SOLCORE ULTRA VIDEO ENGINE, DIRECT-TAP PILLS, VISUALS, SOLSHORTS™ & PRO OVERLAYS ===
+        // === CARD 3: SOLCORE ULTRA VIDEO ENGINE, DIRECT-TAP PILLS, CINEMA GRADING, SOLSHORTS™ & PRO OVERLAYS ===
         val cardVideo = sectionCard(
             heading = "3. Video Engine (360p–4K60 • 0.5–100M)",
             engineBadge = "SOLCORE ULTRA™",
             badgeHex = "#2979FF"
         )
         cardVideo.addView(
-            bodyText("Plays at 120–185 Hz on your display while hardware silicon encodes steady 60/30 FPS. Tap any Resolution, Codec, FPS, or Framing pill below.")
+            bodyText("Plays at 120–185 Hz on your display while SolPhaseLock™ & hardware silicon encode steady 60/30 FPS. Tap any Resolution, Codec, FPS, or Framing pill below.")
         )
 
         cardVideo.addView(labelText("Direct-Tap Stream Resolution:"))
@@ -1189,13 +1189,9 @@ class MainActivity : AppCompatActivity() {
         cardVideo.addView(buttonRow(btnRateControl, btnAbr))
         cardVideo.addView(buttonRow(btnUpscaler, btnFraming, btnSmartZoom))
 
-        cardVideo.addView(labelText("Stackable Live Visual Filters (Mix & Match Live):"))
-        btnFilmic = actionButton("", "#101929") {
-            updateSetting(settings.copy(cinematicFilmic = !settings.cinematicFilmic))
-        }
-        btnAmoledVivid = actionButton("", "#101929") {
-            updateSetting(settings.copy(amoledVivid = !settings.amoledVivid))
-        }
+        cardVideo.addView(labelText("Stackable Single-Pass Cinema & Clarity Filters (0% CPU • ES 2.0/3.0):"))
+        btnFilmic = actionButton("", "#101929") { cycleCinemaGrade() }
+        btnAmoledVivid = actionButton("", "#101929") { toggleAmoledVivid() }
         btnShadowBoost = actionButton("", "#101929") {
             updateSetting(settings.copy(shadowBoost = !settings.shadowBoost))
         }
@@ -2100,8 +2096,9 @@ class MainActivity : AppCompatActivity() {
         btnFraming.text = "Framing: $frameDisp"
         btnSmartZoom.text = "Zoom: ${settings.smartZoomPercent}% (100–250%)"
 
-        btnFilmic.text = "Cinematic Filmic: ${onOff(settings.cinematicFilmic)}"
-        styleToggleBtn(btnFilmic, isOn = settings.cinematicFilmic)
+        val activeGrade = KeystoreVault.sanitizeCinemaGradeMode(settings.cinemaGradeMode)
+        btnFilmic.text = formatCinemaGradeButtonLabel(activeGrade)
+        styleToggleBtn(btnFilmic, isOn = (activeGrade != "OFF"))
 
         btnAmoledVivid.text = "AMOLED Vivid Pop: ${onOff(settings.amoledVivid)}"
         styleToggleBtn(btnAmoledVivid, isOn = settings.amoledVivid)
@@ -2109,17 +2106,18 @@ class MainActivity : AppCompatActivity() {
         btnShadowBoost.text = "Adaptive Dark-Corner Boost: ${onOff(settings.shadowBoost)}"
         styleToggleBtn(btnShadowBoost, isOn = settings.shadowBoost)
 
-        btnColorTemp.text = "Color Temp: ${settings.colorTempFilter}"
-        styleToggleBtn(btnColorTemp, isOn = settings.colorTempFilter != "NEUTRAL", activeFillHex = "#13284A", activeStrokeHex = "#38BDF8")
+        val activeTemp = KeystoreVault.sanitizeColorTempFilter(settings.colorTempFilter)
+        btnColorTemp.text = formatColorTempButtonLabel(activeTemp)
+        styleToggleBtn(btnColorTemp, isOn = (activeTemp != "NEUTRAL"), activeFillHex = "#13284A", activeStrokeHex = "#38BDF8")
 
         btnSharpen.text = if (settings.gpuSharpen) {
-            "GPU Crisp Sharpen: ON (Turn OFF to reduce phone heat)"
+            "AMD RCAS Sharpen: ON (Halo-Free • Turn OFF to cool)"
         } else {
-            "GPU Crisp Sharpen: OFF (Recommended — Coolest Temp)"
+            "AMD RCAS Sharpen: OFF (Recommended — Coolest Temp)"
         }
         styleToggleBtn(btnSharpen, isOn = settings.gpuSharpen)
 
-        // v1.6.1 SolShorts™ Studio Controls inside Card 3 Drawer
+        // SolShorts™ Studio Controls inside Card 3 Drawer
         val anchorAbove = settings.shortsVerticalAnchor.equals("ABOVE_CHAT", ignoreCase = true)
         btnShortsAnchor.text = if (anchorAbove) {
             "9:16 Pos: ABOVE CHAT (+10% Up)"
@@ -2408,9 +2406,13 @@ class MainActivity : AppCompatActivity() {
     private fun updateSetting(
         newSettings: StreamSettings,
         requiresRestartIfLive: Boolean = false,
-        userToggledSharp: Boolean = false
+        userToggledSharp: Boolean = false,
+        preserveProfileSlot: Boolean = false
     ) {
         userModifiedSettingsBeforeScan = true
+        if (!preserveProfileSlot) {
+            activeStudioProfileSlot = -1
+        }
         val (enforced, _) = KeystoreVault.enforcePlatformLimits(newSettings)
         settings = enforced
         KeystoreVault.saveSettings(this, settings)
@@ -2425,21 +2427,63 @@ class MainActivity : AppCompatActivity() {
             } else if (userToggledSharp && settings.gpuSharpen) {
                 Toast.makeText(
                     this,
-                    "GPU Sharp ON live — turn OFF anytime to reduce phone heat.",
+                    "AMD RCAS Sharpen ON live — turn OFF anytime to reduce phone heat.",
                     Toast.LENGTH_SHORT
                 ).show()
             }
         } else if (userToggledSharp && settings.gpuSharpen) {
             Toast.makeText(
                 this,
-                "Tip: Keep GPU Sharp OFF for the coolest phone temps on 3+ hour streams.",
+                "Tip: Keep AMD RCAS Sharpen OFF for the coolest phone temps on 3+ hour streams.",
                 Toast.LENGTH_SHORT
             ).show()
         }
         refreshAllUi()
     }
 
-    // === v1.6.1 SOLSHORTS™ STUDIO HANDLERS ===
+    private fun showFilterClashTipIfAny(s: StreamSettings) {
+        KeystoreVault.resolveFilterClashTip(
+            cinemaGradeMode = s.cinemaGradeMode,
+            colorTempFilter = s.colorTempFilter,
+            amoledVivid = s.amoledVivid
+        )?.let { tip ->
+            Toast.makeText(this, tip, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    // === v1.6.3 CINEMA GRADE, VIVID & 5-STEP KELVIN HANDLERS ===
+    private fun cycleCinemaGrade() {
+        val order = KeystoreVault.CINEMA_GRADE_ORDER
+        val cur = KeystoreVault.sanitizeCinemaGradeMode(settings.cinemaGradeMode)
+        val curIdx = order.indexOf(cur).let { if (it < 0) 0 else it }
+        val next = order[(curIdx + 1) % order.size]
+        val updated = settings.copy(
+            cinemaGradeMode = next,
+            cinematicFilmic = (next != "OFF")
+        )
+        updateSetting(updated)
+        showFilterClashTipIfAny(updated)
+    }
+
+    private fun toggleAmoledVivid() {
+        val updated = settings.copy(amoledVivid = !settings.amoledVivid)
+        updateSetting(updated)
+        if (updated.amoledVivid) {
+            showFilterClashTipIfAny(updated)
+        }
+    }
+
+    private fun cycleColorTemp() {
+        val order = KeystoreVault.COLOR_TEMP_ORDER
+        val cur = KeystoreVault.sanitizeColorTempFilter(settings.colorTempFilter)
+        val curIdx = order.indexOf(cur).let { if (it < 0) 2 else it }
+        val next = order[(curIdx + 1) % order.size]
+        val updated = settings.copy(colorTempFilter = next)
+        updateSetting(updated)
+        showFilterClashTipIfAny(updated)
+    }
+
+    // === SOLSHORTS™ STUDIO HANDLERS ===
     private fun cycleShortsVerticalAnchor() {
         val order = KeystoreVault.SHORTS_ANCHOR_ORDER
         val curIdx = order.indexOf(settings.shortsVerticalAnchor.uppercase(Locale.US)).let { if (it < 0) 0 else it }
@@ -2474,7 +2518,7 @@ class MainActivity : AppCompatActivity() {
             next.audioBitrateKbps != settings.audioBitrateKbps ||
             next.shortsCaptureCooler != settings.shortsCaptureCooler
         activeStudioProfileSlot = slotIndex
-        updateSetting(next, requiresRestartIfLive = needsRestart)
+        updateSetting(next, requiresRestartIfLive = needsRestart, preserveProfileSlot = true)
         val resTag = "${min(next.width, next.height)}p${next.fps}"
         val orientTag = if (next.isVertical) "9:16" else "16:9"
         Toast.makeText(
@@ -2824,12 +2868,6 @@ class MainActivity : AppCompatActivity() {
         val next = zooms[(zooms.indexOf(settings.smartZoomPercent) + 1) % zooms.size]
         val nextFraming = if (next > 100) "SMART" else settings.framingMode
         updateSetting(settings.copy(framingMode = nextFraming, smartZoomPercent = next))
-    }
-
-    private fun cycleColorTemp() {
-        val order = listOf("NEUTRAL", "WARM", "COOL")
-        val next = order[(order.indexOf(settings.colorTempFilter) + 1) % order.size]
-        updateSetting(settings.copy(colorTempFilter = next))
     }
 
     private fun cycleUnifiedOverlayLogo() {
@@ -3214,13 +3252,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openPlayStoreUpdatePage() {
-        val marketUri = Uri.parse("market://details?id=$packageName")
-        val webUri = Uri.parse("https://play.google.com/store/apps/details?id=$packageName")
+        val (marketUrl, webUrl) = DashboardDialogs.buildPlayStoreListingUrls(packageName)
         try {
-            startActivity(Intent(Intent.ACTION_VIEW, marketUri))
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(marketUrl)))
         } catch (_: Exception) {
             try {
-                startActivity(Intent(Intent.ACTION_VIEW, webUri))
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(webUrl)))
             } catch (_: Exception) {
                 Toast.makeText(
                     this,
@@ -3326,6 +3363,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (!saveVaultInputs(showToast = false)) {
+            Toast.makeText(
+                this,
+                "Warning: Android Keystore could not save your Stream Key. Try re-pasting your key or reopening SolStream.",
+                Toast.LENGTH_LONG
+            ).show()
             return
         }
         val (enforced, wasClamped) = KeystoreVault.enforcePlatformLimits(settings)
@@ -3369,6 +3411,8 @@ class MainActivity : AppCompatActivity() {
             }
         } catch (_: Exception) {
         }
+
+        SolStreamService.cancelReconnectPromptIfVisible(this)
 
         if (!isAccessibilityServiceEnabled()) {
             showPlayStoreCompliantAccessibilityDisclosure(allowSkipToStream = true)
@@ -3735,6 +3779,25 @@ class MainActivity : AppCompatActivity() {
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
 
     companion object {
+        internal fun formatCinemaGradeButtonLabel(mode: String): String {
+            return when (KeystoreVault.sanitizeCinemaGradeMode(mode)) {
+                "AGX" -> "Cinema: AgX Film"
+                "BLOCKBUSTER" -> "Cinema: Blockbuster"
+                "ESPORTS" -> "Cinema: Esports Clarity"
+                else -> "Cinema Grade: OFF"
+            }
+        }
+
+        internal fun formatColorTempButtonLabel(temp: String): String {
+            return when (KeystoreVault.sanitizeColorTempFilter(temp)) {
+                "ICY" -> "Temp: ICY (7500K)"
+                "COOL" -> "Temp: COOL (6800K)"
+                "GOLDEN" -> "Temp: GOLDEN (5600K)"
+                "WARM" -> "Temp: WARM (4800K)"
+                else -> "Temp: NEUTRAL (6500K)"
+            }
+        }
+
         internal fun formatShortsBackdropButtonLabel(mode: String): String {
             return when (mode.trim().uppercase(Locale.US)) {
                 "DARK" -> "9:16 Shorts Canvas: DARK (0% Extra GPU — Coolest)"
