@@ -189,13 +189,13 @@ internal object GlShaderBank {
 
             val curL = 0.2126f * r + 0.7152f * g + 0.0722f * b
             // Zero-luma-loss sapphire-teal shadow split (0.2126*(-0.022) + 0.7152*(0.003) + 0.0722*(0.035) == 0.0000)
-            val shadowW = smoothstep(0.03f, 0.14f, curL) * smoothstep(0.52f, 0.14f, curL)
+            val shadowW = smoothstep(0.03f, 0.14f, curL) * (1.0f - smoothstep(0.14f, 0.52f, curL))
             r -= 0.022f * shadowW
             g += 0.003f * shadowW
             b += 0.035f * shadowW
 
             // Luminous RRR golden-amber highlight split
-            val hiW = smoothstep(0.30f, 0.76f, curL) * smoothstep(0.995f, 0.88f, curL)
+            val hiW = smoothstep(0.30f, 0.76f, curL) * (1.0f - smoothstep(0.88f, 0.995f, curL))
             r += 0.038f * hiW
             g += 0.008f * hiW
             b -= 0.034f * hiW
@@ -375,10 +375,10 @@ internal object GlShaderBank {
                 highp vec3 c = clamp(col * ratio, 0.0, 1.0);
                 highp float curL = dot(c, kLuma);
 
-                highp float shadowW = smoothstep(0.03, 0.14, curL) * smoothstep(0.52, 0.14, curL);
+                highp float shadowW = smoothstep(0.03, 0.14, curL) * (1.0 - smoothstep(0.14, 0.52, curL));
                 c += vec3(-0.022, 0.003, 0.035) * shadowW;
 
-                highp float hiW = smoothstep(0.30, 0.76, curL) * smoothstep(0.995, 0.88, curL);
+                highp float hiW = smoothstep(0.30, 0.76, curL) * (1.0 - smoothstep(0.88, 0.995, curL));
                 c += vec3(0.038, 0.008, -0.034) * hiW;
 
                 c = clamp(c, 0.0, 1.0);
