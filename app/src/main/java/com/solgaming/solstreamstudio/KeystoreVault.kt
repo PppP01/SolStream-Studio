@@ -54,16 +54,16 @@ data class StreamSettings(
     val framingMode: String = "FIT",              // "FIT", "STRETCH", "SMART", "FILL"
     val smartZoomPercent: Int = 108,              // 100..250% (10-step landscape & 9:16 center zoom)
 
-    // === OpenGL ES 3.0/2.0 Visual Engine, Stackable Cinema Filters & Scenes ===
+    // === OpenGL ES 3.0/2.0 SolClarity™ Ultra Visual Engine, Stackable Filters & Scenes ===
     val glEngineMode: String = "AUTO",            // "AUTO", "ES30", "ES20"
-    val upscalerMode: String = "BICUBIC",         // "BILINEAR", "BICUBIC", "LANCZOS"
-    val hdr10Enabled: Boolean = false,            // True 10-Bit HLG10 HDR (when HW Main10 supported)
+    val upscalerMode: String = "BICUBIC",         // "BILINEAR", "BICUBIC" (auto-RGSS), "LANCZOS" (auto-RGSS)
+    val hdr10Enabled: Boolean = false,            // True 10-Bit BT.2020 HLG10 HDR (when HW Main10 supported)
     val cinematicFilmic: Boolean = false,         // Backwards-compatible mirror of (cinemaGradeMode != "OFF")
-    val cinemaGradeMode: String = "OFF",          // "OFF", "AGX", "BLOCKBUSTER", "ESPORTS"
-    val amoledVivid: Boolean = false,             // Stackable Perceptual Highlight-Safe Saturation Pop
+    val cinemaGradeMode: String = "OFF",          // "OFF", "SOL_CINEMA", "BLOCKBUSTER", "ESPORTS"
+    val amoledVivid: Boolean = false,             // Stackable AMOLED Vivid 2.0 (Samsung S24/S25/S26 Ultra pop)
     val shadowBoost: Boolean = false,             // Stackable Adaptive Dark-Corner Enemy Clarifier
     val colorTempFilter: String = "NEUTRAL",      // 5-Step Kelvin: "ICY", "COOL", "NEUTRAL", "GOLDEN", "WARM"
-    val gpuSharpen: Boolean = false,              // Stackable True AMD FidelityFX RCAS (Halo-Free)
+    val gpuSharpen: Boolean = false,              // Stackable Phase-Locked Luma-CAS (Y-only, halo-free)
     val roiMode: String = "AUTO",                 // "OFF", "AUTO", "CENTER", "HUD"
     val keyframeIntervalSec: Int = 2,             // 1 or 2 seconds (locked to 2s on Twitch/Kick)
     val maxBFrames: Int = 0,                      // Locked to 0 (RootEncoder 2.8.2 RTMP packetizer writes CTS=0)
@@ -127,7 +127,7 @@ data class StreamSettings(
     val shortsMinimapLoupe: String = "OFF",       // "OFF", "TOP_RIGHT", "TOP_LEFT" (0-copy GPU radar crop above gameplay)
     val shortsScoreLoupe: String = "OFF",         // "OFF", "TOP_LEFT_FEED" (Score+Killfeed), "TOP_LEFT" (Score/Squad), "TOP_CENTER"
     val shortsHeaderLayout: Boolean = false,      // Docks SolHUD / QR / PNGTuber cleanly above gameplay in 9:16 mode
-    val shortsCaptureCooler: Boolean = true       // Toggleable ~53%-lighter <=1080p 9:16 capture + landscape-first VirtualDisplay startup
+    val shortsCaptureCooler: Boolean = true       // Toggleable lighter <=1080p 9:16 capture + landscape-first VirtualDisplay startup
 )
 
 data class StudioProfile(
@@ -149,7 +149,7 @@ object KeystoreVault {
     val SHORTS_ANCHOR_ORDER = listOf("CENTER", "ABOVE_CHAT")
     val SHORTS_MINIMAP_LOUPE_ORDER = listOf("OFF", "TOP_RIGHT", "TOP_LEFT")
     val SHORTS_SCORE_LOUPE_ORDER = listOf("OFF", "TOP_LEFT_FEED", "TOP_LEFT", "TOP_CENTER")
-    val CINEMA_GRADE_ORDER = listOf("OFF", "AGX", "BLOCKBUSTER", "ESPORTS")
+    val CINEMA_GRADE_ORDER = listOf("OFF", "SOL_CINEMA", "BLOCKBUSTER", "ESPORTS")
     val COLOR_TEMP_ORDER = listOf("ICY", "COOL", "NEUTRAL", "GOLDEN", "WARM")
 
     private const val ANDROID_KEYSTORE = "AndroidKeyStore"
@@ -200,7 +200,7 @@ object KeystoreVault {
     fun sanitizeCinemaGradeMode(raw: String?): String {
         val norm = raw?.trim()?.uppercase(Locale.US) ?: "OFF"
         return when (norm) {
-            "AGX", "FILMIC", "ACES" -> "AGX"
+            "SOL_CINEMA", "AGX", "FILMIC", "ACES" -> "SOL_CINEMA"
             "BLOCKBUSTER" -> "BLOCKBUSTER"
             "ESPORTS" -> "ESPORTS"
             else -> "OFF"
@@ -213,8 +213,8 @@ object KeystoreVault {
     }
 
     /**
-     * Non-blocking color-grading hint shown when a user stacks Blockbuster (Gold & Teal)
-     * with COOL/ICY white balance or AMOLED Vivid Pop so they know why tones may shift.
+     * Non-blocking color-grading hint shown when a user stacks RRR Blockbuster (Gold & Teal)
+     * with COOL/ICY white balance or AMOLED Vivid 2.0 so they know why tones may intensify.
      */
     fun resolveFilterClashTip(
         cinemaGradeMode: String,
@@ -226,10 +226,10 @@ object KeystoreVault {
         }
         val temp = sanitizeColorTempFilter(colorTempFilter)
         if (temp == "COOL" || temp == "ICY") {
-            return "Tip: Blockbuster already cools shadows — NEUTRAL or GOLDEN keeps its warm cinema contrast."
+            return "Tip: RRR Blockbuster already cools shadows — NEUTRAL or GOLDEN keeps its golden highlight punch."
         }
         if (amoledVivid) {
-            return "Tip: Blockbuster already adds rich contrast — turn Vivid OFF if colors look too strong."
+            return "Tip: RRR Blockbuster + AMOLED Vivid stacks extra color pop — turn Vivid OFF if colors look too intense."
         }
         return null
     }
@@ -296,7 +296,7 @@ object KeystoreVault {
             else -> "YOUTUBE"
         }
         val normGrade = sanitizeCinemaGradeMode(settings.cinemaGradeMode)
-        val resolvedGrade = if (normGrade == "OFF" && settings.cinematicFilmic) "AGX" else normGrade
+        val resolvedGrade = if (normGrade == "OFF" && settings.cinematicFilmic) "SOL_CINEMA" else normGrade
         val resolvedFilmic = (resolvedGrade != "OFF")
         val normColorTemp = sanitizeColorTempFilter(settings.colorTempFilter)
 
@@ -671,7 +671,7 @@ object KeystoreVault {
             }
         }
 
-        // v1.6.3 Smart Tier Visual Defaults (Cool & Zero-Overhead Out of the Box)
+        // v1.6.4 SolClarity™ Ultra Pre-Selected Tier Visual Defaults (Zero-Darkening, Ready Out of the Box)
         val tierUpscaler = when (tier) {
             DeviceTier.LITE -> "BILINEAR"
             DeviceTier.ULTRA -> "LANCZOS"
@@ -679,10 +679,13 @@ object KeystoreVault {
         }
         val tierCinemaGrade = when (tier) {
             DeviceTier.LITE -> "OFF"
-            DeviceTier.BALANCED -> "ESPORTS"
-            DeviceTier.HIGH, DeviceTier.FLAGSHIP, DeviceTier.ULTRA -> "AGX"
+            DeviceTier.BALANCED, DeviceTier.HIGH -> "ESPORTS"
+            DeviceTier.FLAGSHIP, DeviceTier.ULTRA -> "SOL_CINEMA"
         }
-        val tierVivid = (tier == DeviceTier.ULTRA)
+        val tierVivid = when (tier) {
+            DeviceTier.HIGH, DeviceTier.FLAGSHIP, DeviceTier.ULTRA -> true
+            else -> false
+        }
 
         val built = current.copy(
             deviceTier = tier.id,
@@ -1109,7 +1112,7 @@ object KeystoreVault {
     fun exportPresetJson(s: StreamSettings): String {
         val safe = enforcePlatformLimits(s).first
         return JSONObject().apply {
-            put("solPresetSchema", 7)
+            put("solPresetSchema", 8)
             put("deviceTier", safe.deviceTier)
             put("platformPreset", safe.platformPreset)
             put("useShortsKeySlot", safe.useShortsKeySlot)
@@ -1250,11 +1253,11 @@ object KeystoreVault {
                 else -> if (rawZoom > 237) 250 else rawZoom
             }.coerceIn(100, 250)
 
-            // Backwards-compatible migration: legacy cinematicFilmic=true maps cleanly to AGX
+            // Backwards-compatible migration: legacy cinematicFilmic=true or "AGX" maps cleanly to SOL_CINEMA
             val resolvedGrade = if (j.has("cinemaGradeMode")) {
                 sanitizeCinemaGradeMode(j.optString("cinemaGradeMode", fallback.cinemaGradeMode))
             } else if (j.has("cinematicFilmic")) {
-                if (j.optBoolean("cinematicFilmic", fallback.cinematicFilmic)) "AGX" else "OFF"
+                if (j.optBoolean("cinematicFilmic", fallback.cinematicFilmic)) "SOL_CINEMA" else "OFF"
             } else {
                 sanitizeCinemaGradeMode(fallback.cinemaGradeMode)
             }
