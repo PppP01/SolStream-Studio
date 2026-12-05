@@ -20,6 +20,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.media.MediaCodec
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.net.ConnectivityManager
@@ -99,6 +100,8 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
     @Volatile private var broadcastActive = false
     @Volatile private var benchmarkOnlyActive = false
     @Volatile private var rtmpConnected = false
+    @Volatile private var awaitingFirstKeyframeOnPrimary = false
+    @Volatile private var firstKeyframeGateEnteredElapsedMs: Long = 0L
     @Volatile private var rtmpConnectedSinceElapsedMs: Long = 0L
     @Volatile private var connectAttemptStartElapsedMs: Long = 0L
     private val reconnectScheduled = AtomicBoolean(false)
@@ -395,7 +398,7 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
         DiagnosticsLogger.clearLiveCheckpoint(this)
     }
 
-    // === v1.6.3 OVER-GAME OS-KILL RECOVERY PROMPT + BAL-SAFE FALLBACK NOTIFICATION ===
+    // === OVER-GAME OS-KILL RECOVERY PROMPT + BAL-SAFE FALLBACK NOTIFICATION ===
 
     private fun maybeShowKillRecoveryPrompt() {
         if (broadcastActive || benchmarkOnlyActive || broadcastStarting.get()) return
@@ -760,6 +763,8 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
         }
 
         needsProjectionReapproval = false
+        awaitingFirstKeyframeOnPrimary = false
+        firstKeyframeGateEnteredElapsedMs = 0L
         userManuallyOverrodeSharp = false
         manual30FpsSaverEnabled = false
         autoThermal30FpsActive = false
@@ -998,19 +1003,36 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
                 }
                 val activeClient = this@SolStreamService.rtmpClient
                 if (rtmpConnected && activeClient != null) {
-                    inFlightVideoFrames.incrementAndGet()
-                    inFlightVideoBytes.addAndGet(info.size.toLong())
-                    val t0Ns = System.nanoTime()
-                    try {
-                        activeClient.sendVideo(bb, info)
-                    } catch (_: Exception) {
-                        // Guard hardware video drain loop against transient socket send races during disconnect/reconnect
-                    } finally {
-                        val elapsedMs = ((System.nanoTime() - t0Ns) / 1_000_000L).coerceAtLeast(0L)
-                        lastVideoSendLatencyMs = elapsedMs
-                        DiagnosticsLogger.lastSendLatencyMs = elapsedMs
-                        inFlightVideoFrames.decrementAndGet()
-                        inFlightVideoBytes.addAndGet(-info.size.toLong())
+                    // v1.6.4 First-Keyframe Connect Gate: drops orphan mid-GOP P-frames on connect/reconnect
+                    // so YouTube Low Latency receives a clean IDR keyframe as frame #1 (eliminating startup lag).
+                    val gateOpen = if (!awaitingFirstKeyframeOnPrimary) {
+                        true
+                    } else {
+                        val isKey = isKeyFrameByFlagOrNal(bb, info, activeVideoCodecEnum)
+                        val elapsedWaitMs = SystemClock.elapsedRealtime() - firstKeyframeGateEnteredElapsedMs
+                        if (shouldReleaseFirstKeyframeGate(isKey, elapsedWaitMs)) {
+                            awaitingFirstKeyframeOnPrimary = false
+                            true
+                        } else {
+                            false
+                        }
+                    }
+
+                    if (gateOpen) {
+                        inFlightVideoFrames.incrementAndGet()
+                        inFlightVideoBytes.addAndGet(info.size.toLong())
+                        val t0Ns = System.nanoTime()
+                        try {
+                            activeClient.sendVideo(bb, info)
+                        } catch (_: Exception) {
+                            // Guard hardware video drain loop against transient socket send races during disconnect/reconnect
+                        } finally {
+                            val elapsedMs = ((System.nanoTime() - t0Ns) / 1_000_000L).coerceAtLeast(0L)
+                            lastVideoSendLatencyMs = elapsedMs
+                            DiagnosticsLogger.lastSendLatencyMs = elapsedMs
+                            inFlightVideoFrames.decrementAndGet()
+                            inFlightVideoBytes.addAndGet(-info.size.toLong())
+                        }
                     }
                 }
                 if (sessionAuxList.isNotEmpty() && !splitEncodeSimulcastActive) {
@@ -1116,7 +1138,7 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
                 vPipeline.liveVoiceSpeaking = !aEngine.micDsp.streamMicMuted && aEngine.micDsp.vadSpeechActive
 
                 val activeClient = this@SolStreamService.rtmpClient
-                if (rtmpConnected && activeClient != null) {
+                if (rtmpConnected && !awaitingFirstKeyframeOnPrimary && activeClient != null) {
                     try {
                         activeClient.sendAudio(aacBuf, aacInfo)
                     } catch (_: Exception) {
@@ -1343,6 +1365,7 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
         if (!reconnectScheduled.compareAndSet(false, true)) return
 
         rtmpConnected = false
+        awaitingFirstKeyframeOnPrimary = false
         rtmpConnectedSinceElapsedMs = 0L
         reconnectCount++
         DiagnosticsLogger.reconnectAttempts++
@@ -1428,6 +1451,7 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
         benchmarkOnlyActive = false
         CodecCapabilityProbe.isBroadcastStartingOrLive = false
         rtmpConnected = false
+        awaitingFirstKeyframeOnPrimary = false
         rtmpConnectedSinceElapsedMs = 0L
         reconnectScheduled.set(false)
         currentLiveStateLabel = "IDLE (Ready)"
@@ -2233,7 +2257,8 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
 
     private fun cycleCinemaGradeLive() {
         val order = KeystoreVault.CINEMA_GRADE_ORDER
-        val curIdx = order.indexOf(activeSettings.cinemaGradeMode.uppercase(Locale.US))
+        val cur = KeystoreVault.sanitizeCinemaGradeMode(activeSettings.cinemaGradeMode)
+        val curIdx = order.indexOf(cur).let { if (it < 0) 0 else it }
         val next = order[(curIdx + 1) % order.size]
         val updated = activeSettings.copy(
             cinemaGradeMode = next,
@@ -2254,7 +2279,8 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
 
     private fun cycleColorTempLive() {
         val order = KeystoreVault.COLOR_TEMP_ORDER
-        val curIdx = order.indexOf(activeSettings.colorTempFilter.uppercase(Locale.US))
+        val cur = KeystoreVault.sanitizeColorTempFilter(activeSettings.colorTempFilter)
+        val curIdx = order.indexOf(cur).let { if (it < 0) 2 else it }
         val next = order[(curIdx + 1) % order.size]
         val updated = activeSettings.copy(colorTempFilter = next)
         saveAndPushSettings(updated)
@@ -2491,7 +2517,7 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
             }
             return
         }
-        // Push SPS/PPS/VPS BEFORE flipping rtmpConnected = true so no live packet precedes headers
+        // 1. Push SPS/PPS/VPS BEFORE flipping rtmpConnected = true
         val sps = cachedSps
         if (sps != null) {
             try {
@@ -2503,13 +2529,17 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
             } catch (_: Exception) {
             }
         }
+        // 2. Arm First-Keyframe Connect Gate & request an immediate IDR frame BEFORE accepting live packets
+        firstKeyframeGateEnteredElapsedMs = SystemClock.elapsedRealtime()
+        awaitingFirstKeyframeOnPrimary = true
+        videoPipeline?.requestSyncFrame()
+
         rtmpConnected = true
         rtmpConnectedSinceElapsedMs = SystemClock.elapsedRealtime()
         zeroThroughputStallTicks = 0
         reconnectScheduled.set(false)
         val serverTag = if (usingBackupUrl) "Backup RTMPS (?backup=1)" else "Primary RTMPS"
         DiagnosticsLogger.log("NETWORK", "Connected to $serverTag ingest. Stream is LIVE.")
-        videoPipeline?.requestSyncFrame()
         probeIngestTcpRttIfNeeded()
         mainHandler.post {
             pillController?.updateTelemetry()
@@ -2543,6 +2573,7 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
             return
         }
         rtmpConnected = false
+        awaitingFirstKeyframeOnPrimary = false
         rtmpConnectedSinceElapsedMs = 0L
         mainHandler.post {
             pillController?.updateTelemetry()
@@ -2558,6 +2589,7 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
             return
         }
         rtmpConnected = false
+        awaitingFirstKeyframeOnPrimary = false
         rtmpConnectedSinceElapsedMs = 0L
         DiagnosticsLogger.log("AUTH_ERR", "RTMPS server rejected the Stream Key (Auth Error).")
         mainHandler.post {
@@ -2705,6 +2737,7 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
         private const val RECONNECT_CHANNEL_ID = "solstream_reconnect_channel"
         private const val NOTIF_ID = 1001
         private const val RECONNECT_NOTIF_ID = 1002
+        internal const val FIRST_KEYFRAME_GATE_TIMEOUT_MS = 2_500L
 
         val MASTER_BITRATE_LADDER_KBPS = intArrayOf(
             500, 800, 1000, 1500, 2000, 3000, 4500, 6000, 8000, 10000, 12000, 14000,
@@ -2760,6 +2793,57 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
             val svc = instance ?: return
             if (svc.broadcastActive) {
                 svc.mainHandler.post { svc.saveAndPushSettings(settings) }
+            }
+        }
+
+        /**
+         * First-Keyframe Connect Gate release decision (v1.6.4):
+         * Opens immediately on a verified keyframe, or fails open after 2.5s so exotic/AV1
+         * encoders can never stall black.
+         */
+        internal fun shouldReleaseFirstKeyframeGate(
+            isKeyFrame: Boolean,
+            elapsedWaitingMs: Long
+        ): Boolean {
+            return isKeyFrame || elapsedWaitingMs >= FIRST_KEYFRAME_GATE_TIMEOUT_MS
+        }
+
+        /**
+         * Zero-allocation keyframe detector resilient against buggy MediaTek/OEM MediaCodec
+         * drivers that omit MediaCodec.BUFFER_FLAG_KEY_FRAME: checks the flag bitmask first,
+         * then peeks up to 256 bytes of Annex-B NAL headers without mutating buffer position.
+         */
+        internal fun isKeyFrameByFlagOrNal(
+            buf: ByteBuffer,
+            info: MediaCodec.BufferInfo,
+            codec: VideoCodec
+        ): Boolean {
+            if ((info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0) return true
+            if (codec != VideoCodec.H264 && codec != VideoCodec.H265) return false
+            return try {
+                val start = info.offset.coerceAtLeast(0)
+                val end = min(buf.limit(), start + min(info.size.coerceAtLeast(0), 256))
+                var i = start
+                while (i + 3 < end) {
+                    if (buf.get(i).toInt() == 0 && buf.get(i + 1).toInt() == 0) {
+                        val nalIdx = when {
+                            buf.get(i + 2).toInt() == 1 -> i + 3
+                            i + 4 < end && buf.get(i + 2).toInt() == 0 && buf.get(i + 3).toInt() == 1 -> i + 4
+                            else -> -1
+                        }
+                        if (nalIdx in start until end) {
+                            val header = buf.get(nalIdx).toInt() and 0xFF
+                            if (codec == VideoCodec.H264 && (header and 0x1F) == 5) return true
+                            if (codec == VideoCodec.H265 && ((header shr 1) and 0x3F) in 19..21) return true
+                            i = nalIdx + 1
+                            continue
+                        }
+                    }
+                    i++
+                }
+                false
+            } catch (_: Exception) {
+                false
             }
         }
 
