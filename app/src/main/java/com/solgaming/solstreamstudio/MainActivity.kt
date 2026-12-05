@@ -749,7 +749,7 @@ class MainActivity : AppCompatActivity() {
                     updateSetting(updated, requiresRestartIfLive = true)
                     Toast.makeText(
                         this@MainActivity,
-                        "${tier.title} Tier applied! (Platform, Cinema Grade & Voice HPF synced automatically.)",
+                        "${tier.title} Tier applied! (Platform, SolClarity™ & Voice HPF synced automatically.)",
                         Toast.LENGTH_SHORT
                     ).show()
                 }
@@ -1046,10 +1046,10 @@ class MainActivity : AppCompatActivity() {
         cardStream.addView(tvNetTestResult)
         container.addView(cardStream)
 
-        // === CARD 3: SOLCORE ULTRA VIDEO ENGINE, DIRECT-TAP PILLS, CINEMA GRADING, SOLSHORTS™ & PRO OVERLAYS ===
+        // === CARD 3: SOLCORE ULTRA VIDEO ENGINE, DIRECT-TAP PILLS, SOLCLARITY™ ULTRA, SOLSHORTS™ & PRO OVERLAYS ===
         val cardVideo = sectionCard(
             heading = "3. Video Engine (360p–4K60 • 0.5–100M)",
-            engineBadge = "SOLCORE ULTRA™",
+            engineBadge = "SOLCLARITY™ ULTRA",
             badgeHex = "#2979FF"
         )
         cardVideo.addView(
@@ -1189,7 +1189,7 @@ class MainActivity : AppCompatActivity() {
         cardVideo.addView(buttonRow(btnRateControl, btnAbr))
         cardVideo.addView(buttonRow(btnUpscaler, btnFraming, btnSmartZoom))
 
-        cardVideo.addView(labelText("Stackable Single-Pass Cinema & Clarity Filters (0% CPU • ES 2.0/3.0):"))
+        cardVideo.addView(labelText("Stackable Single-Pass SolClarity™ Ultra Filters (0% CPU • SDR & HDR10):"))
         btnFilmic = actionButton("", "#101929") { cycleCinemaGrade() }
         btnAmoledVivid = actionButton("", "#101929") { toggleAmoledVivid() }
         btnShadowBoost = actionButton("", "#101929") {
@@ -1339,7 +1339,7 @@ class MainActivity : AppCompatActivity() {
         boxSceneProDrawer.addView(btnMinimapShield)
         boxSceneProDrawer.addView(btnAutoBlurKeyboard)
 
-        boxSceneProDrawer.addView(labelText("SolCodec™ Silicon & OpenGL ES 3.0 Fast-FP16 Controls:"))
+        boxSceneProDrawer.addView(labelText("SolCodec™ Silicon & OpenGL ES 3.0 SolClarity Controls:"))
         btnGlEngine = actionButton("", "#13284A") { cycleGlEngine() }
         btnHdr10 = actionButton("", "#101929") { toggleHdr10() }
         btnRoiMode = actionButton("", "#101929") { cycleRoiMode() }
@@ -1587,7 +1587,7 @@ class MainActivity : AppCompatActivity() {
 
         // === FOOTER ===
         val footer = TextView(this).apply {
-            text = "ॐ नमः शिवाय\nMade by Sol (@Sol_CODM) • SolApex™ HyperStream v$appVersionName (SolCore Ultra • SolLuxe™ 3.0 Pure • SolRelay Omega • SolCodec)"
+            text = "ॐ नमः शिवाय\nMade by Sol (@Sol_CODM) • SolApex™ HyperStream v$appVersionName (SolClarity™ Ultra • SolLuxe™ 3.0 Pure • SolRelay Omega • SolCodec)"
             setTextColor(Color.parseColor("#64748B"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             gravity = Gravity.CENTER
@@ -2091,7 +2091,11 @@ class MainActivity : AppCompatActivity() {
         btnAbr.text = "Ping Guard ABR 2.0: ${onOff(settings.adaptiveBitrate)}"
         styleToggleBtn(btnAbr, isOn = settings.adaptiveBitrate)
 
-        btnUpscaler.text = "Upscaler: ${settings.upscalerMode}"
+        btnUpscaler.text = if (settings.upscalerMode == "BILINEAR") {
+            "Scaler: BILINEAR"
+        } else {
+            "Scaler: ${settings.upscalerMode} (Auto-RGSS)"
+        }
         val frameDisp = if (settings.framingMode == "STRETCH") "STRETCH (16:9 Full)" else settings.framingMode
         btnFraming.text = "Framing: $frameDisp"
         btnSmartZoom.text = "Zoom: ${settings.smartZoomPercent}% (100–250%)"
@@ -2100,7 +2104,7 @@ class MainActivity : AppCompatActivity() {
         btnFilmic.text = formatCinemaGradeButtonLabel(activeGrade)
         styleToggleBtn(btnFilmic, isOn = (activeGrade != "OFF"))
 
-        btnAmoledVivid.text = "AMOLED Vivid Pop: ${onOff(settings.amoledVivid)}"
+        btnAmoledVivid.text = "AMOLED Vivid 2.0: ${onOff(settings.amoledVivid)}"
         styleToggleBtn(btnAmoledVivid, isOn = settings.amoledVivid)
 
         btnShadowBoost.text = "Adaptive Dark-Corner Boost: ${onOff(settings.shadowBoost)}"
@@ -2111,9 +2115,9 @@ class MainActivity : AppCompatActivity() {
         styleToggleBtn(btnColorTemp, isOn = (activeTemp != "NEUTRAL"), activeFillHex = "#13284A", activeStrokeHex = "#38BDF8")
 
         btnSharpen.text = if (settings.gpuSharpen) {
-            "AMD RCAS Sharpen: ON (Halo-Free • Turn OFF to cool)"
+            "Luma-CAS Sharpen: ON (Y-Only • Turn OFF to cool)"
         } else {
-            "AMD RCAS Sharpen: OFF (Recommended — Coolest Temp)"
+            "Luma-CAS Sharpen: OFF (Recommended — Coolest Temp)"
         }
         styleToggleBtn(btnSharpen, isOn = settings.gpuSharpen)
 
@@ -2143,13 +2147,21 @@ class MainActivity : AppCompatActivity() {
             isOn = !settings.shortsMinimapLoupe.equals("OFF", ignoreCase = true) && !mapSuppressed
         )
 
+        val hasActiveLoupes = !settings.shortsScoreLoupe.equals("OFF", ignoreCase = true) ||
+            (!settings.shortsMinimapLoupe.equals("OFF", ignoreCase = true) && !mapSuppressed)
+        val highResShortsCooler = settings.framingMode.equals("FILL", ignoreCase = true) ||
+            (settings.framingMode.equals("SMART", ignoreCase = true) && settings.smartZoomPercent >= 135) ||
+            hasActiveLoupes
+
         btnShortsCaptureCooler.text = when {
             !settings.shortsCaptureCooler ->
                 "Shorts Capture Cooler: OFF (Full Raw Panel Capture)$restartSuffix"
             shortDim > 1080 ->
                 "Shorts Capture Cooler: ON (Auto-Bypassed >1080p)$restartSuffix"
+            highResShortsCooler ->
+                "Shorts Capture Cooler (1920p Sharp • -33% BW): ON$restartSuffix"
             else ->
-                "Shorts Capture Cooler (-50% Capture BW): ON$restartSuffix"
+                "Shorts Capture Cooler (1600p Cool • -53% BW): ON$restartSuffix"
         }
         styleToggleBtn(btnShortsCaptureCooler, isOn = settings.shortsCaptureCooler && shortDim <= 1080)
 
@@ -2224,15 +2236,18 @@ class MainActivity : AppCompatActivity() {
             "Auto-Blur Keyboard (Bottom Half Privacy When Typing): ${onOff(settings.autoBlurKeyboard)}"
         styleToggleBtn(btnAutoBlurKeyboard, isOn = settings.autoBlurKeyboard)
 
-        val glDisp = if (settings.glEngineMode == "ES20") "ES 2.0" else "ES 3.0 Fast-FP16"
+        val glDisp = if (settings.glEngineMode == "ES20") "ES 2.0" else "ES 3.0 SolClarity"
         btnGlEngine.text = "OpenGL Engine: ${settings.glEngineMode} ($glDisp • Max: ES ${scanSummary.maxGlEsVersion})$restartSuffix"
-        val hdrSupported = scanSummary.hevcHardware?.supports10BitHdr == true
+
+        val activeCodecRep = scanSummary.findReport(effectiveActiveCodec)
+        val hdrSupported = activeCodecRep?.supports10BitHdr == true
         btnHdr10.text = when {
             strictDest -> "10-Bit HDR10: OFF (SDR Only on ${activeStrictDestinationName()})"
+            effectiveActiveCodec == "H264" -> "True 10-Bit HDR10 (HLG): ${onOff(settings.hdr10Enabled)} (Switch to HEVC)$restartSuffix"
             !hdrSupported -> "True 10-Bit HDR10 (HLG): ${onOff(settings.hdr10Enabled)} (HW 8-Bit Only)$restartSuffix"
             else -> "True 10-Bit HDR10 (HLG): ${onOff(settings.hdr10Enabled)}$restartSuffix"
         }
-        styleToggleBtn(btnHdr10, isOn = settings.hdr10Enabled && !strictDest)
+        styleToggleBtn(btnHdr10, isOn = settings.hdr10Enabled && !strictDest && effectiveActiveCodec != "H264")
 
         btnRoiMode.text = "Hardware ROI Focus: ${settings.roiMode} (Crosshair/Minimap QP Boost)"
         styleToggleBtn(btnRoiMode, isOn = settings.roiMode != "OFF")
@@ -2427,14 +2442,14 @@ class MainActivity : AppCompatActivity() {
             } else if (userToggledSharp && settings.gpuSharpen) {
                 Toast.makeText(
                     this,
-                    "AMD RCAS Sharpen ON live — turn OFF anytime to reduce phone heat.",
+                    "Luma-CAS Sharpen ON live — turn OFF anytime to reduce phone heat.",
                     Toast.LENGTH_SHORT
                 ).show()
             }
         } else if (userToggledSharp && settings.gpuSharpen) {
             Toast.makeText(
                 this,
-                "Tip: Keep AMD RCAS Sharpen OFF for the coolest phone temps on 3+ hour streams.",
+                "Tip: Keep Luma-CAS Sharpen OFF for the coolest phone temps on 3+ hour streams.",
                 Toast.LENGTH_SHORT
             ).show()
         }
@@ -2451,7 +2466,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // === v1.6.3 CINEMA GRADE, VIVID & 5-STEP KELVIN HANDLERS ===
+    // === v1.6.4 SOLCLARITY™ ULTRA CINEMA GRADE, VIVID 2.0 & 5-STEP KELVIN HANDLERS ===
     private fun cycleCinemaGrade() {
         val order = KeystoreVault.CINEMA_GRADE_ORDER
         val cur = KeystoreVault.sanitizeCinemaGradeMode(settings.cinemaGradeMode)
@@ -2843,12 +2858,20 @@ class MainActivity : AppCompatActivity() {
         if (KeystoreVault.isStrictH264Destination(settings)) {
             Toast.makeText(
                 this,
-                "10-Bit HDR10 requires YouTube HEVC/AV1 — unavailable on ${activeStrictDestinationName()}.",
+                "10-Bit HDR10 requires YouTube HEVC — unavailable on ${activeStrictDestinationName()}.",
                 Toast.LENGTH_SHORT
             ).show()
             return
         }
-        updateSetting(settings.copy(hdr10Enabled = !settings.hdr10Enabled), requiresRestartIfLive = true)
+        val nextHdr = !settings.hdr10Enabled
+        updateSetting(settings.copy(hdr10Enabled = nextHdr), requiresRestartIfLive = true)
+        if (nextHdr && !settings.codec.equals("HEVC", ignoreCase = true)) {
+            Toast.makeText(
+                this,
+                "YouTube Live HDR10 (HLG) requires Codec: HEVC + 'Turn on manual settings' OFF in YouTube Studio.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
     }
 
     private fun cycleUpscaler() {
@@ -3781,8 +3804,8 @@ class MainActivity : AppCompatActivity() {
     companion object {
         internal fun formatCinemaGradeButtonLabel(mode: String): String {
             return when (KeystoreVault.sanitizeCinemaGradeMode(mode)) {
-                "AGX" -> "Cinema: AgX Film"
-                "BLOCKBUSTER" -> "Cinema: Blockbuster"
+                "SOL_CINEMA" -> "Cinema: Sol Cinema"
+                "BLOCKBUSTER" -> "Cinema: RRR Blockbuster"
                 "ESPORTS" -> "Cinema: Esports Clarity"
                 else -> "Cinema Grade: OFF"
             }
