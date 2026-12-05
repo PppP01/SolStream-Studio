@@ -92,7 +92,7 @@ data class BenchmarkSnapshot(
 
 object DiagnosticsLogger {
 
-    const val ENGINE_VERSION = "v1.6.3"
+    const val ENGINE_VERSION = "v1.6.4"
     const val RECONNECT_FRESH_WINDOW_MS = 180_000L // 3 minutes (60s checkpoint + OS restart headroom)
 
     // Standard AOSP ApplicationExitInfo reason codes (kept as pure constants for Android 10 & JVM unit test safety)
@@ -1001,7 +1001,7 @@ object DiagnosticsLogger {
         if (isLiveCheckpoint) {
             sb.appendLine("Checkpoint Status: LIVE / INCOMPLETE (Auto-saved at ${formatWallClockNow()} — survives sudden OS memory/thermal kills)")
         }
-        sb.appendLine("Engine Architecture: SolApex™ HyperStream (Video: SolCore Ultra | Audio: SolLuxe™ 3.0 Pure | Broadcast: SolRelay Omega | Silicon: SolCodec)")
+        sb.appendLine("Engine Architecture: SolApex™ HyperStream (Video: SolClarity™ Ultra | Audio: SolLuxe™ 3.0 Pure | Broadcast: SolRelay Omega | Silicon: SolCodec)")
         sb.appendLine("Privacy Guarantee: Stream keys, notifications, and voice audio are NEVER included.")
         sb.appendLine(
             "Device: ${scan.friendlyHardwareLine()} | RAM: ${scan.totalRamGb}GB | Display: ${scan.maxDisplayHz}Hz | GL: ${scan.maxGlEsVersion}"
