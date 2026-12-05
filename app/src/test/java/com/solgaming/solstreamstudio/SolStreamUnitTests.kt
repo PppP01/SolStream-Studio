@@ -1,9 +1,9 @@
 /*
-- ॐ नमः शिवाय (Om Namah Shivaya)
-- SolStream Studio — Ultra-Lightweight Mobile Gaming Broadcast Engine
-- Copyright (c) 2026 Sol (@Sol_CODM / github.com/PppP01). All rights reserved.
-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-- Commercial redistribution, rebranding, or app-store monetization prohibited without written license.
+ * ॐ नमः शिवाय (Om Namah Shivaya)
+ * SolStream Studio — Ultra-Lightweight Mobile Gaming Broadcast Engine
+ * Copyright (c) 2026 Sol (@Sol_CODM / github.com/PppP01). All rights reserved.
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * Commercial redistribution, rebranding, or app-store monetization prohibited without written license.
  */
 
 package com.solgaming.solstreamstudio
@@ -16,6 +16,7 @@ import com.solgaming.solstreamstudio.recorder.SolHudAndQrRenderer
 import com.solgaming.solstreamstudio.ui.DashboardDialogs
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -250,7 +251,6 @@ class SolStreamUnitTests {
         assertEquals(85, KeystoreVault.resolveDefaultHpfForProfile("FEMALE"))
         assertTrue(MicDspProcessor.HPF_CUTOFF_STEPS.containsAll(listOf(0, 50, 55, 60, 65, 68, 70, 75, 85, 95, 105, 120)))
 
-        // Auto HPF tracks gender profile changes cleanly
         val autoBase = StreamSettings(voiceGenderProfile = "NEUTRAL", hpfCutoffHz = 68, hpfAutoMode = true)
         val maleApplied = MicDspProcessor.applyGenderProfileToSettings(autoBase, "MALE")
         assertEquals("MALE", maleApplied.voiceGenderProfile)
@@ -260,7 +260,6 @@ class SolStreamUnitTests {
         assertEquals("FEMALE", femaleApplied.voiceGenderProfile)
         assertEquals(85, femaleApplied.hpfCutoffHz)
 
-        // Manual HPF (hpfAutoMode = false) must NEVER be overwritten when switching presets or profiles
         val manualMale = StreamSettings(voiceGenderProfile = "MALE", hpfCutoffHz = 85, hpfAutoMode = false)
         val afterStudioPreset = MicDspProcessor.applyPresetToSettings(manualMale, "STUDIO")
         assertEquals(85, afterStudioPreset.hpfCutoffHz)
@@ -475,16 +474,13 @@ class SolStreamUnitTests {
             recommendedHeight = 1440
         )
         assertTrue(summary.supportsDualFormatCompanion())
-        // Because HEVC supports only 1 instance, companion MUST select H264 instead of failing on HEVC
         assertEquals("H264", summary.selectCompanionEncoder(primaryCodec = "HEVC")?.codecKey)
         assertEquals(listOf("H264"), summary.eligibleCompanionEncoders(primaryCodec = "HEVC").map { it.codecKey })
 
-        // When both support >= 2 instances, vertical companion prefers HEVC first with H264 fallback
         val dualBoth = summary.copy(hevcHardware = singleInstanceHevc.copy(maxConcurrentInstances = 2))
         assertEquals(listOf("HEVC", "H264"), dualBoth.eligibleCompanionEncoders("HEVC").map { it.codecKey })
         assertEquals(listOf("H264"), dualBoth.eligibleCompanionEncoders("HEVC", requireH264Only = true).map { it.codecKey })
 
-        // When neither supports >= 2 instances, dual companion must be rejected
         val singleBoth = summary.copy(h264Hardware = dualInstanceH264.copy(maxConcurrentInstances = 1))
         assertFalse(singleBoth.supportsDualFormatCompanion())
         assertNull(singleBoth.selectCompanionEncoder("HEVC"))
@@ -517,7 +513,6 @@ class SolStreamUnitTests {
             dsp.processMonoFrameInPlace(copy, copy.size)
         }
 
-        // Simulate 4 rapid sub-millisecond electric mosquito-racket spark strikes
         for (strike in 1..4) {
             val sparkFrame = FloatArray(480) { 0.001f }
             sparkFrame[40] = 0.95f
@@ -631,7 +626,6 @@ class SolStreamUnitTests {
             )
         )
 
-        // 1. Verify zero low-band rumble during silence
         val silentFrame = FloatArray(480) { 0f }
         repeat(5) {
             dspLuxe.processMonoFrameInPlace(silentFrame, silentFrame.size)
@@ -639,7 +633,6 @@ class SolStreamUnitTests {
         val maxSilentOut = silentFrame.maxOf { abs(it) }
         assertTrue("Low-band analog warmth shaper must output 0.0 during silence, was $maxSilentOut", maxSilentOut < 1e-6f)
 
-        // 2. Compare 98 Hz baritone fundamental + 245 Hz vowel enrichment against dry CLEAN mode
         val dspDry = MicDspProcessor(48000)
         dspDry.applyHardwareAcousticMode(HardwareAcousticMode.PHONE_STUDIO)
         dspDry.applySettings(
@@ -755,7 +748,6 @@ class SolStreamUnitTests {
 
     @Test
     fun micDspAirShelfDeEsserAndBluetoothLpf_maintainCleanFrequencySeparation() {
-        // 1. Clean 8.5 kHz Air Shelf boosts top-end air in PHONE_STUDIO
         val dspFlat = MicDspProcessor(48000).apply {
             applyHardwareAcousticMode(HardwareAcousticMode.PHONE_STUDIO)
             applySettings(
@@ -841,7 +833,6 @@ class SolStreamUnitTests {
         assertTrue("8.5 kHz Air Shelf ($rmsAir) must boost 9.5 kHz air over flat ($rmsFlat)", rmsAir > rmsFlat * 1.12f)
         assertTrue("Bluetooth SCO 5.2 kHz LPF ($rmsBt) must roll off 9.5 kHz hiss vs Phone Studio ($rmsAir)", rmsBt < rmsAir * 0.45f)
 
-        // 2. Dynamic De-Esser tames sharp 6.2 kHz Male sibilance without dulling warm 250 Hz vowels
         val dspNoDeEss = MicDspProcessor(48000).apply {
             applySettings(
                 StreamSettings(
@@ -913,12 +904,10 @@ class SolStreamUnitTests {
                 )
             )
         }
-        // Let expander settle smoothly to idle -14 dB floor during quiet pause
         repeat(35) {
             val quiet = FloatArray(480) { 0.0004f }
             dsp.processMonoFrameInPlace(quiet, quiet.size)
         }
-        // Sudden speech onset: 8 ms smooth attack guarantees no instantaneous full-scale step click
         val onset = FloatArray(480) { i ->
             val t = i.toDouble() / 48000.0
             (0.14 * sin(2.0 * PI * 220.0 * t)).toFloat()
@@ -949,22 +938,17 @@ class SolStreamUnitTests {
 
     @Test
     fun audioWorkerBarrier_releasesSharedResourcesOnlyOnceAfterBothWorkersExit() {
-        // Case 1: Deferred release when both workers outlive stopStreamingAudio() join
         val deferredBarrier = AudioWorkerBarrier()
-        deferredBarrier.registerWorker() // Mixer
-        deferredBarrier.registerWorker() // AAC Drain
+        deferredBarrier.registerWorker()
+        deferredBarrier.registerWorker()
         assertFalse(deferredBarrier.requestRelease())
         assertFalse(deferredBarrier.isReleased())
-        // First worker exits while second is still active -> MUST NOT release yet
         assertFalse(deferredBarrier.onWorkerExited())
         assertFalse(deferredBarrier.isReleased())
-        // Final worker exits -> releases exactly once
         assertTrue(deferredBarrier.onWorkerExited())
         assertTrue(deferredBarrier.isReleased())
-        // Duplicate exit guard -> never double-releases
         assertFalse(deferredBarrier.onWorkerExited())
 
-        // Case 2: Normal shutdown where both workers finish before requestRelease()
         val normalBarrier = AudioWorkerBarrier()
         normalBarrier.registerWorker()
         normalBarrier.registerWorker()
@@ -1023,27 +1007,23 @@ class SolStreamUnitTests {
         assertEquals("SOL LUXE 3.0 (Pure Condenser)", MicDspProcessor.presetDisplayName("SOL_LUXE"))
     }
 
-    // === PHASE 1 (v1.5.0 – v1.6.2) UNIT TESTS ===
+    // === PHASE 1 (v1.5.0 – v1.6.3) UNIT TESTS ===
 
     @Test
     fun diagnosticsReportFreeze_stopsResamplingAfterSessionFinalized() {
-        assertEquals("v1.6.2", DiagnosticsLogger.ENGINE_VERSION)
+        assertEquals("v1.6.3", DiagnosticsLogger.ENGINE_VERSION)
         try {
             DiagnosticsLogger.resetSessionLifecycleForTests()
             assertEquals(0, DiagnosticsLogger.reconnectAttempts)
-            // Before any session starts -> allowed to sample idle hardware health
             assertTrue(DiagnosticsLogger.shouldSampleHealthOnReport(isLive = false))
 
-            // Active live session -> allowed to sample
             DiagnosticsLogger.sessionStartMs = 1_700_000_000_000L
             DiagnosticsLogger.isSessionFinalized = false
             assertTrue(DiagnosticsLogger.shouldSampleHealthOnReport(isLive = true))
             assertTrue(DiagnosticsLogger.shouldSampleHealthOnReport(isLive = false))
 
-            // Finalized post-stop report -> MUST stay frozen on idle reopen
             DiagnosticsLogger.isSessionFinalized = true
             assertFalse(DiagnosticsLogger.shouldSampleHealthOnReport(isLive = false))
-            // If a live session is active again, sampling is allowed
             assertTrue(DiagnosticsLogger.shouldSampleHealthOnReport(isLive = true))
         } finally {
             DiagnosticsLogger.resetSessionLifecycleForTests()
@@ -1066,7 +1046,6 @@ class SolStreamUnitTests {
                 currentThermalStatus = PowerManager.THERMAL_STATUS_CRITICAL
             )
         )
-        // Once cooled to MODERATE or lower, release is allowed
         assertFalse(
             SolStreamService.shouldBlockManual30FpsRelease(
                 requestingThrottleOff = true,
@@ -1074,7 +1053,6 @@ class SolStreamUnitTests {
                 currentThermalStatus = PowerManager.THERMAL_STATUS_MODERATE
             )
         )
-        // Turning manual 30 FPS saver ON is never blocked
         assertFalse(
             SolStreamService.shouldBlockManual30FpsRelease(
                 requestingThrottleOff = false,
@@ -1082,7 +1060,6 @@ class SolStreamUnitTests {
                 currentThermalStatus = PowerManager.THERMAL_STATUS_SEVERE
             )
         )
-        // Releasing a purely manual saver when auto-thermal is NOT active is allowed
         assertFalse(
             SolStreamService.shouldBlockManual30FpsRelease(
                 requestingThrottleOff = true,
@@ -1152,7 +1129,6 @@ class SolStreamUnitTests {
         assertEquals("Custom", p3.name)
         assertFalse(p3.isUserCustomized)
 
-        // Lite budget phone (H.264 1080p30 max) must auto-clamp Wi-Fi Max and Shorts cleanly
         val liteH264 = HardwareEncoderReport(
             codecKey = "H264",
             mimeType = MediaFormat.MIMETYPE_VIDEO_AVC,
@@ -1204,30 +1180,26 @@ class SolStreamUnitTests {
         assertNull(SolHudAndQrRenderer.encodeQrMatrix(""))
         assertNull(SolHudAndQrRenderer.encodeQrMatrix("   "))
         assertNull(SolHudAndQrRenderer.encodeQrMatrix("A".repeat(214)))
-        // 72 Devanagari chars = 216 UTF-8 bytes (> 213 byte Version 10-M capacity) -> rejected cleanly
         assertNull(SolHudAndQrRenderer.encodeQrMatrix("ॐ".repeat(72)))
 
         val ytQr = SolHudAndQrRenderer.encodeQrMatrix("https://youtube.com/@Sol_CODM")
         assertNotNull(ytQr)
         assertEquals(3, ytQr!!.version)
         assertEquals(29, ytQr.size)
-        // Verify top-left 7x7 finder pattern + separator + fixed dark module
         assertTrue(ytQr.modules[0][0])
         assertTrue(ytQr.modules[3][3])
         assertFalse(ytQr.modules[1][1])
         assertFalse(ytQr.modules[0][7])
         assertTrue(ytQr.modules[ytQr.size - 8][8])
 
-        // 74-byte creator invite URL exercises Version 5 Level M (37x37 matrix)
         val discordQr = SolHudAndQrRenderer.encodeQrMatrix(
-            "https://discord.gg/solgaming-codm-community?ref=solstream_studio_live_v162"
+            "https://discord.gg/solgaming-codm-community?ref=solstream_studio_live_v163"
         )
         assertNotNull(discordQr)
         assertEquals(5, discordQr!!.version)
         assertEquals(37, discordQr.size)
         assertTrue(discordQr.modules[discordQr.size - 8][8])
 
-        // Boundary test: exact 213-byte Version 10 Level M payload (exercises 16-bit length + BCH version blocks)
         val maxQr = SolHudAndQrRenderer.encodeQrMatrix("A".repeat(213))
         assertNotNull(maxQr)
         assertEquals(10, maxQr!!.version)
@@ -1320,11 +1292,10 @@ class SolStreamUnitTests {
 
     @Test
     fun screenshotVerticalRowFlip_invertsRgbaRowsInPlaceAccurately() {
-        // 2x3 RGBA image (rowStride = 8 bytes)
         val pixels = byteArrayOf(
-            1, 2, 3, 4, 5, 6, 7, 8,         // Row 0 (bottom in OpenGL)
-            11, 12, 13, 14, 15, 16, 17, 18, // Row 1 (middle)
-            21, 22, 23, 24, 25, 26, 27, 28  // Row 2 (top in OpenGL)
+            1, 2, 3, 4, 5, 6, 7, 8,
+            11, 12, 13, 14, 15, 16, 17, 18,
+            21, 22, 23, 24, 25, 26, 27, 28
         )
         SolHudAndQrRenderer.flipRgbaRowsVerticallyInPlace(pixels, width = 2, height = 3)
         assertEquals(21.toByte(), pixels[0])
@@ -1358,7 +1329,6 @@ class SolStreamUnitTests {
         assertTrue(summary.contains("QR (BR)"))
         assertTrue(summary.contains("PNGTuber (BL)"))
 
-        // QR with blank text must not appear as active in summary
         val blankQr = StreamSettings(qrOverlayEnabled = true, qrOverlayText = "   ")
         assertEquals("None", SolStreamService.buildActiveOverlaysSummary(blankQr))
     }
@@ -1417,7 +1387,6 @@ class SolStreamUnitTests {
 
     @Test
     fun powerSourceClassifier_detectsBypassChargingAndAvoidsFalsePositives() {
-        // Unplugged -> Battery
         assertEquals(
             "Battery",
             CodecCapabilityProbe.resolvePowerSourceLabel(
@@ -1426,8 +1395,6 @@ class SolStreamUnitTests {
                 battPct = 75
             )
         )
-
-        // Samsung Pause USB PD reporting NOT_CHARGING while on AC
         assertEquals(
             "Bypass Charging (USB-PD)",
             CodecCapabilityProbe.resolvePowerSourceLabel(
@@ -1438,8 +1405,6 @@ class SolStreamUnitTests {
                 currentNowMicroAmps = 10_000
             )
         )
-
-        // Samsung Pause USB PD reporting CHARGING with small transient buffer current (-120 mA)
         assertEquals(
             "Bypass Charging (USB-PD)",
             CodecCapabilityProbe.resolvePowerSourceLabel(
@@ -1450,8 +1415,6 @@ class SolStreamUnitTests {
                 currentNowMicroAmps = -140_000
             )
         )
-
-        // Falls back to CURRENT_NOW when CURRENT_AVERAGE is 0 (unsupported OEM)
         assertEquals(
             "Bypass Charging (USB-PD)",
             CodecCapabilityProbe.resolvePowerSourceLabel(
@@ -1462,8 +1425,6 @@ class SolStreamUnitTests {
                 currentNowMicroAmps = 95_000
             )
         )
-
-        // Real AC Fast Charging (2.4 A) -> AC Fast Power
         assertEquals(
             "AC Fast Power",
             CodecCapabilityProbe.resolvePowerSourceLabel(
@@ -1474,8 +1435,6 @@ class SolStreamUnitTests {
                 currentNowMicroAmps = 2_350_000
             )
         )
-
-        // Trickle charge near full (98%) or 100% NOT_CHARGING must NOT falsely report Bypass Charging
         assertEquals(
             "AC Fast Power",
             CodecCapabilityProbe.resolvePowerSourceLabel(
@@ -1496,8 +1455,6 @@ class SolStreamUnitTests {
                 currentNowMicroAmps = 0
             )
         )
-
-        // USB port reporting CHARGING, NOT_CHARGING, or DISCHARGING must NEVER report Bypass Charging (USB-PD)
         assertEquals(
             "USB Power",
             CodecCapabilityProbe.resolvePowerSourceLabel(
@@ -1528,8 +1485,6 @@ class SolStreamUnitTests {
                 currentNowMicroAmps = -150_000
             )
         )
-
-        // Wireless pad reporting NOT_CHARGING or DISCHARGING must NEVER report Bypass Charging (USB-PD)
         assertEquals(
             "Wireless Power",
             CodecCapabilityProbe.resolvePowerSourceLabel(
@@ -1554,7 +1509,6 @@ class SolStreamUnitTests {
 
     @Test
     fun captureResizeGuard_blocksHiddenResizesAcrossBoth16x9And9x16() {
-        // Hidden target (!isVisible) is blocked in BOTH 9:16 vertical and 16:9 landscape
         assertFalse(
             SolVideoPipeline.shouldAcceptCaptureResize(
                 isVerticalPrimary = true,
@@ -1575,8 +1529,6 @@ class SolStreamUnitTests {
                 currentCapH = 1080
             )
         )
-
-        // Visible 9:16 vertical stream allows initial portrait -> landscape game transition
         assertTrue(
             SolVideoPipeline.shouldAcceptCaptureResize(
                 isVerticalPrimary = true,
@@ -1587,8 +1539,6 @@ class SolStreamUnitTests {
                 currentCapH = 2340
             )
         )
-
-        // Visible 16:9 landscape stream blocks temporary portrait resizes
         assertFalse(
             SolVideoPipeline.shouldAcceptCaptureResize(
                 isVerticalPrimary = false,
@@ -1599,8 +1549,6 @@ class SolStreamUnitTests {
                 currentCapH = 1080
             )
         )
-
-        // Redundant identical size and tiny invalid dimensions are blocked
         assertFalse(
             SolVideoPipeline.shouldAcceptCaptureResize(
                 isVerticalPrimary = true,
@@ -1654,7 +1602,6 @@ class SolStreamUnitTests {
 
     @Test
     fun platformDestinationEnforcer_clampsTwitchKickSimulcastAndLocksBFramesZero() {
-        // Twitch primary must enforce H264, <=1080p, <=6000 kbps, CBR, <=160k AAC, 2s keyframe, HDR10 OFF, B-frames 0
         val badTwitch = StreamSettings(
             platformPreset = "TWITCH",
             codec = "HEVC",
@@ -1679,7 +1626,6 @@ class SolStreamUnitTests {
         assertEquals(2, fixedTwitch.keyframeIntervalSec)
         assertEquals(0, fixedTwitch.maxBFrames)
 
-        // Kick primary must enforce H264, <=1080p, <=8000 kbps, CBR, <=160k AAC, 2s keyframe, B-frames 0
         val badKick = badTwitch.copy(platformPreset = "KICK", width = 3840, height = 2160, targetBitrateKbps = 30000)
         val (fixedKick, changedKick) = KeystoreVault.enforcePlatformLimits(badKick)
         assertTrue(changedKick)
@@ -1691,7 +1637,6 @@ class SolStreamUnitTests {
         assertFalse(fixedKick.useVbr)
         assertEquals(0, fixedKick.maxBFrames)
 
-        // Single-encode YouTube + Twitch simulcast enforces stricter 6M H264 limits
         val badSingleSim = StreamSettings(
             platformPreset = "YOUTUBE",
             simulcastTwitchEnabled = true,
@@ -1708,7 +1653,6 @@ class SolStreamUnitTests {
         assertEquals(6000, fixedSingleSim.targetBitrateKbps)
         assertEquals(160, fixedSingleSim.audioBitrateKbps)
 
-        // Split-encode YouTube + Twitch keeps YouTube primary at 1440p HEVC 18M while locking B-frames to 0
         val splitSim = badSingleSim.copy(simulcastSplitEncode = true, maxBFrames = 2)
         val (fixedSplitSim, _) = KeystoreVault.enforcePlatformLimits(splitSim)
         assertEquals("HEVC", fixedSplitSim.codec)
@@ -1857,7 +1801,6 @@ class SolStreamUnitTests {
             )
         }
 
-        // Exact 50 ms (5-frame, 2400-sample) periodic vocal signal (140 Hz, 420 Hz, 1400 Hz are integer multiples of 20 Hz)
         val periodSamples = 2400
         val vocalCycle = FloatArray(periodSamples) { idx ->
             val t = idx.toDouble() / 48000.0
@@ -1868,7 +1811,6 @@ class SolStreamUnitTests {
 
         val frame = FloatArray(480)
         var finalSpeechRms = 0f
-        // Simulate 3 full minutes (18,000 x 10 ms) of uninterrupted sustained speech without neural VAD
         for (f in 0 until 18_000) {
             val offset = (f % 5) * 480
             System.arraycopy(vocalCycle, offset, frame, 0, 480)
@@ -1885,7 +1827,6 @@ class SolStreamUnitTests {
         )
         assertTrue("Output RMS after 3 minutes of speech must remain clear (>0.05f), was $finalSpeechRms", finalSpeechRms > 0.05f)
 
-        // Verify muting the mic freezes the noise floor instead of dragging it down to -80 dB
         val floorBeforeMute = dsp.lastNoiseFloorDb
         dsp.streamMicMuted = true
         repeat(50) {
@@ -1938,7 +1879,6 @@ class SolStreamUnitTests {
                 prevBlockTail = dest[dest.lastIndex]
             }
 
-            // Short read must NOT mutate caller's ShortArray in place
             val shortBuf = ShortArray(n) { 12345 }
             resampler.resample10msPcm16To480Float(shortBuf, n / 2, dest)
             assertEquals(12345.toShort(), shortBuf[n - 1])
@@ -1947,7 +1887,6 @@ class SolStreamUnitTests {
 
     @Test
     fun micRecoveryGuard_blocksHealthySilenceAndEnforces15sCooldown() {
-        // Healthy quiet mic (OS reports isClientSilenced == false) must NEVER restart even after 10s of exact zeros
         assertFalse(
             SolDualAudioEngine.shouldTriggerMicRecovery(
                 consecutiveReadErrors = 0,
@@ -1956,8 +1895,6 @@ class SolStreamUnitTests {
                 elapsedSinceLastRecoveryMs = SolDualAudioEngine.MIC_RECOVERY_COOLDOWN_MS + 5_000L
             )
         )
-
-        // Cooldown blocks rapid repeated restarts even on read errors or OS-silenced status
         assertFalse(
             SolDualAudioEngine.shouldTriggerMicRecovery(
                 consecutiveReadErrors = SolDualAudioEngine.MIC_RECOVERY_READ_ERROR_FRAMES + 10,
@@ -1966,8 +1903,6 @@ class SolStreamUnitTests {
                 elapsedSinceLastRecoveryMs = 5_000L
             )
         )
-
-        // Sustained read errors trigger recovery once cooldown has elapsed
         assertTrue(
             SolDualAudioEngine.shouldTriggerMicRecovery(
                 consecutiveReadErrors = SolDualAudioEngine.MIC_RECOVERY_READ_ERROR_FRAMES,
@@ -1976,8 +1911,6 @@ class SolStreamUnitTests {
                 elapsedSinceLastRecoveryMs = SolDualAudioEngine.MIC_RECOVERY_COOLDOWN_MS
             )
         )
-
-        // OS-confirmed silenced mic triggers recovery at 1.5s (150 frames), not before
         assertFalse(
             SolDualAudioEngine.shouldTriggerMicRecovery(
                 consecutiveReadErrors = 0,
@@ -1994,8 +1927,6 @@ class SolStreamUnitTests {
                 elapsedSinceLastRecoveryMs = SolDualAudioEngine.MIC_RECOVERY_COOLDOWN_MS
             )
         )
-
-        // When recording configuration is unavailable (null), requires full 8s (800 frames) of bit-exact zeros
         assertFalse(
             SolDualAudioEngine.shouldTriggerMicRecovery(
                 consecutiveReadErrors = 0,
@@ -2031,7 +1962,6 @@ class SolStreamUnitTests {
 
     @Test
     fun shortsCaptureCooler_scales2340x1080To1600x738AndRespectsOffToggle() {
-        // Cooler ON in SMART 150% -> ~53% lower SurfaceFlinger pixel bandwidth with even dimensions
         val (wSmart, hSmart) = SolVideoPipeline.scaleCaptureForShortsCooler(
             rawW = 2340,
             rawH = 1080,
@@ -2044,7 +1974,6 @@ class SolStreamUnitTests {
         assertEquals(0, wSmart % 2)
         assertEquals(0, hSmart % 2)
 
-        // High zoom (>160%) or FILL steps up automatically to 1920x886 for sharpness
         assertEquals(
             1920 to 886,
             SolVideoPipeline.scaleCaptureForShortsCooler(2340, 1080, "SMART", 175, coolerEnabled = true)
@@ -2053,14 +1982,10 @@ class SolStreamUnitTests {
             1920 to 886,
             SolVideoPipeline.scaleCaptureForShortsCooler(2340, 1080, "FILL", 100, coolerEnabled = true)
         )
-
-        // Cooler OFF preserves full raw panel capture untouched (zero hard caps)
         assertEquals(
             2340 to 1080,
             SolVideoPipeline.scaleCaptureForShortsCooler(2340, 1080, "SMART", 150, coolerEnabled = false)
         )
-
-        // Smaller displays (1280x720) are never upscaled
         assertEquals(
             1280 to 720,
             SolVideoPipeline.scaleCaptureForShortsCooler(1280, 720, "FIT", 100, coolerEnabled = true)
@@ -2069,7 +1994,6 @@ class SolStreamUnitTests {
 
     @Test
     fun shortsVerticalAnchorAndTacticalLoupes_computeNonOverlappingAspectSafeBounds() {
-        // ABOVE_CHAT shifts 9:16 gameplay +0.20 NDC (+10% height) while CENTER stays 0.0f
         assertEquals(
             0.20f,
             SolVideoPipeline.computeShortsVerticalOffsetNdc(true, true, "SMART", 0.39f, "ABOVE_CHAT"),
@@ -2090,14 +2014,12 @@ class SolStreamUnitTests {
             SolVideoPipeline.computeShortsVerticalOffsetNdc(false, true, "SMART", 0.39f, "ABOVE_CHAT"),
             1e-4f
         )
-        // High zoom clamps upward shift cleanly below top safe margin
         assertEquals(
             0.06f,
             SolVideoPipeline.computeShortsVerticalOffsetNdc(true, true, "SMART", 0.78f, "ABOVE_CHAT"),
             1e-4f
         )
 
-        // Verify Score+Killfeed (left) and Minimap (right) crop rectangles and non-overlapping aspect-safe NDC placement
         assertNull(SolVideoPipeline.resolveShortsLoupeSourceCrop("OFF", isMinimap = true))
         assertNull(SolVideoPipeline.resolveShortsLoupeSourceCrop("OFF", isMinimap = false))
 
@@ -2161,14 +2083,12 @@ class SolStreamUnitTests {
         assertEquals("TOP_LEFT_FEED", KeystoreVault.sanitizeShortsScoreLoupe(" top_left_feed "))
         assertEquals("OFF", KeystoreVault.sanitizeShortsScoreLoupe("unknown"))
 
-        // Trimmed lowercase platformPreset must normalize cleanly without bypassing validation
         val dirtyTwitch = StreamSettings(platformPreset = "  twitch ", codec = "HEVC", targetBitrateKbps = 20000)
         val (fixedTwitch, _) = KeystoreVault.enforcePlatformLimits(dirtyTwitch)
         assertEquals("TWITCH", fixedTwitch.platformPreset)
         assertEquals("H264", fixedTwitch.codec)
         assertEquals(6000, fixedTwitch.targetBitrateKbps)
 
-        // YouTube 9:16 Shorts stays completely unlocked (user free to pick 1440p / 25M / all Loupes OFF or ON)
         val unlockedYtShorts = StreamSettings(
             platformPreset = "YOUTUBE",
             isVertical = true,
@@ -2199,7 +2119,6 @@ class SolStreamUnitTests {
         assertFalse(SolDualAudioEngine.shouldDeferPostCallMicRestore(11_500L, 11_500L))
         assertFalse(SolDualAudioEngine.shouldDeferPostCallMicRestore(13_000L, 11_500L))
 
-        // Sysfs thermal parser handles millidegrees, decidegrees, whole degrees, and rejects out-of-range
         assertEquals(42.5f, DiagnosticsLogger.parseThermalZoneTempC(42_500L), 0.01f)
         assertEquals(42.5f, DiagnosticsLogger.parseThermalZoneTempC(425L), 0.01f)
         assertEquals(42.0f, DiagnosticsLogger.parseThermalZoneTempC(42L), 0.01f)
@@ -2233,7 +2152,6 @@ class SolStreamUnitTests {
         assertTrue(summary.contains("ScoreLoupe (TL+Feed)"))
         assertTrue(summary.contains("ShortsHeader"))
 
-        // When Minimap Blur Shield covers TOP_RIGHT, MapLoupe must be suppressed from the active summary
         val shieldedSummary = SolStreamService.buildActiveOverlaysSummary(
             shortsWithLoupes.copy(minimapShieldEnabled = true, minimapShieldCorner = "TOP_RIGHT")
         )
@@ -2249,7 +2167,6 @@ class SolStreamUnitTests {
         val topSafe = SolHudAndQrRenderer.SHORTS_TOP_SAFE_NDC
         assertEquals(0.700f, topSafe, 1e-4f)
 
-        // Mode A: Loupes ON, ShortsHeader OFF (CENTER 0% -> gameTopNdc = 0.350f)
         val modeA = SolHudAndQrRenderer.computeShortsTopLayout(
             dstW = 1080,
             dstH = 1920,
@@ -2274,7 +2191,6 @@ class SolStreamUnitTests {
         assertEquals(0.96f, modeA.minimapSlotRightNdc, 1e-4f)
         assertTrue("Score (55%) and Minimap (38%) slots must keep horizontal gap", modeA.scoreSlotRightNdc < modeA.minimapSlotLeftNdc)
 
-        // Mode B1: Loupes ON + SolHUD + PNGTuber (No QR)
         val modeB1 = SolHudAndQrRenderer.computeShortsTopLayout(
             dstW = 1080,
             dstH = 1920,
@@ -2298,7 +2214,6 @@ class SolStreamUnitTests {
         assertTrue("Row 1 SolHUD must sit strictly above Row 2 Loupes", modeB1.hudRect!!.bottom > modeB1.loupeTopNdc)
         assertTrue("Row 1 PNGTuber must sit strictly above Row 2 Loupes", modeB1.pngTuberRect!!.bottom > modeB1.loupeTopNdc)
 
-        // Mode B2: Loupes ON + SolHUD + PNGTuber + Corner QR
         val modeB2 = SolHudAndQrRenderer.computeShortsTopLayout(
             dstW = 1080,
             dstH = 1920,
@@ -2322,7 +2237,6 @@ class SolStreamUnitTests {
         assertTrue(hudB2.top <= topSafe + 1e-4f && avB2.top <= topSafe + 1e-4f && qrB2.top <= topSafe + 1e-4f)
         assertTrue(hudB2.bottom > modeB2.loupeTopNdc && avB2.bottom > modeB2.loupeTopNdc && qrB2.bottom > modeB2.loupeTopNdc)
 
-        // Mode C: Loupes PAUSED (Lobby) + ShortsHeader ON
         val modeC = SolHudAndQrRenderer.computeShortsTopLayout(
             dstW = 1080,
             dstH = 1920,
@@ -2340,7 +2254,6 @@ class SolStreamUnitTests {
         assertFalse(modeC.pngTuberRect!!.overlaps(modeC.qrRect!!))
         assertTrue(modeC.qrRect!!.top <= topSafe + 1e-4f)
 
-        // ABOVE_CHAT (+10% Up -> gameTopNdc = 0.460f) Dynamic Clamp keeps Row 1 & Row 2 non-overlapping
         val aboveChat = SolHudAndQrRenderer.computeShortsTopLayout(
             dstW = 1080,
             dstH = 1920,
@@ -2361,7 +2274,6 @@ class SolStreamUnitTests {
         assertTrue(aboveChat.qrRect!!.bottom > aboveChat.loupeTopNdc)
         assertTrue(aboveChat.loupeBottomNdc > 0.460f)
 
-        // Verify computeRectQuadMvp maps NdcRect back to exact quad edges
         val mvp = FloatArray(16)
         SolHudAndQrRenderer.computeRectQuadMvp(mvp, qrB2)
         assertEquals(qrB2.left, mvp[12] - mvp[0], 1e-4f)
@@ -2393,7 +2305,6 @@ class SolStreamUnitTests {
 
     @Test
     fun shortsCaptureCooler_bypassesCapAbove1080pVertical() {
-        // <= 1080p vertical uses the 1600px Capture Cooler
         assertEquals(
             1600 to 738,
             SolVideoPipeline.scaleCaptureForShortsCooler(
@@ -2405,7 +2316,6 @@ class SolStreamUnitTests {
                 outShortSidePx = 1080
             )
         )
-        // 1440p vertical (outShortSidePx = 1440) bypasses cap cleanly so high-res vertical never downscales
         assertEquals(
             2340 to 1080,
             SolVideoPipeline.scaleCaptureForShortsCooler(
@@ -2417,7 +2327,6 @@ class SolStreamUnitTests {
                 outShortSidePx = 1440
             )
         )
-        // 4K vertical (outShortSidePx = 2160) also bypasses cap cleanly
         assertEquals(
             3200 to 1440,
             SolVideoPipeline.scaleCaptureForShortsCooler(
@@ -2433,19 +2342,15 @@ class SolStreamUnitTests {
 
     @Test
     fun solHudBitrateSmoother_preventsAbruptZeroPointOneMbpsStaticFrameFlashes() {
-        // Cold start locks immediately to first valid reading
         assertEquals(14.0f, SolHudAndQrRenderer.smoothHudBitrateMbps(0f, 14.0f), 1e-4f)
 
-        // Single static loading frame dipping to 0.1M is smoothly averaged (~9.1M) instead of flashing 0.1M
         val afterDip = SolHudAndQrRenderer.smoothHudBitrateMbps(14.0f, 0.1f)
         assertEquals(9.135f, afterDip, 0.01f)
         assertTrue(afterDip > 8.5f)
 
-        // Recovers smoothly on next active frame
         val afterRecovery = SolHudAndQrRenderer.smoothHudBitrateMbps(afterDip, 14.0f)
         assertTrue(afterRecovery > 10.5f)
 
-        // NaN / negative inputs preserve previous smoothed value safely
         assertEquals(12.5f, SolHudAndQrRenderer.smoothHudBitrateMbps(12.5f, Float.NaN), 1e-4f)
         assertEquals(12.5f, SolHudAndQrRenderer.smoothHudBitrateMbps(12.5f, -3.0f), 1e-4f)
     }
@@ -2486,7 +2391,6 @@ class SolStreamUnitTests {
         assertEquals("TOP_LEFT_FEED", savedSettings.shortsScoreLoupe)
         assertEquals("TOP_RIGHT", savedSettings.shortsMinimapLoupe)
 
-        // Verify NdcRect.overlaps boundary accuracy
         val a = SolHudAndQrRenderer.NdcRect(-0.5f, 0.0f, 0.0f, 0.5f)
         val bTouching = SolHudAndQrRenderer.NdcRect(0.0f, 0.0f, 0.5f, 0.5f)
         val cOverlapping = SolHudAndQrRenderer.NdcRect(-0.1f, 0.1f, 0.4f, 0.4f)
@@ -2509,7 +2413,6 @@ class SolStreamUnitTests {
 
     @Test
     fun pacingSyncFrameGuard_forcesIdrOnThermalRecoveryAndEvery2sAt30Fps() {
-        // Immediate IDR on 60 -> 30 FPS step-down
         assertTrue(
             SolVideoPipeline.shouldRequestPacingSyncFrame(
                 sceneChanged = false,
@@ -2520,7 +2423,6 @@ class SolStreamUnitTests {
                 keyframeIntervalSec = 2
             )
         )
-        // Immediate IDR on 30 -> 60 FPS thermal recovery (prevents YouTube mobile black screen)
         assertTrue(
             SolVideoPipeline.shouldRequestPacingSyncFrame(
                 sceneChanged = false,
@@ -2531,7 +2433,6 @@ class SolStreamUnitTests {
                 keyframeIntervalSec = 2
             )
         )
-        // Immediate IDR on LIVE <-> BRB scene switch
         assertTrue(
             SolVideoPipeline.shouldRequestPacingSyncFrame(
                 sceneChanged = true,
@@ -2542,7 +2443,6 @@ class SolStreamUnitTests {
                 keyframeIntervalSec = 2
             )
         )
-        // Periodic 2-second IDR while paced at 30 FPS on a 60 FPS encoder
         assertFalse(
             SolVideoPipeline.shouldRequestPacingSyncFrame(
                 sceneChanged = false,
@@ -2563,7 +2463,6 @@ class SolStreamUnitTests {
                 keyframeIntervalSec = 2
             )
         )
-        // Native 60 FPS steady state leaves hardware encoder GOP untouched (no redundant IDR spam)
         assertFalse(
             SolVideoPipeline.shouldRequestPacingSyncFrame(
                 sceneChanged = false,
@@ -2600,5 +2499,296 @@ class SolStreamUnitTests {
         assertEquals("1080x1920", SolStreamService.formatInitializingDimensions(1080, 1920, isVertical = true))
         assertEquals("1920x1080", SolStreamService.formatInitializingDimensions(1920, 1080, isVertical = false))
         assertEquals("2560x1440", SolStreamService.formatInitializingDimensions(1440, 2560, isVertical = false))
+    }
+
+    // === v1.6.3 KILL DIAGNOSTICS, RECONNECT, CINEMA LUT/AGX, 5-STEP KELVIN & SOLPHASELOCK™ TESTS ===
+
+    @Test
+    fun applicationExitInfoFormatter_mapsKernelReasonsMemoryAndShortBannerHints() {
+        val utc = TimeZone.getTimeZone("UTC")
+        val lmkSummary = DiagnosticsLogger.formatApplicationExitSummary(
+            reason = DiagnosticsLogger.EXIT_REASON_LOW_MEMORY,
+            status = 0,
+            pssKb = 174_080L,
+            rssKb = 256_000L,
+            description = "lmkd kill due to memory pressure",
+            timestampMs = (14L * 3600L) * 1000L,
+            timeZone = utc
+        )
+        assertTrue(lmkSummary.contains("LMKD"))
+        assertTrue(lmkSummary.contains("02:00:00 PM"))
+        assertTrue(lmkSummary.contains("PSS 170 MB"))
+        assertTrue(lmkSummary.contains("RSS 250 MB"))
+
+        val sigkillSummary = DiagnosticsLogger.formatApplicationExitSummary(
+            reason = DiagnosticsLogger.EXIT_REASON_SIGNALED,
+            status = 9,
+            pssKb = 0L,
+            rssKb = 0L,
+            description = null,
+            timestampMs = 0L
+        )
+        assertTrue(sigkillSummary.contains("SIGKILL (9)"))
+
+        assertEquals(
+            "Low RAM (LMKD)",
+            DiagnosticsLogger.formatShortKillReasonBannerHint(DiagnosticsLogger.EXIT_REASON_LOW_MEMORY, 0, null)
+        )
+        assertEquals(
+            "OS SIGKILL / RAM",
+            DiagnosticsLogger.formatShortKillReasonBannerHint(DiagnosticsLogger.EXIT_REASON_SIGNALED, 9, null)
+        )
+        assertEquals(
+            "GPU / Native Crash",
+            DiagnosticsLogger.formatShortKillReasonBannerHint(DiagnosticsLogger.EXIT_REASON_CRASH_NATIVE, 11, null)
+        )
+        assertEquals(
+            "Thermal / CPU Limit",
+            DiagnosticsLogger.formatShortKillReasonBannerHint(DiagnosticsLogger.EXIT_REASON_EXCESSIVE_RESOURCE_USAGE, 0, null)
+        )
+    }
+
+    @Test
+    fun reconnectFreshCheckpointGuard_acceptsWithin3MinAndRejectsStale() {
+        val now = 1_750_000_000_000L
+        assertTrue(DiagnosticsLogger.isCheckpointFreshForReconnect(now - 65_000L, now))
+        assertTrue(DiagnosticsLogger.isCheckpointFreshForReconnect(now - DiagnosticsLogger.RECONNECT_FRESH_WINDOW_MS, now))
+        assertTrue(DiagnosticsLogger.isCheckpointFreshForReconnect(now + 10_000L, now)) // minor NTP clock sync guard
+        assertFalse(DiagnosticsLogger.isCheckpointFreshForReconnect(now - DiagnosticsLogger.RECONNECT_FRESH_WINDOW_MS - 1L, now))
+        assertFalse(DiagnosticsLogger.isCheckpointFreshForReconnect(0L, now))
+        assertFalse(DiagnosticsLogger.isCheckpointFreshForReconnect(now + 25_000L, now))
+    }
+
+    @Test
+    fun cinemaGradeAndKelvinSanitizers_andBlockbusterClashTip_behaveAccurately() {
+        assertEquals("AGX", KeystoreVault.sanitizeCinemaGradeMode("agx"))
+        assertEquals("AGX", KeystoreVault.sanitizeCinemaGradeMode("filmic"))
+        assertEquals("BLOCKBUSTER", KeystoreVault.sanitizeCinemaGradeMode(" blockbuster "))
+        assertEquals("ESPORTS", KeystoreVault.sanitizeCinemaGradeMode("ESPORTS"))
+        assertEquals("OFF", KeystoreVault.sanitizeCinemaGradeMode("unknown"))
+
+        assertEquals("ICY", KeystoreVault.sanitizeColorTempFilter("icy"))
+        assertEquals("COOL", KeystoreVault.sanitizeColorTempFilter("COOL"))
+        assertEquals("NEUTRAL", KeystoreVault.sanitizeColorTempFilter("invalid"))
+        assertEquals("GOLDEN", KeystoreVault.sanitizeColorTempFilter("golden"))
+        assertEquals("WARM", KeystoreVault.sanitizeColorTempFilter("warm"))
+
+        // Legacy cinematicFilmic=true with default cinemaGradeMode="OFF" migrates cleanly to AGX
+        val (migrated, _) = KeystoreVault.enforcePlatformLimits(
+            StreamSettings(cinematicFilmic = true, cinemaGradeMode = "OFF")
+        )
+        assertEquals("AGX", migrated.cinemaGradeMode)
+        assertTrue(migrated.cinematicFilmic)
+
+        // Blockbuster clash tips warn gently on COOL/ICY or Vivid ON, stay null on NEUTRAL/GOLDEN + Vivid OFF
+        assertNotNull(KeystoreVault.resolveFilterClashTip("BLOCKBUSTER", "COOL", false))
+        assertNotNull(KeystoreVault.resolveFilterClashTip("BLOCKBUSTER", "ICY", false))
+        assertNotNull(KeystoreVault.resolveFilterClashTip("BLOCKBUSTER", "NEUTRAL", true))
+        assertNull(KeystoreVault.resolveFilterClashTip("BLOCKBUSTER", "NEUTRAL", false))
+        assertNull(KeystoreVault.resolveFilterClashTip("BLOCKBUSTER", "GOLDEN", false))
+        assertNull(KeystoreVault.resolveFilterClashTip("AGX", "COOL", true))
+    }
+
+    @Test
+    fun tierDefaultsV163_assignSmartUpscalerAndCinemaGradePerTier() {
+        val base = StreamSettings(platformPreset = "YOUTUBE")
+        val lite = KeystoreVault.applyPlatformAndVoiceAwareTierPreset(base, DeviceTier.LITE, null)
+        val balanced = KeystoreVault.applyPlatformAndVoiceAwareTierPreset(base, DeviceTier.BALANCED, null)
+        val flagship = KeystoreVault.applyPlatformAndVoiceAwareTierPreset(base, DeviceTier.FLAGSHIP, null)
+        val ultra = KeystoreVault.applyPlatformAndVoiceAwareTierPreset(base, DeviceTier.ULTRA, null)
+
+        assertEquals("BILINEAR", lite.upscalerMode)
+        assertEquals("OFF", lite.cinemaGradeMode)
+        assertFalse(lite.amoledVivid)
+
+        assertEquals("BICUBIC", balanced.upscalerMode)
+        assertEquals("ESPORTS", balanced.cinemaGradeMode)
+        assertFalse(balanced.amoledVivid)
+
+        assertEquals("BICUBIC", flagship.upscalerMode)
+        assertEquals("AGX", flagship.cinemaGradeMode)
+        assertFalse(flagship.amoledVivid)
+
+        assertEquals("LANCZOS", ultra.upscalerMode)
+        assertEquals("AGX", ultra.cinemaGradeMode)
+        assertTrue(ultra.amoledVivid)
+    }
+
+    @Test
+    fun agxSdrCinemaMath_preservesZeroBlackAndPureWhiteWithoutFp16Nan() {
+        val black = GlShaderBank.applyAgxSdrCinemaCpu(0f, 0f, 0f)
+        assertEquals(0f, black[0], 1e-5f)
+        assertEquals(0f, black[1], 1e-5f)
+        assertEquals(0f, black[2], 1e-5f)
+
+        val white = GlShaderBank.applyAgxSdrCinemaCpu(1f, 1f, 1f)
+        assertEquals(1f, white[0], 1e-3f)
+        assertEquals(1f, white[1], 1e-3f)
+        assertEquals(1f, white[2], 1e-3f)
+
+        val midGrey = GlShaderBank.applyAgxSdrCinemaCpu(0.5f, 0.5f, 0.5f)
+        for (c in midGrey) {
+            assertTrue("Mid-grey must remain finite", c.isFinite())
+            assertTrue("Mid-grey must stay balanced (0.42..0.58), was $c", c in 0.42f..0.58f)
+        }
+
+        // Bright saturated flame/red must roll smoothly without NaN or clipping out of [0, 1]
+        val flame = GlShaderBank.applyAgxSdrCinemaCpu(1.0f, 0.35f, 0.02f)
+        for (c in flame) {
+            assertTrue(c.isFinite())
+            assertTrue(c in 0f..1f)
+        }
+    }
+
+    @Test
+    fun cinema256x16Luts_generateExact16KiBWithGoldTealAndNeutralEsports() {
+        assertEquals(16_384, GlShaderBank.LUT_BYTE_SIZE)
+        assertTrue(GlShaderBank.isLutCinemaGrade("BLOCKBUSTER"))
+        assertTrue(GlShaderBank.isLutCinemaGrade("ESPORTS"))
+        assertFalse(GlShaderBank.isLutCinemaGrade("AGX"))
+        assertFalse(GlShaderBank.isLutCinemaGrade("OFF"))
+
+        val blockLut = GlShaderBank.buildCinemaLutRgbaBytes("BLOCKBUSTER")
+        val esportsLut = GlShaderBank.buildCinemaLutRgbaBytes("ESPORTS")
+        assertEquals(16_384, blockLut.size)
+        assertEquals(16_384, esportsLut.size)
+
+        // Endpoints (0,0,0) and (15,15,15) stay pure black and pure white for crisp HUD readability
+        for (lut in listOf(blockLut, esportsLut)) {
+            assertEquals(0, lut[0].toInt() and 0xFF)
+            assertEquals(0, lut[1].toInt() and 0xFF)
+            assertEquals(0, lut[2].toInt() and 0xFF)
+            assertEquals(255, lut[3].toInt() and 0xFF)
+
+            val lastPx = (15 * GlShaderBank.LUT_WIDTH + 255) * 4
+            assertEquals(255, lut[lastPx].toInt() and 0xFF)
+            assertEquals(255, lut[lastPx + 1].toInt() and 0xFF)
+            assertEquals(255, lut[lastPx + 2].toInt() and 0xFF)
+            assertEquals(255, lut[lastPx + 3].toInt() and 0xFF)
+        }
+
+        // Blockbuster: shadows (3,3,3) shift cool teal (B > R), bright highlights (11,11,11) shift warm gold (R > B)
+        val shadowOff = (3 * GlShaderBank.LUT_WIDTH + (3 * 16 + 3)) * 4
+        val shR = blockLut[shadowOff].toInt() and 0xFF
+        val shB = blockLut[shadowOff + 2].toInt() and 0xFF
+        assertTrue("Blockbuster shadows must be cool teal (B=$shB > R=$shR)", shB > shR)
+
+        val hiOff = (11 * GlShaderBank.LUT_WIDTH + (11 * 16 + 11)) * 4
+        val hiR = blockLut[hiOff].toInt() and 0xFF
+        val hiB = blockLut[hiOff + 2].toInt() and 0xFF
+        assertTrue("Blockbuster highlights must be warm gold (R=$hiR > B=$hiB)", hiR > hiB)
+
+        // Esports Clarity: neutral mid-grey (8,8,8) must preserve zero color tint
+        val midOff = (8 * GlShaderBank.LUT_WIDTH + (8 * 16 + 8)) * 4
+        val esR = esportsLut[midOff].toInt() and 0xFF
+        val esG = esportsLut[midOff + 1].toInt() and 0xFF
+        val esB = esportsLut[midOff + 2].toInt() and 0xFF
+        assertTrue("Esports Clarity mid-grey must stay neutral (R=$esR G=$esG B=$esB)", abs(esR - esG) <= 1 && abs(esG - esB) <= 1)
+    }
+
+    @Test
+    fun kelvin5StepWeights_preserveExactBt709LuminanceBalance() {
+        for (step in KeystoreVault.COLOR_TEMP_ORDER) {
+            val rgb = GlShaderBank.resolveKelvinTintRgb(step)
+            val luma = 0.2126f * rgb[0] + 0.7152f * rgb[1] + 0.0722f * rgb[2]
+            assertEquals("Kelvin $step must maintain 1.000 BT.709 luma", 1.0f, luma, 0.002f)
+        }
+        val icy = GlShaderBank.resolveKelvinTintRgb("ICY")
+        val warm = GlShaderBank.resolveKelvinTintRgb("WARM")
+        assertTrue("ICY must lift blue over red", icy[2] > icy[0])
+        assertTrue("WARM must lift red over blue", warm[0] > warm[2])
+    }
+
+    @Test
+    fun solPhaseLockPacer_locksIntegerDisplaysAndStepsNeutralOn90HzOrJitter() {
+        val period120Hz = 8_333_333L
+        val interval60Fps = 16_666_667L
+        val interval30Fps = 33_333_333L
+
+        // 120 Hz -> 60 FPS: too close to arrival cliff (0.5 ms) nudges later (+0.25 ms max)
+        val nudgeEarly = SolVideoPipeline.computePhaseLockNudgeNs(
+            wakeNs = 100_500_000L,
+            lastArrivalNs = 100_000_000L,
+            smoothedGamePeriodNs = period120Hz,
+            arrivalJitterNs = 200_000L,
+            frameIntervalNs = interval60Fps
+        )
+        assertEquals(SolVideoPipeline.PHASE_LOCK_MAX_NUDGE_NS, nudgeEarly)
+
+        // 120 Hz -> 60 FPS: too close to next frame boundary (7.8 ms) nudges earlier (-0.25 ms max)
+        val nudgeLate = SolVideoPipeline.computePhaseLockNudgeNs(
+            wakeNs = 107_800_000L,
+            lastArrivalNs = 100_000_000L,
+            smoothedGamePeriodNs = period120Hz,
+            arrivalJitterNs = 200_000L,
+            frameIntervalNs = interval60Fps
+        )
+        assertEquals(-SolVideoPipeline.PHASE_LOCK_MAX_NUDGE_NS, nudgeLate)
+
+        // Inside deadband (3.75 ms center) -> exact 0 nudge
+        assertEquals(
+            0L,
+            SolVideoPipeline.computePhaseLockNudgeNs(
+                wakeNs = 103_800_000L,
+                lastArrivalNs = 100_000_000L,
+                smoothedGamePeriodNs = period120Hz,
+                arrivalJitterNs = 200_000L,
+                frameIntervalNs = interval60Fps
+            )
+        )
+
+        // 90 Hz -> 60 FPS (uneven 1.5x ratio) -> auto-neutral (0)
+        assertEquals(
+            0L,
+            SolVideoPipeline.computePhaseLockNudgeNs(
+                wakeNs = 100_500_000L,
+                lastArrivalNs = 100_000_000L,
+                smoothedGamePeriodNs = 11_111_111L,
+                arrivalJitterNs = 200_000L,
+                frameIntervalNs = interval60Fps
+            )
+        )
+
+        // 90 Hz -> 30 FPS (clean 3.0x ratio) -> actively locks
+        assertTrue(
+            SolVideoPipeline.computePhaseLockNudgeNs(
+                wakeNs = 100_500_000L,
+                lastArrivalNs = 100_000_000L,
+                smoothedGamePeriodNs = 11_111_111L,
+                arrivalJitterNs = 200_000L,
+                frameIntervalNs = interval30Fps
+            ) > 0L
+        )
+
+        // High jitter (>2.5 ms) -> auto-neutral (0)
+        assertEquals(
+            0L,
+            SolVideoPipeline.computePhaseLockNudgeNs(
+                wakeNs = 100_500_000L,
+                lastArrivalNs = 100_000_000L,
+                smoothedGamePeriodNs = period120Hz,
+                arrivalJitterNs = 3_000_000L,
+                frameIntervalNs = interval60Fps
+            )
+        )
+    }
+
+    @Test
+    fun hudDirtySignatureAndV163UiLabels_formatCinemaAndKelvinCleanly() {
+        val sigA = SolVideoPipeline.buildHudDirtySignature(60, 41.24f, 12.31f, throttled30 = false)
+        val sigB = SolVideoPipeline.buildHudDirtySignature(60, 41.21f, 12.34f, throttled30 = false)
+        val sigC = SolVideoPipeline.buildHudDirtySignature(60, 41.30f, 12.31f, throttled30 = false)
+        assertEquals(sigA, sigB)
+        assertNotEquals(sigA, sigC)
+
+        assertEquals("Cinema: AgX Film", MainActivity.formatCinemaGradeButtonLabel("AGX"))
+        assertEquals("Cinema: Blockbuster", MainActivity.formatCinemaGradeButtonLabel("BLOCKBUSTER"))
+        assertEquals("Cinema: Esports Clarity", MainActivity.formatCinemaGradeButtonLabel("ESPORTS"))
+        assertEquals("Cinema Grade: OFF", MainActivity.formatCinemaGradeButtonLabel("OFF"))
+
+        assertEquals("Temp: ICY (7500K)", MainActivity.formatColorTempButtonLabel("ICY"))
+        assertEquals("Temp: GOLDEN (5600K)", MainActivity.formatColorTempButtonLabel("GOLDEN"))
+        assertEquals("Grade:BLKB", SolFloatingPillController.formatCompactCinemaGradeTag("BLOCKBUSTER"))
+        assertEquals("Temp:GOLD", SolFloatingPillController.formatCompactColorTempTag("GOLDEN"))
     }
 }
