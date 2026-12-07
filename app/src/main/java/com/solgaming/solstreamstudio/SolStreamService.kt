@@ -59,7 +59,7 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-class SolStreamService : AccessibilityService(), ConnectChecker {
+class SolStreamService : AccessibilityService() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val rttProbeExecutor = Executors.newSingleThreadExecutor { r ->
@@ -82,7 +82,6 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
     @Volatile private var videoPipeline: SolVideoPipeline? = null
     @Volatile private var audioEngine: SolDualAudioEngine? = null
     @Volatile private var mediaProjection: MediaProjection? = null
-    private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile private var lastActiveNetworkHandle: Long = 0L
@@ -105,6 +104,7 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
     @Volatile private var rtmpConnectedSinceElapsedMs: Long = 0L
     @Volatile private var connectAttemptStartElapsedMs: Long = 0L
     private val reconnectScheduled = AtomicBoolean(false)
+    @Volatile private var pendingReconnectRunnable: Runnable? = null
     private val connectionSessionGen = AtomicLong(0L)
 
     // Real-time outbound send-queue & live RtmpClient bitrate callback tracking
@@ -128,11 +128,12 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
     private var appCpuSamplesSum: Long = 0L
     private var appCpuSamplesCount: Long = 0L
 
-    // Separate manual vs. automatic thermal cooldown states
+    // Thermal stages: Stage 1 SolTempGuard™ (-15% QP-saturated) + Stage 2 CFR-Safe Cool Mode (-35% + 30 Hz capture)
     private var userManuallyOverrodeSharp = false
-    private var manual30FpsSaverEnabled = false
-    private var autoThermal30FpsActive = false
+    private var manualCoolModeEnabled = false
+    private var autoThermalCoolModeActive = false
     private var autoThermalNative30BitrateTrimActive = false
+    private var solTempGuardActive = false
     private var severeThermalEnteredElapsedMs = 0L
     private var stickySevereOverrideUntilElapsedMs = 0L
 
@@ -144,12 +145,13 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
     @Volatile private var manualKeyboardBlurOverride = false
 
     @Volatile private var reconnectCount = 0
+    @Volatile private var serverFailureReconnectCount = 0
     private var maxConfiguredBitrateBps = 20_000_000
     private var maxConfiguredCompanionBps = 8_000_000
     private var minAdaptiveBitrateBps = 6_000_000
     private var activeBitrateBps = 20_000_000
     private var activeThermalCeilingBps = 20_000_000
-    private var wasThermalThrottledLastTick = false
+    private var lastAppliedThermalCeilingBps = 20_000_000
     private var calmTicksCount = 0
     private var zeroThroughputStallTicks = 0
     private var lastDroppedTotal = 0L
@@ -270,7 +272,7 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
         override fun onToggleLoupesPaused() = toggleLoupesPausedLive()
         override fun onStepLiveBitrate(dir: Int) = stepLiveBitrate(dir)
         override fun onToggleAbr() = toggleAbrLive()
-        override fun onToggleThermal30FpsSaver() = toggleThermal30FpsSaverLive()
+        override fun onToggleThermal30FpsSaver() = toggleCoolModeLive()
         override fun onStopConfirmed() = stopLiveBroadcast("Stopped from floating menu")
     }
 
@@ -323,8 +325,8 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
                     satisfyForegroundContractAndStopIfIdle("Screen capture permission was not granted.")
                 }
             }
-            ACTION_START_BENCHMARK, ACTION_START_GLIP_BENCH -> startPassiveCompetitorBenchmark()
-            ACTION_STOP_STREAM, ACTION_STOP_GLIP_BENCH -> stopLiveBroadcast("Stopped by user")
+            ACTION_START_BENCHMARK -> startPassiveCompetitorBenchmark()
+            ACTION_STOP_STREAM -> stopLiveBroadcast("Stopped by user")
             ACTION_TOGGLE_MIC_MUTE -> toggleMicMuteLive()
             ACTION_TOGGLE_BRB -> cycleSceneLive()
             ACTION_MARK_CLIP -> saveClipMarkerLive("Notification ★ Clip")
@@ -361,6 +363,7 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
 
     override fun onDestroy() {
         unregisterThermalStatusListenerIfSupported()
+        cancelPendingReconnectTimer()
         cancelReconnectNotification()
         pillController?.dismissKillRecoveryBanner()
         stopLiveBroadcast("Service destroyed")
@@ -398,7 +401,7 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
         DiagnosticsLogger.clearLiveCheckpoint(this)
     }
 
-    // === OVER-GAME OS-KILL RECOVERY PROMPT + BAL-SAFE FALLBACK NOTIFICATION ===
+    // === OVER-GAME OS-KILL & SINGLE-APP CAPTURE RECOVERY PROMPT + BAL-SAFE NOTIFICATION ===
 
     private fun maybeShowKillRecoveryPrompt() {
         if (broadcastActive || benchmarkOnlyActive || broadcastStarting.get()) return
@@ -421,6 +424,40 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
         ctrl.showKillRecoveryBanner(
             killReasonHint = hint,
             onReconnectYes = { launchCaptureResumeOverGame(hint) },
+            onDismiss = {
+                cancelReconnectNotification()
+                if (!broadcastActive && !benchmarkOnlyActive) {
+                    detachFloatingOverlayPill()
+                }
+            }
+        )
+    }
+
+    /**
+     * Invoked STRICTLY AFTER stopLiveBroadcast() completes when MediaProjection.Callback.onStop()
+     * ends a live stream (e.g., CODM closed/crashed in Single-App mode or phone locked).
+     * Always posts the BAL-safe Reconnect Notification; attaches the floating over-game banner
+     * only when the screen is interactive so locked-screen events wait cleanly for unlock.
+     */
+    private fun showProjectionStoppedReconnectPrompt(
+        reasonHint: String,
+        attachOverlayBanner: Boolean
+    ) {
+        if (broadcastActive || benchmarkOnlyActive || broadcastStarting.get()) return
+        val savedSettings = KeystoreVault.loadSettings(this)
+        if (KeystoreVault.buildActivePrimaryEndpoint(this, savedSettings).isNullOrBlank()) {
+            return
+        }
+        postReconnectFallbackNotification(
+            killHint = reasonHint,
+            customTitle = "Screen capture stopped ($reasonHint)"
+        )
+        if (!attachOverlayBanner) return
+
+        val ctrl = ensurePillController() ?: return
+        ctrl.showKillRecoveryBanner(
+            killReasonHint = reasonHint,
+            onReconnectYes = { launchCaptureResumeOverGame(reasonHint) },
             onDismiss = {
                 cancelReconnectNotification()
                 if (!broadcastActive && !benchmarkOnlyActive) {
@@ -455,7 +492,10 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
         }
     }
 
-    private fun postReconnectFallbackNotification(killHint: String?) {
+    private fun postReconnectFallbackNotification(
+        killHint: String?,
+        customTitle: String? = null
+    ) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
                 this,
@@ -484,9 +524,10 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
                 Notification.Builder(this)
             }
             val hintSuffix = if (!killHint.isNullOrBlank()) " ($killHint)" else ""
+            val title = customTitle ?: "Android closed SolStream$hintSuffix"
             val notif = builder
                 .setSmallIcon(R.drawable.ic_stat_stream)
-                .setContentTitle("Android closed SolStream$hintSuffix")
+                .setContentTitle(title)
                 .setContentText("Tap here to reconnect your live stream over the game.")
                 .setContentIntent(pending)
                 .setAutoCancel(true)
@@ -585,9 +626,10 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
         needsProjectionReapproval = false
         currentLiveStateLabel = "BENCHMARK ACTIVE (Profiling Thermal & RAM)"
         userManuallyOverrodeSharp = false
-        manual30FpsSaverEnabled = false
-        autoThermal30FpsActive = false
+        manualCoolModeEnabled = false
+        autoThermalCoolModeActive = false
         autoThermalNative30BitrateTrimActive = false
+        solTempGuardActive = false
         severeThermalEnteredElapsedMs = 0L
         stickySevereOverrideUntilElapsedMs = 0L
         lastCheckpointSavedElapsedMs = SystemClock.elapsedRealtime()
@@ -599,7 +641,6 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
             "Passive Thermal & Memory Profiler (Zero Encoding)"
         )
         refreshCachedHardwareSnapshot()
-        acquirePartialWakeLock()
         attachFloatingOverlayPill()
         mainHandler.removeCallbacks(healthTickRunnable)
         mainHandler.post(healthTickRunnable)
@@ -670,19 +711,26 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
         return newClient
     }
 
+    /**
+     * Synchronous Android 14–17 Foreground Service promotion + single-use MediaProjection token
+     * redemption on Main Thread (<2 ms), followed by 100% off-Main-Thread hardware encoder, EGL,
+     * and AudioRecord initialization (eliminating startup ANRs on budget/mid-range Android devices).
+     */
     private fun startLiveBroadcast(resultCode: Int, resultData: Intent) {
         if (broadcastActive || !broadcastStarting.compareAndSet(false, true)) return
+        cancelPendingReconnectTimer()
         cancelReconnectNotification()
         pillController?.dismissKillRecoveryBanner()
 
         if (benchmarkOnlyActive) {
             stopLiveBroadcast("Switching to Live Broadcast")
-            broadcastStarting.set(true)
+            if (!broadcastStarting.compareAndSet(false, true)) return
         }
 
         CodecCapabilityProbe.isBroadcastStartingOrLive = true
+        val mySessionGen = connectionSessionGen.incrementAndGet()
 
-        // Promote foreground service FIRST before any background wait or hardware setup
+        // 1. Promote Foreground Service synchronously on Main Thread BEFORE getMediaProjection()
         val hasMicPerm = ContextCompat.checkSelfPermission(
             this,
             Manifest.permission.RECORD_AUDIO
@@ -707,517 +755,634 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
             return
         }
 
-        // Wait for any previous session's background teardown OFF the main thread (hard 5s timeout ceiling)
+        // 2. Redeem single-use MediaProjection token immediately on Main Thread (<1 ms)
+        val projection = try {
+            val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            mpm.getMediaProjection(resultCode, resultData)
+        } catch (e: Exception) {
+            DiagnosticsLogger.log("PROJ_ERR", "getMediaProjection threw ${e.javaClass.simpleName}.")
+            null
+        }
+        if (projection == null) {
+            broadcastStarting.set(false)
+            CodecCapabilityProbe.isBroadcastStartingOrLive = false
+            DiagnosticsLogger.log("PROJ_ERR", "MediaProjection returned null.")
+            try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
+            Toast.makeText(this, "Screen capture token expired. Please tap Go Live again.", Toast.LENGTH_LONG).show()
+            notifyDashboardStateChanged()
+            return
+        }
+        mediaProjection = projection
+
+        // 3. Hand off teardown wait + hardware scan + MediaCodec + EGL + AudioRecord init to background worker
         val pendingLatch = activeTeardownLatch
-        if (pendingLatch != null && pendingLatch.count > 0L) {
-            Thread({
+        Thread({
+            runBroadcastStartupOnWorker(mySessionGen, projection, pendingLatch)
+        }, "SolBroadcastStartWorker").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun isStartupAborted(sessionGen: Long): Boolean {
+        return !broadcastStarting.get() || sessionGen != connectionSessionGen.get()
+    }
+
+    private fun abortStartupOnWorker(
+        sessionGen: Long,
+        projection: MediaProjection,
+        vPipeline: SolVideoPipeline?,
+        aEngine: SolDualAudioEngine?,
+        auxToStop: List<SolAuxRtmpTarget> = emptyList(),
+        compToStop: SolAuxRtmpTarget? = null,
+        userToastMsg: String? = null,
+        logTag: String? = null,
+        logMsg: String? = null
+    ) {
+        if (!logTag.isNullOrBlank() && !logMsg.isNullOrBlank()) {
+            DiagnosticsLogger.log(logTag, logMsg)
+        }
+        if (sessionGen == connectionSessionGen.get()) {
+            broadcastStarting.set(false)
+        }
+        for (aux in auxToStop) {
+            try { aux.stop() } catch (_: Exception) {}
+        }
+        try { compToStop?.stop() } catch (_: Exception) {}
+        try { aEngine?.stopStreamingAudio() } catch (_: Exception) {}
+        try { vPipeline?.stopPipeline() } catch (_: Exception) {}
+        try { projection.stop() } catch (_: Exception) {}
+        if (mediaProjection === projection) {
+            mediaProjection = null
+        }
+        val wl = wifiLock
+        if (sessionGen == connectionSessionGen.get() && wl != null) {
+            wifiLock = null
+            try { if (wl.isHeld) wl.release() } catch (_: Exception) {}
+        }
+
+        mainHandler.post {
+            if (sessionGen == connectionSessionGen.get() && !broadcastActive && !benchmarkOnlyActive) {
+                CodecCapabilityProbe.isBroadcastStartingOrLive = false
+                try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
+                if (!userToastMsg.isNullOrBlank()) {
+                    Toast.makeText(this@SolStreamService, userToastMsg, Toast.LENGTH_LONG).show()
+                }
+                notifyDashboardStateChanged()
+            }
+        }
+    }
+
+    private fun runBroadcastStartupOnWorker(
+        mySessionGen: Long,
+        projection: MediaProjection,
+        pendingLatch: CountDownLatch?
+    ) {
+        var vPipeline: SolVideoPipeline? = null
+        var aEngine: SolDualAudioEngine? = null
+        val sessionAuxList = mutableListOf<SolAuxRtmpTarget>()
+        var sessionCompTarget: SolAuxRtmpTarget? = null
+
+        try {
+            if (pendingLatch != null && pendingLatch.count > 0L) {
                 val teardownCompleted = try {
                     pendingLatch.await(5000L, TimeUnit.MILLISECONDS)
                 } catch (_: InterruptedException) {
                     Thread.currentThread().interrupt()
                     false
                 }
-                mainHandler.post {
-                    if (!teardownCompleted) {
-                        broadcastStarting.set(false)
-                        CodecCapabilityProbe.isBroadcastStartingOrLive = false
-                        DiagnosticsLogger.log(
-                            "START_ABORT",
-                            "Aborted new broadcast start: previous session teardown did not complete within 5s."
-                        )
-                        try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
-                        Toast.makeText(
-                            this@SolStreamService,
-                            "Previous stream is still finishing cleanup. Tap Go Live again in a moment.",
-                            Toast.LENGTH_LONG
-                        ).show()
-                        notifyDashboardStateChanged()
-                    } else {
-                        continueStartLiveBroadcast(resultCode, resultData)
-                    }
-                }
-            }, "SolStartTeardownWait").apply {
-                isDaemon = true
-                start()
-            }
-        } else {
-            continueStartLiveBroadcast(resultCode, resultData)
-        }
-    }
-
-    private fun continueStartLiveBroadcast(resultCode: Int, resultData: Intent) {
-        if (broadcastActive || !broadcastStarting.get()) {
-            broadcastStarting.set(false)
-            if (!broadcastActive && !benchmarkOnlyActive) {
-                CodecCapabilityProbe.isBroadcastStartingOrLive = false
-                try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
-                notifyDashboardStateChanged()
-            }
-            return
-        }
-
-        val (enforcedSettings, wasPlatformClamped) = KeystoreVault.enforcePlatformLimits(KeystoreVault.loadSettings(this))
-        activeSettings = enforcedSettings
-        if (wasPlatformClamped) {
-            KeystoreVault.saveSettings(this, enforcedSettings)
-        }
-
-        needsProjectionReapproval = false
-        awaitingFirstKeyframeOnPrimary = false
-        firstKeyframeGateEnteredElapsedMs = 0L
-        userManuallyOverrodeSharp = false
-        manual30FpsSaverEnabled = false
-        autoThermal30FpsActive = false
-        autoThermalNative30BitrateTrimActive = false
-        micWasMutedBeforeSceneSwitch = false
-        imeKeyboardVisible = false
-        manualKeyboardBlurOverride = false
-        severeThermalEnteredElapsedMs = 0L
-        stickySevereOverrideUntilElapsedMs = 0L
-        wasThermalThrottledLastTick = false
-        lastRttProbeElapsedMs = 0L
-        lastCheckpointSavedElapsedMs = SystemClock.elapsedRealtime()
-        rtmpConnectedSinceElapsedMs = 0L
-        connectAttemptStartElapsedMs = SystemClock.elapsedRealtime()
-        inFlightVideoFrames.set(0)
-        inFlightVideoBytes.set(0L)
-        lastVideoSendLatencyMs = 0L
-        lastCallbackBitrateKbps = -1
-        lastCallbackBitrateElapsedMs = 0L
-        prevProcessCpuTimeMs = Process.getElapsedCpuTime()
-        prevProcessSampleWallMs = SystemClock.elapsedRealtime()
-        lastAppCpuPercent = 4
-        peakAppCpuPercent = 4
-        appCpuSamplesSum = 0L
-        appCpuSamplesCount = 0L
-        cumulativeDroppedFramesBeforeReconnect = 0L
-        SolRtmpTelemetryBridge.resetSessionByteCounter()
-
-        val builtPrimaryUrl = KeystoreVault.buildActivePrimaryEndpoint(this, activeSettings)
-        if (builtPrimaryUrl.isNullOrBlank()) {
-            broadcastStarting.set(false)
-            CodecCapabilityProbe.isBroadcastStartingOrLive = false
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            notifyDashboardStateChanged()
-            Toast.makeText(this, "Save your YouTube/RTMPS Stream Key in the Vault first.", Toast.LENGTH_LONG).show()
-            return
-        }
-
-        val scan = CodecCapabilityProbe.awaitCachedSummary(this, maxWaitMs = 5000L)
-
-        primaryStreamUrl = builtPrimaryUrl
-        backupStreamUrl = KeystoreVault.deriveYoutubeBackupUrl(primaryStreamUrl)
-        parseIngestHostAndPort(primaryStreamUrl)
-        usingBackupUrl = false
-        reconnectCount = 0
-        reconnectScheduled.set(false)
-        val mySessionGen = connectionSessionGen.incrementAndGet()
-        cachedSps = null
-        cachedPps = null
-        cachedVps = null
-
-        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        val projection = mpm.getMediaProjection(resultCode, resultData)
-        if (projection == null) {
-            broadcastStarting.set(false)
-            CodecCapabilityProbe.isBroadcastStartingOrLive = false
-            DiagnosticsLogger.log("PROJ_ERR", "MediaProjection returned null.")
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            notifyDashboardStateChanged()
-            return
-        }
-        mediaProjection = projection
-        acquirePartialWakeLock()
-        if (activeSettings.wifiLowLatencyLock) {
-            acquireWifiLowLatencyLock()
-        }
-
-        val originNs = System.nanoTime()
-        val originUs = originNs / 1000L
-
-        auxTargets.clear()
-        companionTarget = null
-        splitEncodeSimulcastActive = false
-
-        val useShortsSlot = activeSettings.isVertical &&
-            activeSettings.useShortsKeySlot &&
-            KeystoreVault.getShortsStreamKey(this).isNotBlank()
-        val targetNames = mutableListOf(
-            if (useShortsSlot) "YouTube 9:16 Shorts" else "Primary (${if (activeSettings.isVertical) "9:16" else "16:9"})"
-        )
-
-        val simTargets = KeystoreVault.buildSimulcastTargets(this, activeSettings)
-        for ((simName, simUrl) in simTargets) {
-            auxTargets.add(
-                createAuxTarget(
-                    name = simName,
-                    fullUrl = simUrl,
-                    codecKey = "H264",
-                    sessionGen = mySessionGen,
-                    width = activeSettings.width,
-                    height = activeSettings.height,
-                    fps = activeSettings.fps,
-                    usesSharedPrimaryHeaders = true
-                )
-            )
-            targetNames.add(simName)
-        }
-
-        val compEndpoint = if (activeSettings.dualFormatCompanionEnabled && !activeSettings.isVertical) {
-            KeystoreVault.buildCompanionVerticalEndpoint(this)
-        } else {
-            null
-        }
-        val selectedCompReport = if (!compEndpoint.isNullOrBlank()) {
-            scan.selectCompanionEncoder(primaryCodec = activeSettings.codec, requireH264Only = false)
-        } else {
-            null
-        }
-
-        if (!compEndpoint.isNullOrBlank() && selectedCompReport != null) {
-            val (compAlignedW, compAlignedH) = selectedCompReport.alignDimensions(1080, 1920)
-            val compFps = if (selectedCompReport.supports1080p60 && activeSettings.fps >= 60) 60 else 30
-            companionTarget = createAuxTarget(
-                name = "YT 9:16 Companion",
-                fullUrl = compEndpoint,
-                codecKey = selectedCompReport.codecKey,
-                sessionGen = mySessionGen,
-                width = compAlignedW,
-                height = compAlignedH,
-                fps = compFps,
-                usesSharedPrimaryHeaders = false
-            )
-            targetNames.add("YT 9:16 Companion")
-        } else if (activeSettings.simulcastSplitEncode &&
-            auxTargets.isNotEmpty() &&
-            !activeSettings.isVertical &&
-            scan.selectCompanionEncoder(primaryCodec = activeSettings.codec, requireH264Only = true) != null
-        ) {
-            splitEncodeSimulcastActive = true
-        }
-
-        // Preserve any unfinished OS-killed 60s checkpoint (+ exact ApplicationExitInfo verdict) in Past History
-        archiveUnfinishedCheckpointIfPresent()
-
-        // Start DiagnosticsLogger session BEFORE pipeline init so [GL_INIT], [VIDEO_FMT], [GAME_AUDIO] & [AUDIO_ENC] stay logged
-        val initDimLabel = formatInitializingDimensions(
-            width = activeSettings.width,
-            height = activeSettings.height,
-            isVertical = activeSettings.isVertical
-        )
-        DiagnosticsLogger.activeSimulcastDesc = targetNames.joinToString(" + ")
-        DiagnosticsLogger.startNewSession(
-            context = this,
-            modeTitle = "Live Broadcast",
-            pipelineDesc = "Initializing ${activeSettings.codec} $initDimLabel@${activeSettings.fps}fps...",
-            saveInitialCheckpoint = false
-        )
-        DiagnosticsLogger.activeOverlaysDesc = buildActiveOverlaysSummary(activeSettings)
-
-        val sessionAuxList = auxTargets.toList()
-        val sessionCompTarget = companionTarget
-
-        val vPipeline = SolVideoPipeline(this).apply {
-            onFatalPipelineError = { errMsg ->
-                mainHandler.post {
-                    if (shouldAcceptConnectionCallback(broadcastActive, mySessionGen, connectionSessionGen.get())) {
-                        Toast.makeText(this@SolStreamService, errMsg, Toast.LENGTH_LONG).show()
-                        stopLiveBroadcast("Video hardware error")
-                    }
-                }
-            }
-            onCompanionPipelineStopped = { reason ->
-                mainHandler.post {
-                    if (shouldAcceptConnectionCallback(broadcastActive, mySessionGen, connectionSessionGen.get())) {
-                        val comp = companionTarget
-                        companionTarget = null
-                        comp?.stop()
-                        splitEncodeSimulcastActive = false
-                        DiagnosticsLogger.log("DUAL_STOP", "Secondary companion encoder stopped ($reason); Primary stream continues.")
-                        pillController?.refreshExpandedControls()
-                    }
-                }
-            }
-        }
-
-        val aEngine = SolDualAudioEngine(this).apply {
-            onFatalAudioError = { errMsg ->
-                mainHandler.post {
-                    if (shouldAcceptConnectionCallback(broadcastActive, mySessionGen, connectionSessionGen.get())) {
-                        Toast.makeText(
-                            this@SolStreamService,
-                            "Audio engine stopped unexpectedly ($errMsg). Ending stream so viewers don't get silent video.",
-                            Toast.LENGTH_LONG
-                        ).show()
-                        stopLiveBroadcast("Fatal audio error: $errMsg")
-                    }
-                }
-            }
-        }
-
-        val needSecondEncoder = (sessionCompTarget != null) || splitEncodeSimulcastActive
-        val videoInfo = vPipeline.startPipeline(
-            settings = activeSettings,
-            mediaProjection = projection,
-            originTimeNs = originNs,
-            onProjectionStoppedBySystem = {
-                mainHandler.post {
-                    if (shouldAcceptConnectionCallback(broadcastActive, mySessionGen, connectionSessionGen.get())) {
-                        needsProjectionReapproval = true
-                        Toast.makeText(
-                            this,
-                            "Screen capture ended by Android (screen locked or permission revoked).",
-                            Toast.LENGTH_LONG
-                        ).show()
-                        stopLiveBroadcast("Screen capture stopped by system")
-                    }
-                }
-            },
-            onVideoConfig = { sps, pps, vps ->
-                if (mySessionGen != connectionSessionGen.get()) {
-                    return@startPipeline
-                }
-                val spsArr = copyToByteArray(sps)
-                val ppsArr = pps?.let { copyToByteArray(it) }
-                val vpsArr = vps?.let { copyToByteArray(it) }
-                cachedSps = spsArr
-                cachedPps = ppsArr
-                cachedVps = vpsArr
-                try {
-                    this@SolStreamService.rtmpClient?.setVideoInfo(
-                        ByteBuffer.wrap(spsArr),
-                        ppsArr?.let { ByteBuffer.wrap(it) },
-                        vpsArr?.let { ByteBuffer.wrap(it) }
+                if (!teardownCompleted) {
+                    abortStartupOnWorker(
+                        sessionGen = mySessionGen,
+                        projection = projection,
+                        vPipeline = null,
+                        aEngine = null,
+                        userToastMsg = "Previous stream is still finishing cleanup. Tap Go Live again in a moment.",
+                        logTag = "START_ABORT",
+                        logMsg = "Aborted new broadcast start: previous session teardown did not complete within 5s."
                     )
-                } catch (_: Exception) {
+                    return
                 }
-                if (!splitEncodeSimulcastActive) {
-                    for (aux in sessionAuxList) {
-                        aux.sendVideoHeader(spsArr, ppsArr, vpsArr)
+            }
+            if (isStartupAborted(mySessionGen)) {
+                abortStartupOnWorker(mySessionGen, projection, null, null)
+                return
+            }
+
+            val (enforcedSettings, wasPlatformClamped) = KeystoreVault.enforcePlatformLimits(KeystoreVault.loadSettings(this))
+            activeSettings = enforcedSettings
+            if (wasPlatformClamped) {
+                KeystoreVault.saveSettings(this, enforcedSettings)
+            }
+
+            val builtPrimaryUrl = KeystoreVault.buildActivePrimaryEndpoint(this, activeSettings)
+            if (builtPrimaryUrl.isNullOrBlank()) {
+                abortStartupOnWorker(
+                    sessionGen = mySessionGen,
+                    projection = projection,
+                    vPipeline = null,
+                    aEngine = null,
+                    userToastMsg = "Save your YouTube/RTMPS Stream Key in the Vault first.",
+                    logTag = "START_ABORT",
+                    logMsg = "Aborted broadcast start: Primary Stream Key is empty."
+                )
+                return
+            }
+
+            val scan = CodecCapabilityProbe.awaitCachedSummary(this, maxWaitMs = 5000L)
+            if (isStartupAborted(mySessionGen)) {
+                abortStartupOnWorker(mySessionGen, projection, null, null)
+                return
+            }
+
+            needsProjectionReapproval = false
+            awaitingFirstKeyframeOnPrimary = false
+            firstKeyframeGateEnteredElapsedMs = 0L
+            userManuallyOverrodeSharp = false
+            manualCoolModeEnabled = false
+            autoThermalCoolModeActive = false
+            autoThermalNative30BitrateTrimActive = false
+            solTempGuardActive = false
+            micWasMutedBeforeSceneSwitch = false
+            imeKeyboardVisible = false
+            manualKeyboardBlurOverride = false
+            severeThermalEnteredElapsedMs = 0L
+            stickySevereOverrideUntilElapsedMs = 0L
+            lastRttProbeElapsedMs = 0L
+            lastCheckpointSavedElapsedMs = SystemClock.elapsedRealtime()
+            rtmpConnectedSinceElapsedMs = 0L
+            connectAttemptStartElapsedMs = SystemClock.elapsedRealtime()
+            inFlightVideoFrames.set(0)
+            inFlightVideoBytes.set(0L)
+            lastVideoSendLatencyMs = 0L
+            lastCallbackBitrateKbps = -1
+            lastCallbackBitrateElapsedMs = 0L
+            prevProcessCpuTimeMs = Process.getElapsedCpuTime()
+            prevProcessSampleWallMs = SystemClock.elapsedRealtime()
+            lastAppCpuPercent = 4
+            peakAppCpuPercent = 4
+            appCpuSamplesSum = 0L
+            appCpuSamplesCount = 0L
+            cumulativeDroppedFramesBeforeReconnect = 0L
+            SolRtmpTelemetryBridge.resetSessionByteCounter()
+
+            primaryStreamUrl = builtPrimaryUrl
+            backupStreamUrl = KeystoreVault.deriveYoutubeBackupUrl(primaryStreamUrl)
+            parseIngestHostAndPort(primaryStreamUrl)
+            usingBackupUrl = false
+            reconnectCount = 0
+            serverFailureReconnectCount = 0
+            reconnectScheduled.set(false)
+            pendingReconnectRunnable = null
+            cachedSps = null
+            cachedPps = null
+            cachedVps = null
+
+            if (activeSettings.wifiLowLatencyLock) {
+                acquireWifiLowLatencyLock()
+            }
+
+            val originNs = System.nanoTime()
+            val originUs = originNs / 1000L
+
+            var splitSimActive = false
+            val useShortsSlot = activeSettings.isVertical &&
+                activeSettings.useShortsKeySlot &&
+                KeystoreVault.getShortsStreamKey(this).isNotBlank()
+            val targetNames = mutableListOf(
+                if (useShortsSlot) "YouTube 9:16 Shorts" else "Primary (${if (activeSettings.isVertical) "9:16" else "16:9"})"
+            )
+
+            val simTargets = KeystoreVault.buildSimulcastTargets(this, activeSettings)
+            for ((simName, simUrl) in simTargets) {
+                sessionAuxList.add(
+                    createAuxTarget(
+                        name = simName,
+                        fullUrl = simUrl,
+                        codecKey = "H264",
+                        sessionGen = mySessionGen,
+                        width = activeSettings.width,
+                        height = activeSettings.height,
+                        fps = activeSettings.fps,
+                        usesSharedPrimaryHeaders = true
+                    )
+                )
+                targetNames.add(simName)
+            }
+
+            val compEndpoint = if (activeSettings.dualFormatCompanionEnabled && !activeSettings.isVertical) {
+                KeystoreVault.buildCompanionVerticalEndpoint(this)
+            } else {
+                null
+            }
+            val selectedCompReport = if (!compEndpoint.isNullOrBlank()) {
+                scan.selectCompanionEncoder(primaryCodec = activeSettings.codec, requireH264Only = false)
+            } else {
+                null
+            }
+
+            if (!compEndpoint.isNullOrBlank() && selectedCompReport != null) {
+                val (compAlignedW, compAlignedH) = selectedCompReport.alignDimensions(1080, 1920)
+                val compFps = if (selectedCompReport.supports1080p60 && activeSettings.fps >= 60) 60 else 30
+                sessionCompTarget = createAuxTarget(
+                    name = "YT 9:16 Companion",
+                    fullUrl = compEndpoint,
+                    codecKey = selectedCompReport.codecKey,
+                    sessionGen = mySessionGen,
+                    width = compAlignedW,
+                    height = compAlignedH,
+                    fps = compFps,
+                    usesSharedPrimaryHeaders = false
+                )
+                targetNames.add("YT 9:16 Companion")
+            } else if (activeSettings.simulcastSplitEncode &&
+                sessionAuxList.isNotEmpty() &&
+                !activeSettings.isVertical &&
+                scan.selectCompanionEncoder(primaryCodec = activeSettings.codec, requireH264Only = true) != null
+            ) {
+                splitSimActive = true
+            }
+
+            archiveUnfinishedCheckpointIfPresent()
+
+            val initDimLabel = formatInitializingDimensions(
+                width = activeSettings.width,
+                height = activeSettings.height,
+                isVertical = activeSettings.isVertical
+            )
+            DiagnosticsLogger.activeSimulcastDesc = targetNames.joinToString(" + ")
+            DiagnosticsLogger.startNewSession(
+                context = this,
+                modeTitle = "Live Broadcast",
+                pipelineDesc = "Initializing ${activeSettings.codec} $initDimLabel@${activeSettings.fps}fps...",
+                saveInitialCheckpoint = false
+            )
+            DiagnosticsLogger.activeOverlaysDesc = buildActiveOverlaysSummary(activeSettings)
+
+            val localAuxSnapshot = sessionAuxList.toList()
+            val localCompTarget = sessionCompTarget
+            splitEncodeSimulcastActive = splitSimActive
+
+            val createdVideo = SolVideoPipeline(this).apply {
+                onFatalPipelineError = { errMsg ->
+                    mainHandler.post {
+                        if (shouldAcceptConnectionCallback(broadcastActive, mySessionGen, connectionSessionGen.get())) {
+                            Toast.makeText(this@SolStreamService, errMsg, Toast.LENGTH_LONG).show()
+                            stopLiveBroadcast("Video hardware error")
+                        }
                     }
                 }
-            },
-            onEncodedVideo = { bb, info ->
-                if (!shouldAcceptConnectionCallback(broadcastActive, mySessionGen, connectionSessionGen.get())) {
-                    return@startPipeline
+                onCompanionPipelineStopped = { reason ->
+                    mainHandler.post {
+                        if (shouldAcceptConnectionCallback(broadcastActive, mySessionGen, connectionSessionGen.get())) {
+                            val comp = companionTarget
+                            companionTarget = null
+                            comp?.stop()
+                            splitEncodeSimulcastActive = false
+                            DiagnosticsLogger.log("DUAL_STOP", "Secondary companion encoder stopped ($reason); Primary stream continues.")
+                            pillController?.refreshExpandedControls()
+                        }
+                    }
                 }
-                val activeClient = this@SolStreamService.rtmpClient
-                if (rtmpConnected && activeClient != null) {
-                    // v1.6.4 First-Keyframe Connect Gate: drops orphan mid-GOP P-frames on connect/reconnect
-                    // so YouTube Low Latency receives a clean IDR keyframe as frame #1 (eliminating startup lag).
-                    val gateOpen = if (!awaitingFirstKeyframeOnPrimary) {
-                        true
-                    } else {
-                        val isKey = isKeyFrameByFlagOrNal(bb, info, activeVideoCodecEnum)
-                        val elapsedWaitMs = SystemClock.elapsedRealtime() - firstKeyframeGateEnteredElapsedMs
-                        if (shouldReleaseFirstKeyframeGate(isKey, elapsedWaitMs)) {
-                            awaitingFirstKeyframeOnPrimary = false
+            }
+            vPipeline = createdVideo
+
+            val createdAudio = SolDualAudioEngine(this).apply {
+                onFatalAudioError = { errMsg ->
+                    mainHandler.post {
+                        if (shouldAcceptConnectionCallback(broadcastActive, mySessionGen, connectionSessionGen.get())) {
+                            Toast.makeText(
+                                this@SolStreamService,
+                                "Audio engine stopped unexpectedly ($errMsg). Ending stream so viewers don't get silent video.",
+                                Toast.LENGTH_LONG
+                            ).show()
+                            stopLiveBroadcast("Fatal audio error: $errMsg")
+                        }
+                    }
+                }
+            }
+            aEngine = createdAudio
+
+            val needSecondEncoder = (localCompTarget != null) || splitSimActive
+            val videoInfo = createdVideo.startPipeline(
+                settings = activeSettings,
+                mediaProjection = projection,
+                originTimeNs = originNs,
+                onProjectionStoppedBySystem = {
+                    mainHandler.post {
+                        if (shouldAcceptConnectionCallback(broadcastActive, mySessionGen, connectionSessionGen.get())) {
+                            val isScreenOn = try {
+                                (getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isInteractive ?: true
+                            } catch (_: Exception) {
+                                true
+                            }
+                            val targetWasHidden = !createdVideo.isCapturedContentVisible
+                            val (stopReason, bannerHint, toastMsg) = when {
+                                !isScreenOn -> Triple(
+                                    "Screen locked (Android stopped capture)",
+                                    "Screen Locked",
+                                    "Screen locked — tap the Reconnect notification after unlocking to resume."
+                                )
+                                targetWasHidden -> Triple(
+                                    "Single-app game closed/restarted",
+                                    "Game Closed",
+                                    "Captured game closed in Single-App mode! Tap Reconnect over your game (or use Entire Screen next time)."
+                                )
+                                else -> Triple(
+                                    "Screen capture stopped by system",
+                                    "Capture Stopped",
+                                    "Screen capture ended by Android. Tap Reconnect to resume."
+                                )
+                            }
+                            needsProjectionReapproval = true
+                            Toast.makeText(this@SolStreamService, toastMsg, Toast.LENGTH_LONG).show()
+                            stopLiveBroadcast(stopReason)
+                            // Show Reconnect prompt strictly AFTER stopLiveBroadcast() completes teardown!
+                            showProjectionStoppedReconnectPrompt(bannerHint, attachOverlayBanner = isScreenOn)
+                        }
+                    }
+                },
+                onVideoConfig = { sps, pps, vps ->
+                    if (mySessionGen != connectionSessionGen.get()) {
+                        return@startPipeline
+                    }
+                    val spsArr = copyToByteArray(sps)
+                    val ppsArr = pps?.let { copyToByteArray(it) }
+                    val vpsArr = vps?.let { copyToByteArray(it) }
+                    cachedSps = spsArr
+                    cachedPps = ppsArr
+                    cachedVps = vpsArr
+                    try {
+                        this@SolStreamService.rtmpClient?.setVideoInfo(
+                            ByteBuffer.wrap(spsArr),
+                            ppsArr?.let { ByteBuffer.wrap(it) },
+                            vpsArr?.let { ByteBuffer.wrap(it) }
+                        )
+                    } catch (_: Exception) {
+                    }
+                    if (!splitEncodeSimulcastActive) {
+                        for (aux in localAuxSnapshot) {
+                            aux.sendVideoHeader(spsArr, ppsArr, vpsArr)
+                        }
+                    }
+                },
+                onEncodedVideo = { bb, info ->
+                    if (!shouldAcceptConnectionCallback(broadcastActive, mySessionGen, connectionSessionGen.get())) {
+                        return@startPipeline
+                    }
+                    val activeClient = this@SolStreamService.rtmpClient
+                    if (rtmpConnected && activeClient != null) {
+                        val gateOpen = if (!awaitingFirstKeyframeOnPrimary) {
                             true
                         } else {
-                            false
+                            val isKey = isKeyFrameByFlagOrNal(bb, info, activeVideoCodecEnum)
+                            val elapsedWaitMs = SystemClock.elapsedRealtime() - firstKeyframeGateEnteredElapsedMs
+                            if (shouldReleaseFirstKeyframeGate(isKey, elapsedWaitMs)) {
+                                awaitingFirstKeyframeOnPrimary = false
+                                true
+                            } else {
+                                false
+                            }
                         }
-                    }
 
-                    if (gateOpen) {
-                        inFlightVideoFrames.incrementAndGet()
-                        inFlightVideoBytes.addAndGet(info.size.toLong())
-                        val t0Ns = System.nanoTime()
-                        try {
-                            activeClient.sendVideo(bb, info)
-                        } catch (_: Exception) {
-                            // Guard hardware video drain loop against transient socket send races during disconnect/reconnect
-                        } finally {
-                            val elapsedMs = ((System.nanoTime() - t0Ns) / 1_000_000L).coerceAtLeast(0L)
-                            lastVideoSendLatencyMs = elapsedMs
-                            DiagnosticsLogger.lastSendLatencyMs = elapsedMs
-                            inFlightVideoFrames.decrementAndGet()
-                            inFlightVideoBytes.addAndGet(-info.size.toLong())
+                        if (gateOpen) {
+                            inFlightVideoFrames.incrementAndGet()
+                            inFlightVideoBytes.addAndGet(info.size.toLong())
+                            val t0Ns = System.nanoTime()
+                            try {
+                                activeClient.sendVideo(bb, info)
+                            } catch (_: Exception) {
+                                // Guard hardware video drain loop against transient socket send races during disconnect/reconnect
+                            } finally {
+                                val elapsedMs = ((System.nanoTime() - t0Ns) / 1_000_000L).coerceAtLeast(0L)
+                                lastVideoSendLatencyMs = elapsedMs
+                                DiagnosticsLogger.lastSendLatencyMs = elapsedMs
+                                inFlightVideoFrames.decrementAndGet()
+                                inFlightVideoBytes.addAndGet(-info.size.toLong())
+                            }
                         }
                     }
-                }
-                if (sessionAuxList.isNotEmpty() && !splitEncodeSimulcastActive) {
-                    for (aux in sessionAuxList) {
-                        aux.sendVideoBuffer(bb, info)
+                    if (localAuxSnapshot.isNotEmpty() && !splitEncodeSimulcastActive) {
+                        for (aux in localAuxSnapshot) {
+                            aux.sendVideoBuffer(bb, info)
+                        }
                     }
-                }
-            },
-            enableDualCompanion = needSecondEncoder,
-            onCompanionConfig = { sps, pps, vps ->
-                if (mySessionGen != connectionSessionGen.get()) {
-                    return@startPipeline
-                }
-                val spsArr = copyToByteArray(sps)
-                val ppsArr = pps?.let { copyToByteArray(it) }
-                val vpsArr = vps?.let { copyToByteArray(it) }
+                },
+                enableDualCompanion = needSecondEncoder,
+                onCompanionConfig = { sps, pps, vps ->
+                    if (mySessionGen != connectionSessionGen.get()) {
+                        return@startPipeline
+                    }
+                    val spsArr = copyToByteArray(sps)
+                    val ppsArr = pps?.let { copyToByteArray(it) }
+                    val vpsArr = vps?.let { copyToByteArray(it) }
+                    if (splitEncodeSimulcastActive) {
+                        for (aux in localAuxSnapshot) {
+                            aux.sendVideoHeader(spsArr, ppsArr, vpsArr)
+                        }
+                    } else {
+                        localCompTarget?.sendVideoHeader(spsArr, ppsArr, vpsArr)
+                    }
+                },
+                onCompanionVideo = { bb, info ->
+                    if (!shouldAcceptConnectionCallback(broadcastActive, mySessionGen, connectionSessionGen.get())) {
+                        return@startPipeline
+                    }
+                    if (splitEncodeSimulcastActive) {
+                        for (aux in localAuxSnapshot) {
+                            aux.sendVideoBuffer(bb, info)
+                        }
+                    } else if (localCompTarget != null && localCompTarget.connected) {
+                        localCompTarget.sendVideoBuffer(bb, info)
+                    }
+                },
+                companionIsLandscapeH264 = splitSimActive
+            )
+
+            if (videoInfo == null) {
+                DiagnosticsLogger.activePipelineDesc = "Start Aborted (Video Encoder Rejected)"
+                abortStartupOnWorker(
+                    sessionGen = mySessionGen,
+                    projection = projection,
+                    vPipeline = createdVideo,
+                    aEngine = null,
+                    auxToStop = localAuxSnapshot,
+                    compToStop = localCompTarget,
+                    userToastMsg = "Hardware video encoder rejected settings. Try 1080p60 or H.264."
+                )
+                return
+            }
+            if (isStartupAborted(mySessionGen)) {
+                abortStartupOnWorker(mySessionGen, projection, createdVideo, null, localAuxSnapshot, localCompTarget)
+                return
+            }
+
+            if (!videoInfo.companionActive) {
+                localCompTarget?.stop()
+                sessionCompTarget = null
+                splitEncodeSimulcastActive = false
+            }
+
+            activeVideoCodecEnum = when (videoInfo.codecKey) {
+                "HEVC" -> VideoCodec.H265
+                "AV1" -> VideoCodec.AV1
+                else -> VideoCodec.H264
+            }
+            activeNegotiatedWidth = videoInfo.outWidth
+            activeNegotiatedHeight = videoInfo.outHeight
+            activeNegotiatedFps = videoInfo.fps
+
+            val (splitAlignedW, splitAlignedH) = (scan.h264Hardware?.alignDimensions(1920, 1080)) ?: (1920 to 1080)
+            val splitNegotiatedFps = if (scan.h264Hardware?.supports1080p60 != false && videoInfo.fps >= 60) 60 else 30
+            for (aux in localAuxSnapshot) {
                 if (splitEncodeSimulcastActive) {
-                    for (aux in sessionAuxList) {
-                        aux.sendVideoHeader(spsArr, ppsArr, vpsArr)
-                    }
+                    aux.updateNegotiatedFormat(splitAlignedW, splitAlignedH, splitNegotiatedFps, "H264", sharedPrimaryHeaders = false)
                 } else {
-                    sessionCompTarget?.sendVideoHeader(spsArr, ppsArr, vpsArr)
-                }
-            },
-            onCompanionVideo = { bb, info ->
-                if (!shouldAcceptConnectionCallback(broadcastActive, mySessionGen, connectionSessionGen.get())) {
-                    return@startPipeline
-                }
-                if (splitEncodeSimulcastActive) {
-                    for (aux in sessionAuxList) {
-                        aux.sendVideoBuffer(bb, info)
-                    }
-                } else if (sessionCompTarget != null && sessionCompTarget.connected) {
-                    sessionCompTarget.sendVideoBuffer(bb, info)
-                }
-            },
-            companionIsLandscapeH264 = splitEncodeSimulcastActive
-        )
-
-        if (videoInfo == null) {
-            broadcastStarting.set(false)
-            CodecCapabilityProbe.isBroadcastStartingOrLive = false
-            DiagnosticsLogger.activePipelineDesc = "Start Aborted (Video Encoder Rejected)"
-            Toast.makeText(
-                this,
-                "Hardware video encoder rejected settings. Try 1080p60 or H.264.",
-                Toast.LENGTH_LONG
-            ).show()
-            cleanupResources()
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            notifyDashboardStateChanged()
-            return
-        }
-
-        if (!videoInfo.companionActive) {
-            if (companionTarget != null) {
-                companionTarget?.stop()
-                companionTarget = null
-            }
-            splitEncodeSimulcastActive = false
-        }
-
-        activeVideoCodecEnum = when (videoInfo.codecKey) {
-            "HEVC" -> VideoCodec.H265
-            "AV1" -> VideoCodec.AV1
-            else -> VideoCodec.H264
-        }
-        activeNegotiatedWidth = videoInfo.outWidth
-        activeNegotiatedHeight = videoInfo.outHeight
-        activeNegotiatedFps = videoInfo.fps
-
-        val (splitAlignedW, splitAlignedH) = (scan.h264Hardware?.alignDimensions(1920, 1080)) ?: (1920 to 1080)
-        val splitNegotiatedFps = if (scan.h264Hardware?.supports1080p60 != false && videoInfo.fps >= 60) 60 else 30
-        for (aux in sessionAuxList) {
-            if (splitEncodeSimulcastActive) {
-                aux.updateNegotiatedFormat(splitAlignedW, splitAlignedH, splitNegotiatedFps, "H264", sharedPrimaryHeaders = false)
-            } else {
-                aux.updateNegotiatedFormat(activeNegotiatedWidth, activeNegotiatedHeight, activeNegotiatedFps, videoInfo.codecKey, sharedPrimaryHeaders = true)
-            }
-        }
-        if (sessionCompTarget != null) {
-            val activeCompReport = scan.selectCompanionEncoder(primaryCodec = videoInfo.codecKey, requireH264Only = false)
-                ?: selectedCompReport
-            val (cW, cH) = activeCompReport?.alignDimensions(1080, 1920) ?: (1080 to 1920)
-            val cFps = if (activeCompReport?.supports1080p60 != false && videoInfo.fps >= 60) 60 else 30
-            sessionCompTarget.updateNegotiatedFormat(cW, cH, cFps, activeCompReport?.codecKey, sharedPrimaryHeaders = false)
-        }
-
-        val initialClient = buildConfiguredPrimaryRtmpClient(mySessionGen, primaryStreamUrl)
-        rtmpClient = initialClient
-
-        val audioOk = aEngine.startStreamingAudio(
-            settings = activeSettings,
-            mediaProjection = projection,
-            originTimeUs = originUs,
-            onStatusChanged = {
-                mainHandler.post { pillController?.refreshExpandedControls() }
-            },
-            onEncodedAac = { aacBuf, aacInfo ->
-                if (!shouldAcceptConnectionCallback(broadcastActive, mySessionGen, connectionSessionGen.get())) {
-                    return@startStreamingAudio
-                }
-                vPipeline.liveVoiceSpeaking = !aEngine.micDsp.streamMicMuted && aEngine.micDsp.vadSpeechActive
-
-                val activeClient = this@SolStreamService.rtmpClient
-                if (rtmpConnected && !awaitingFirstKeyframeOnPrimary && activeClient != null) {
-                    try {
-                        activeClient.sendAudio(aacBuf, aacInfo)
-                    } catch (_: Exception) {
-                        // Guard AAC drain loop against transient socket send races during disconnect/reconnect
-                    }
-                }
-                val vPts = vPipeline.lastSentVideoPtsUs
-                if (vPts > 0L) {
-                    DiagnosticsLogger.avDriftMs = (aacInfo.presentationTimeUs - vPts) / 1000L
-                }
-                if (sessionAuxList.isNotEmpty() || sessionCompTarget != null) {
-                    for (aux in sessionAuxList) {
-                        aux.sendAudioBuffer(aacBuf, aacInfo)
-                    }
-                    sessionCompTarget?.sendAudioBuffer(aacBuf, aacInfo)
+                    aux.updateNegotiatedFormat(activeNegotiatedWidth, activeNegotiatedHeight, activeNegotiatedFps, videoInfo.codecKey, sharedPrimaryHeaders = true)
                 }
             }
-        )
+            if (sessionCompTarget != null) {
+                val activeCompReport = scan.selectCompanionEncoder(primaryCodec = videoInfo.codecKey, requireH264Only = false)
+                    ?: selectedCompReport
+                val (cW, cH) = activeCompReport?.alignDimensions(1080, 1920) ?: (1080 to 1920)
+                val cFps = if (activeCompReport?.supports1080p60 != false && videoInfo.fps >= 60) 60 else 30
+                sessionCompTarget.updateNegotiatedFormat(cW, cH, cFps, activeCompReport?.codecKey, sharedPrimaryHeaders = false)
+            }
 
-        if (!audioOk) {
-            broadcastStarting.set(false)
-            CodecCapabilityProbe.isBroadcastStartingOrLive = false
-            DiagnosticsLogger.activePipelineDesc = "Start Aborted (Microphone Init Failed)"
-            Toast.makeText(this, "Microphone initialization failed. Check Mic permission.", Toast.LENGTH_LONG).show()
-            vPipeline.stopPipeline()
-            cleanupResources()
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            notifyDashboardStateChanged()
-            return
+            val initialClient = buildConfiguredPrimaryRtmpClient(mySessionGen, primaryStreamUrl)
+            rtmpClient = initialClient
+
+            val finalCompTarget = sessionCompTarget
+            val audioOk = createdAudio.startStreamingAudio(
+                settings = activeSettings,
+                mediaProjection = projection,
+                originTimeUs = originUs,
+                onStatusChanged = {
+                    mainHandler.post { pillController?.refreshExpandedControls() }
+                },
+                onEncodedAac = { aacBuf, aacInfo ->
+                    if (!shouldAcceptConnectionCallback(broadcastActive, mySessionGen, connectionSessionGen.get())) {
+                        return@startStreamingAudio
+                    }
+                    createdVideo.liveVoiceSpeaking = !createdAudio.micDsp.streamMicMuted && createdAudio.micDsp.vadSpeechActive
+
+                    val activeClient = this@SolStreamService.rtmpClient
+                    if (rtmpConnected && !awaitingFirstKeyframeOnPrimary && activeClient != null) {
+                        try {
+                            activeClient.sendAudio(aacBuf, aacInfo)
+                        } catch (_: Exception) {
+                            // Guard AAC drain loop against transient socket send races during disconnect/reconnect
+                        }
+                    }
+                    val vPts = createdVideo.lastSentVideoPtsUs
+                    if (vPts > 0L) {
+                        DiagnosticsLogger.avDriftMs = (aacInfo.presentationTimeUs - vPts) / 1000L
+                    }
+                    if (localAuxSnapshot.isNotEmpty() || finalCompTarget != null) {
+                        for (aux in localAuxSnapshot) {
+                            aux.sendAudioBuffer(aacBuf, aacInfo)
+                        }
+                        finalCompTarget?.sendAudioBuffer(aacBuf, aacInfo)
+                    }
+                }
+            )
+
+            if (!audioOk) {
+                DiagnosticsLogger.activePipelineDesc = "Start Aborted (Microphone Init Failed)"
+                abortStartupOnWorker(
+                    sessionGen = mySessionGen,
+                    projection = projection,
+                    vPipeline = createdVideo,
+                    aEngine = createdAudio,
+                    auxToStop = localAuxSnapshot,
+                    compToStop = finalCompTarget,
+                    userToastMsg = "Microphone initialization failed. Check Mic permission."
+                )
+                return
+            }
+            if (isStartupAborted(mySessionGen)) {
+                abortStartupOnWorker(mySessionGen, projection, createdVideo, createdAudio, localAuxSnapshot, finalCompTarget)
+                return
+            }
+
+            val hdrTag = if (videoInfo.isHdr10) " • 10-Bit HDR10" else ""
+            val dualTag = when {
+                videoInfo.companionActive && splitEncodeSimulcastActive -> " + Split-Encode 1080p H.264"
+                videoInfo.companionActive -> " + 9:16 Companion"
+                else -> ""
+            }
+            val pipeSummary = "${videoInfo.codecKey} (${videoInfo.encoderName}) ${videoInfo.outWidth}x${videoInfo.outHeight}@${videoInfo.fps}fps ${if (videoInfo.isVbr) "VBR" else "CBR"}$hdrTag$dualTag • ${videoInfo.glEngineLabel}"
+
+            DiagnosticsLogger.activeAudioDspDesc =
+                "${createdAudio.micDsp.voiceGenderProfile}/${createdAudio.micDsp.voicePreset} • ${createdAudio.micDsp.activeDenoiserSummary} • ${activeSettings.audioBitrateKbps}k AAC"
+            DiagnosticsLogger.activeOverlaysDesc = buildActiveOverlaysSummary(activeSettings)
+            DiagnosticsLogger.updateActivePipelineAndCheckpoint(this, pipeSummary)
+            val initHealth = refreshCachedHardwareSnapshot()
+            createdVideo.liveHudTempC = initHealth.batteryTempC
+
+            // Post ALL UI / WindowManager / NetworkCallback / Live State activation cleanly onto Main Thread
+            mainHandler.post {
+                if (isStartupAborted(mySessionGen)) {
+                    Thread({
+                        abortStartupOnWorker(mySessionGen, projection, createdVideo, createdAudio, localAuxSnapshot, finalCompTarget)
+                    }, "SolLateAbortCleanup").apply {
+                        isDaemon = true
+                        start()
+                    }
+                    return@post
+                }
+
+                auxTargets.clear()
+                auxTargets.addAll(localAuxSnapshot)
+                companionTarget = finalCompTarget
+                videoPipeline = createdVideo
+                audioEngine = createdAudio
+                broadcastActive = true
+                broadcastStarting.set(false)
+                currentLiveStateLabel = "CONNECTING TO INGEST..."
+
+                maxConfiguredBitrateBps = min(
+                    activeSettings.targetBitrateKbps.coerceIn(500, 100_000) * 1000,
+                    KeystoreVault.maxVideoBitrateKbpsForDestination(activeSettings) * 1000
+                )
+                maxConfiguredCompanionBps = createdVideo.companionBitrateBps
+                activeBitrateBps = createdVideo.currentBitrateBps
+                activeThermalCeilingBps = maxConfiguredBitrateBps
+                lastAppliedThermalCeilingBps = maxConfiguredBitrateBps
+                minAdaptiveBitrateBps = computeDynamicAbrFloorBps(maxConfiguredBitrateBps)
+                calmTicksCount = 0
+                zeroThroughputStallTicks = 0
+                lastDroppedTotal = 0L
+
+                registerFastNetworkHandoverWatcher(mySessionGen)
+                attachFloatingOverlayPill()
+                updateStreamNotification("LIVE: ${videoInfo.outWidth}x${videoInfo.outHeight}@${videoInfo.fps} (${videoInfo.codecKey})")
+                notifyDashboardStateChanged()
+
+                connectRtmpAsync(primaryStreamUrl, mySessionGen, initialClient)
+                for (aux in localAuxSnapshot) {
+                    aux.startAsync()
+                }
+                if (videoInfo.companionActive) {
+                    finalCompTarget?.startAsync()
+                }
+
+                mainHandler.removeCallbacks(healthTickRunnable)
+                mainHandler.postDelayed(healthTickRunnable, 2000L)
+            }
+        } catch (t: Throwable) {
+            abortStartupOnWorker(
+                sessionGen = mySessionGen,
+                projection = projection,
+                vPipeline = vPipeline,
+                aEngine = aEngine,
+                auxToStop = sessionAuxList,
+                compToStop = sessionCompTarget,
+                userToastMsg = "Could not start broadcast (${t.javaClass.simpleName}).",
+                logTag = "START_ERR",
+                logMsg = "Unexpected broadcast startup error (${t.javaClass.simpleName}: ${t.message ?: "unknown"})."
+            )
         }
-
-        videoPipeline = vPipeline
-        audioEngine = aEngine
-        broadcastActive = true
-        broadcastStarting.set(false)
-        currentLiveStateLabel = "CONNECTING TO INGEST..."
-
-        maxConfiguredBitrateBps = min(
-            activeSettings.targetBitrateKbps.coerceIn(500, 100_000) * 1000,
-            KeystoreVault.maxVideoBitrateKbpsForDestination(activeSettings) * 1000
-        )
-        maxConfiguredCompanionBps = vPipeline.companionBitrateBps
-        activeBitrateBps = vPipeline.currentBitrateBps
-        activeThermalCeilingBps = maxConfiguredBitrateBps
-        minAdaptiveBitrateBps = computeDynamicAbrFloorBps(maxConfiguredBitrateBps)
-        calmTicksCount = 0
-        zeroThroughputStallTicks = 0
-        lastDroppedTotal = 0L
-
-        val hdrTag = if (videoInfo.isHdr10) " • 10-Bit HDR10" else ""
-        val dualTag = when {
-            videoInfo.companionActive && splitEncodeSimulcastActive -> " + Split-Encode 1080p H.264"
-            videoInfo.companionActive -> " + 9:16 Companion"
-            else -> ""
-        }
-        val pipeSummary = "${videoInfo.codecKey} (${videoInfo.encoderName}) ${videoInfo.outWidth}x${videoInfo.outHeight}@${videoInfo.fps}fps ${if (videoInfo.isVbr) "VBR" else "CBR"}$hdrTag$dualTag • ${videoInfo.glEngineLabel}"
-
-        DiagnosticsLogger.activeAudioDspDesc =
-            "${aEngine.micDsp.voiceGenderProfile}/${aEngine.micDsp.voicePreset} • ${aEngine.micDsp.activeDenoiserSummary} • ${activeSettings.audioBitrateKbps}k AAC"
-        DiagnosticsLogger.activeOverlaysDesc = buildActiveOverlaysSummary(activeSettings)
-        DiagnosticsLogger.updateActivePipelineAndCheckpoint(this, pipeSummary)
-        val initHealth = refreshCachedHardwareSnapshot()
-        vPipeline.liveHudTempC = initHealth.batteryTempC
-
-        registerFastNetworkHandoverWatcher(mySessionGen)
-        attachFloatingOverlayPill()
-        updateStreamNotification("LIVE: ${videoInfo.outWidth}x${videoInfo.outHeight}@${videoInfo.fps} (${videoInfo.codecKey})")
-        notifyDashboardStateChanged()
-
-        connectRtmpAsync(primaryStreamUrl, mySessionGen, initialClient)
-        for (aux in sessionAuxList) {
-            aux.startAsync()
-        }
-        if (videoInfo.companionActive) {
-            sessionCompTarget?.startAsync()
-        }
-
-        mainHandler.removeCallbacks(healthTickRunnable)
-        mainHandler.postDelayed(healthTickRunnable, 2000L)
     }
 
     private fun createAuxTarget(
@@ -1255,8 +1420,8 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
 
     /**
      * Fast Network Handover Watcher (Wi-Fi <-> Cellular):
-     * Detects when Android switches default internet routes and triggers a fast 300 ms
-     * RTMP reconnect over the new network (re-evaluating adaptive chunk size).
+     * Detects when Android switches default internet routes, cancels any pending slow backoff timer,
+     * resets back to Primary ingest, and triggers an immediate 0.3s RTMP handover.
      */
     private fun registerFastNetworkHandoverWatcher(sessionGen: Long) {
         unregisterFastNetworkHandoverWatcher()
@@ -1307,6 +1472,15 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
         }
     }
 
+    private fun cancelPendingReconnectTimer() {
+        val prev = pendingReconnectRunnable
+        pendingReconnectRunnable = null
+        if (prev != null) {
+            mainHandler.removeCallbacks(prev)
+        }
+        reconnectScheduled.set(false)
+    }
+
     private fun computeDynamicAbrFloorBps(configuredMaxBps: Int): Int {
         return max(400_000, min(6_000_000, (configuredMaxBps * 35) / 100))
     }
@@ -1346,8 +1520,9 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
                 targetClient.connect(url)
             } catch (e: Exception) {
                 if (targetClient === rtmpClient) {
-                    DiagnosticsLogger.log("NET_ERR", "RTMPS connect exception (${e.javaClass.simpleName}).", e.message ?: "")
-                    scheduleSilentReconnect("Connect exception", sessionGen)
+                    val errDetail = e.message ?: e.javaClass.simpleName
+                    DiagnosticsLogger.log("NET_ERR", "RTMPS connect exception (${e.javaClass.simpleName}).", errDetail)
+                    scheduleSilentReconnect(errDetail, sessionGen)
                 }
             }
         }, "SolRtmpConnectAttempt").apply {
@@ -1362,17 +1537,33 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
         immediateHandover: Boolean = false
     ) {
         if (!shouldAcceptConnectionCallback(broadcastActive, sessionGen, connectionSessionGen.get())) return
+
+        if (immediateHandover) {
+            // Cancel any pending slow backoff timer so Wi-Fi <-> 5G handover fires immediately in 0.3s
+            cancelPendingReconnectTimer()
+            usingBackupUrl = false
+            serverFailureReconnectCount = 0
+        }
         if (!reconnectScheduled.compareAndSet(false, true)) return
 
         rtmpConnected = false
         awaitingFirstKeyframeOnPrimary = false
         rtmpConnectedSinceElapsedMs = 0L
         reconnectCount++
+        if (!immediateHandover && !isOfflineDnsResolveFailure(reason)) {
+            serverFailureReconnectCount++
+        }
         DiagnosticsLogger.reconnectAttempts++
         val totalReconnects = DiagnosticsLogger.reconnectAttempts
         currentLiveStateLabel = "RECONNECTING (#$totalReconnects)..."
 
-        val useBackupNow = (!immediateHandover && reconnectCount >= 2 && !backupStreamUrl.isNullOrBlank() && !usingBackupUrl)
+        val useBackupNow = shouldSwitchToYoutubeBackup(
+            immediateHandover = immediateHandover,
+            reason = reason,
+            nonDnsReconnectCount = serverFailureReconnectCount,
+            hasBackupUrl = !backupStreamUrl.isNullOrBlank(),
+            alreadyUsingBackup = usingBackupUrl
+        )
         if (useBackupNow) {
             usingBackupUrl = true
         }
@@ -1403,10 +1594,11 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
             notifyDashboardStateChanged()
         }
 
-        mainHandler.postDelayed({
+        val task = Runnable {
+            pendingReconnectRunnable = null
             reconnectScheduled.set(false)
             if (!shouldAcceptConnectionCallback(broadcastActive, sessionGen, connectionSessionGen.get())) {
-                return@postDelayed
+                return@Runnable
             }
             val oldClient = rtmpClient
             cumulativeDroppedFramesBeforeReconnect += lastDroppedTotal
@@ -1430,30 +1622,51 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
             }
 
             connectRtmpAsync(targetUrl, sessionGen, freshClient)
-        }, delayMs)
+        }
+        pendingReconnectRunnable = task
+        mainHandler.postDelayed(task, delayMs)
     }
 
     fun stopLiveBroadcast(reason: String = "Stopped by user") {
+        // Increment session gen & clear broadcastStarting BEFORE the early idle return so Stop tapped
+        // while the background startup worker is mid-init immediately aborts & releases any codec/mic/projection.
+        val wasStarting = broadcastStarting.getAndSet(false)
         val wasLive = broadcastActive
         val wasBench = benchmarkOnlyActive
-        broadcastStarting.set(false)
+        connectionSessionGen.incrementAndGet()
+        cancelPendingReconnectTimer()
         cancelReconnectNotification()
         pillController?.dismissKillRecoveryBanner()
+
         if (!wasLive && !wasBench) {
             CodecCapabilityProbe.isBroadcastStartingOrLive = false
+            if (wasStarting) {
+                val earlyProj = mediaProjection
+                mediaProjection = null
+                if (earlyProj != null) {
+                    Thread({ try { earlyProj.stop() } catch (_: Exception) {} }, "SolAbortProjStop").apply {
+                        isDaemon = true
+                        start()
+                    }
+                }
+                val earlyWifi = wifiLock
+                wifiLock = null
+                try { if (earlyWifi?.isHeld == true) earlyWifi.release() } catch (_: Exception) {}
+                try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
+                DiagnosticsLogger.log("START_ABORT", "Broadcast startup cancelled mid-init ($reason).")
+                notifyDashboardStateChanged()
+            }
             return
         }
 
         DiagnosticsLogger.lockFinalMicStatusBeforeStop()
 
-        connectionSessionGen.incrementAndGet()
         broadcastActive = false
         benchmarkOnlyActive = false
         CodecCapabilityProbe.isBroadcastStartingOrLive = false
         rtmpConnected = false
         awaitingFirstKeyframeOnPrimary = false
         rtmpConnectedSinceElapsedMs = 0L
-        reconnectScheduled.set(false)
         currentLiveStateLabel = "IDLE (Ready)"
         mainHandler.removeCallbacks(healthTickRunnable)
         unregisterFastNetworkHandoverWatcher()
@@ -1508,9 +1721,6 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
         val projToClose = mediaProjection
         mediaProjection = null
 
-        val wlToRelease = wakeLock
-        wakeLock = null
-
         val wifiToRelease = wifiLock
         wifiLock = null
 
@@ -1535,10 +1745,6 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
                 try { projToClose?.stop() } catch (_: Exception) {}
                 try {
                     if (wifiToRelease?.isHeld == true) wifiToRelease.release()
-                } catch (_: Exception) {
-                }
-                try {
-                    if (wlToRelease?.isHeld == true) wlToRelease.release()
                 } catch (_: Exception) {
                 }
             } finally {
@@ -1578,7 +1784,7 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
         }
     }
 
-    // === 2-SECOND QUEUE-AWARE PING GUARD ABR 2.0 + 60s AUTO-CHECKPOINT + THERMAL GOVERNOR ===
+    // === 2-SECOND PING GUARD ABR 2.0 + SOLTEMPGUARD™ + CFR-SAFE THERMAL COOLING + 60s CHECKPOINT ===
     private fun runHealthAndRecoveryTick() {
         val (tempC, thermal) = DiagnosticsLogger.sampleDeviceHealth(this)
         refreshCachedHardwareSnapshot()
@@ -1614,11 +1820,12 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
         appCpuSamplesCount++
 
         if (broadcastActive) {
-            if (rtmpConnected && reconnectCount > 0 &&
+            if (rtmpConnected && (reconnectCount > 0 || serverFailureReconnectCount > 0) &&
                 rtmpConnectedSinceElapsedMs > 0L &&
                 nowElapsed - rtmpConnectedSinceElapsedMs >= 30_000L
             ) {
                 reconnectCount = 0
+                serverFailureReconnectCount = 0
             }
 
             val client = rtmpClient
@@ -1690,19 +1897,11 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
                     zeroThroughputStallTicks = 0
                 }
 
-                // Thermal & ABR Bitrate Governor (Hysteresis + Sticky Severe Guard)
+                // 3-Stage Thermal Governor:
+                // Stage 1: SolTempGuard™ (MODERATE + headroom >= 0.88 + Avg QP in 1..15 -> -15% ceiling, zero ABR fight)
+                // Stage 2: CFR-Safe Cool Mode (SEVERE -> locked 60 FPS CFR + 30 Hz capture + 1-tap BILINEAR + -35% ceiling)
+                // Stage 3: CRITICAL -> pause secondary companion first
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    val needModerateRelief = thermal >= PowerManager.THERMAL_STATUS_MODERATE &&
-                        (tempC >= 44.0f || headroom >= 0.90f)
-                    val cooledFromModerateRelief = thermal < PowerManager.THERMAL_STATUS_MODERATE ||
-                        (tempC <= 43.2f && (headroom < 0f || headroom < 0.84f))
-
-                    if (needModerateRelief && !vPipe.thermalModerateCoolerActive) {
-                        vPipe.thermalModerateCoolerActive = true
-                    } else if (cooledFromModerateRelief && vPipe.thermalModerateCoolerActive) {
-                        vPipe.thermalModerateCoolerActive = false
-                    }
-
                     if (thermal >= PowerManager.THERMAL_STATUS_SEVERE) {
                         if (thermal >= PowerManager.THERMAL_STATUS_CRITICAL &&
                             companionTarget != null &&
@@ -1720,7 +1919,7 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
                         }
 
                         val physicallyCooledUnderStickySevere =
-                            (autoThermal30FpsActive || autoThermalNative30BitrateTrimActive) &&
+                            (autoThermalCoolModeActive || autoThermalNative30BitrateTrimActive) &&
                                 severeThermalEnteredElapsedMs > 0L &&
                                 (nowElapsed - severeThermalEnteredElapsedMs >= 90_000L) &&
                                 tempC in 1.0f..42.6f &&
@@ -1730,14 +1929,13 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
                         if (physicallyCooledUnderStickySevere) {
                             stickySevereOverrideUntilElapsedMs = nowElapsed + 60_000L
                             severeThermalEnteredElapsedMs = 0L
-                            if (autoThermal30FpsActive) {
-                                autoThermal30FpsActive = false
-                                vPipe.thermalThrottle30Fps = manual30FpsSaverEnabled && activeNegotiatedFps > 30
-                                if (!manual30FpsSaverEnabled) {
-                                    vPipe.requestSyncFrame()
+                            if (autoThermalCoolModeActive) {
+                                autoThermalCoolModeActive = false
+                                vPipe.thermalThrottle30Fps = manualCoolModeEnabled && activeNegotiatedFps > 30
+                                if (!manualCoolModeEnabled) {
                                     DiagnosticsLogger.log(
                                         "THERMAL",
-                                        "Physical temp cooled to ${String.format(Locale.US, "%.1f°C", tempC)}; restored full 60 FPS & 100% target bitrate."
+                                        "Physical temp cooled to ${String.format(Locale.US, "%.1f°C", tempC)}; restored full 60 Hz capture, Crisp-RGSS & 100% target bitrate."
                                     )
                                 }
                             }
@@ -1756,15 +1954,14 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
 
                             if (!inStickyGrace) {
                                 if (activeNegotiatedFps > 30) {
-                                    if (!autoThermal30FpsActive) {
-                                        autoThermal30FpsActive = true
+                                    if (!autoThermalCoolModeActive) {
+                                        autoThermalCoolModeActive = true
                                         severeThermalEnteredElapsedMs = nowElapsed
                                         vPipe.thermalThrottle30Fps = true
-                                        vPipe.requestSyncFrame()
-                                        val propMbps = String.format(Locale.US, "%.1f", (maxConfiguredBitrateBps * 0.60) / 1_000_000.0)
+                                        val propMbps = String.format(Locale.US, "%.1f", (maxConfiguredBitrateBps * 0.65) / 1_000_000.0)
                                         DiagnosticsLogger.log(
                                             "THERMAL",
-                                            "Phone reached Severe warmth; stepped 60 FPS stream to 30 FPS & ${propMbps} Mbps (-40% encoder heat)."
+                                            "Phone reached Severe warmth; engaged CFR-Safe Cool Mode (locked 60 FPS CFR • 30 Hz capture • $propMbps Mbps, zero flicker)."
                                         )
                                     }
                                 } else {
@@ -1776,7 +1973,7 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
                                         val propMbps = String.format(Locale.US, "%.1f", trimmedBps / 1_000_000.0)
                                         DiagnosticsLogger.log(
                                             "THERMAL",
-                                            "Phone reached Severe warmth on 30 FPS stream; trimmed high bitrate to ${propMbps} Mbps (-25% encoder heat)."
+                                            "Phone reached Severe warmth on 30 FPS stream; trimmed high bitrate to $propMbps Mbps (-25% encoder heat)."
                                         )
                                     }
                                 }
@@ -1792,15 +1989,14 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
                         }
                         val cooldownSatisfied = minCooldownHoldMet && physicallyCooled
 
-                        if (autoThermal30FpsActive && cooldownSatisfied) {
-                            autoThermal30FpsActive = false
+                        if (autoThermalCoolModeActive && cooldownSatisfied) {
+                            autoThermalCoolModeActive = false
                             severeThermalEnteredElapsedMs = 0L
-                            vPipe.thermalThrottle30Fps = manual30FpsSaverEnabled && activeNegotiatedFps > 30
-                            if (!manual30FpsSaverEnabled) {
-                                vPipe.requestSyncFrame()
+                            vPipe.thermalThrottle30Fps = manualCoolModeEnabled && activeNegotiatedFps > 30
+                            if (!manualCoolModeEnabled) {
                                 DiagnosticsLogger.log(
                                     "THERMAL",
-                                    "Device cooled safely (${String.format(Locale.US, "%.1f°C", tempC)}); restored full 60 FPS broadcast cadence & 100% target bitrate."
+                                    "Device cooled safely (${String.format(Locale.US, "%.1f°C", tempC)}); restored full 60 Hz capture, Crisp-RGSS & 100% target bitrate."
                                 )
                             }
                         }
@@ -1816,48 +2012,74 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
                             vPipe.companionPausedByThermal = false
                         }
                     }
-                }
 
-                val is60To30CooldownActive = (autoThermal30FpsActive || manual30FpsSaverEnabled) && activeNegotiatedFps > 30
-                val isNative30TrimActive = (autoThermalNative30BitrateTrimActive || manual30FpsSaverEnabled) && activeNegotiatedFps <= 30
-
-                val newThermalCeilingBps = when {
-                    is60To30CooldownActive -> max(minAdaptiveBitrateBps, (maxConfiguredBitrateBps * 60) / 100)
-                    isNative30TrimActive -> {
-                        val safe30Floor = computeNative30FpsSafeThermalFloorBps()
-                        if (maxConfiguredBitrateBps > safe30Floor) {
-                            max(safe30Floor, (maxConfiguredBitrateBps * 75) / 100)
-                        } else {
-                            maxConfiguredBitrateBps
+                    // Stage 1: SolTempGuard™ Predictive QP-Saturated Cushion (reuses lastThermalHeadroom; no-op on Android 10-12)
+                    val anyStage2CoolActive = autoThermalCoolModeActive || autoThermalNative30BitrateTrimActive || manualCoolModeEnabled
+                    val nextTempGuard = evaluateSolTempGuardState(
+                        currentlyActive = solTempGuardActive,
+                        thermalStatus = thermal,
+                        headroomRatio = headroom,
+                        avgQp = DiagnosticsLogger.lastAverageQp,
+                        severeCoolModeActive = anyStage2CoolActive
+                    )
+                    if (nextTempGuard != solTempGuardActive) {
+                        solTempGuardActive = nextTempGuard
+                        if (nextTempGuard) {
+                            val cushionMbps = String.format(Locale.US, "%.1f", (maxConfiguredBitrateBps * 0.85) / 1_000_000.0)
+                            DiagnosticsLogger.log(
+                                "TEMP_GUARD",
+                                "SolTempGuard™ cushioned saturated bitrate to $cushionMbps Mbps (-15% heat at QP ${DiagnosticsLogger.lastAverageQp}) to keep 60 FPS cool."
+                            )
+                        } else if (!anyStage2CoolActive) {
+                            DiagnosticsLogger.log(
+                                "TEMP_GUARD",
+                                "SolTempGuard™ released cushion; restored 100% target bitrate ceiling."
+                            )
                         }
                     }
-                    else -> maxConfiguredBitrateBps
                 }
+
+                val anyCoolModeActive = autoThermalCoolModeActive || autoThermalNative30BitrateTrimActive || manualCoolModeEnabled
+                val newThermalCeilingBps = computeThermalBitrateCeilingBps(
+                    maxConfiguredBps = maxConfiguredBitrateBps,
+                    minAbrFloorBps = minAdaptiveBitrateBps,
+                    native30FloorBps = computeNative30FpsSafeThermalFloorBps(),
+                    activeNegotiatedFps = activeNegotiatedFps,
+                    coolModeActive = anyCoolModeActive,
+                    tempGuardActive = solTempGuardActive
+                )
                 activeThermalCeilingBps = newThermalCeilingBps
 
-                val anyThermalBitrateThrottle = is60To30CooldownActive || (isNative30TrimActive && newThermalCeilingBps < maxConfiguredBitrateBps)
+                if (newThermalCeilingBps != lastAppliedThermalCeilingBps) {
+                    val steppingDown = newThermalCeilingBps < lastAppliedThermalCeilingBps
+                    lastAppliedThermalCeilingBps = newThermalCeilingBps
 
-                if (anyThermalBitrateThrottle && !wasThermalThrottledLastTick) {
-                    wasThermalThrottledLastTick = true
-                    if (activeBitrateBps > newThermalCeilingBps && vPipe.activeSceneMode == "LIVE") {
-                        activeBitrateBps = newThermalCeilingBps
-                        vPipe.setBitrateOnFly(activeBitrateBps)
-                    }
-                    val compRatio = if (is60To30CooldownActive) 60 else 75
-                    val scaledCompBps = max(1_200_000, (maxConfiguredCompanionBps * compRatio) / 100)
-                    vPipe.setCompanionBitrateOnFly(scaledCompBps)
-                } else if (!anyThermalBitrateThrottle && wasThermalThrottledLastTick) {
-                    wasThermalThrottledLastTick = false
-                    vPipe.setCompanionBitrateOnFly(maxConfiguredCompanionBps)
-                    if (!activeSettings.adaptiveBitrate || (droppedDelta == 0L && qFrames <= 5)) {
-                        activeBitrateBps = maxConfiguredBitrateBps
-                        if (vPipe.activeSceneMode == "LIVE") {
+                    if (steppingDown) {
+                        if (activeBitrateBps > newThermalCeilingBps && vPipe.activeSceneMode == "LIVE") {
+                            activeBitrateBps = newThermalCeilingBps
                             vPipe.setBitrateOnFly(activeBitrateBps)
+                        }
+                        val compRatio = when {
+                            anyCoolModeActive && activeNegotiatedFps > 30 -> 65
+                            anyCoolModeActive -> 75
+                            solTempGuardActive -> 85
+                            else -> 100
+                        }
+                        val scaledCompBps = max(1_200_000, (maxConfiguredCompanionBps * compRatio) / 100)
+                        vPipe.setCompanionBitrateOnFly(scaledCompBps)
+                    } else {
+                        val compRatio = if (solTempGuardActive) 85 else 100
+                        vPipe.setCompanionBitrateOnFly(max(1_200_000, (maxConfiguredCompanionBps * compRatio) / 100))
+                        if (!activeSettings.adaptiveBitrate || (droppedDelta == 0L && qFrames <= 5)) {
+                            activeBitrateBps = newThermalCeilingBps
+                            if (vPipe.activeSceneMode == "LIVE") {
+                                vPipe.setBitrateOnFly(activeBitrateBps)
+                            }
                         }
                     }
                 }
 
-                // Queue-Aware Ping Guard ABR 2.0
+                // Queue-Aware Ping Guard ABR 2.0 (strictly bounded by activeThermalCeilingBps so it never fights SolTempGuard™)
                 if (activeSettings.adaptiveBitrate && rtmpConnected && vPipe.activeSceneMode == "LIVE") {
                     val queueCongested = (qCap > 0 && qFrames > (qCap * 35) / 100) ||
                         (qFrames > 35) ||
@@ -1967,8 +2189,8 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
             manualKeyboardBlurOverride = manualKeyboardBlurOverride,
             activeBitrateBps = activeBitrateBps,
             thermalThrottle30Fps = vPipe?.thermalThrottle30Fps == true,
-            manual30FpsSaverEnabled = manual30FpsSaverEnabled,
-            autoThermalNative30BitrateTrimActive = autoThermalNative30BitrateTrimActive,
+            manual30FpsSaverEnabled = manualCoolModeEnabled,
+            autoThermalNative30BitrateTrimActive = autoThermalNative30BitrateTrimActive || solTempGuardActive,
             thermalPressurePercent = cachedThermalPressurePct,
             queueFrames = DiagnosticsLogger.lastQueueFrames,
             enqueueLatencyMs = DiagnosticsLogger.lastSendLatencyMs,
@@ -2005,15 +2227,20 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
             if (requestedBps != maxConfiguredBitrateBps) {
                 maxConfiguredBitrateBps = requestedBps
                 minAdaptiveBitrateBps = computeDynamicAbrFloorBps(maxConfiguredBitrateBps)
-                val targetNow = if (wasThermalThrottledLastTick) {
-                    min(requestedBps, activeThermalCeilingBps)
-                } else {
-                    activeThermalCeilingBps = requestedBps
-                    requestedBps
-                }
-                activeBitrateBps = targetNow
+                val anyCoolNow = autoThermalCoolModeActive || autoThermalNative30BitrateTrimActive || manualCoolModeEnabled
+                val newCeiling = computeThermalBitrateCeilingBps(
+                    maxConfiguredBps = maxConfiguredBitrateBps,
+                    minAbrFloorBps = minAdaptiveBitrateBps,
+                    native30FloorBps = computeNative30FpsSafeThermalFloorBps(),
+                    activeNegotiatedFps = activeNegotiatedFps,
+                    coolModeActive = anyCoolNow,
+                    tempGuardActive = solTempGuardActive
+                )
+                activeThermalCeilingBps = newCeiling
+                lastAppliedThermalCeilingBps = newCeiling
+                activeBitrateBps = min(requestedBps, newCeiling)
                 if (vPipe.activeSceneMode == "LIVE") {
-                    vPipe.setBitrateOnFly(targetNow)
+                    vPipe.setBitrateOnFly(activeBitrateBps)
                     activeBitrateBps = vPipe.currentBitrateBps
                 }
             }
@@ -2407,6 +2634,7 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
         }
         maxConfiguredBitrateBps = activeBitrateBps
         activeThermalCeilingBps = activeBitrateBps
+        lastAppliedThermalCeilingBps = activeBitrateBps
         minAdaptiveBitrateBps = computeDynamicAbrFloorBps(maxConfiguredBitrateBps)
         saveAndPushSettings(activeSettings.copy(targetBitrateKbps = activeBitrateBps / 1000))
     }
@@ -2414,10 +2642,10 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
     private fun toggleAbrLive() =
         saveAndPushSettings(activeSettings.copy(adaptiveBitrate = !activeSettings.adaptiveBitrate))
 
-    private fun toggleThermal30FpsSaverLive() {
+    private fun toggleCoolModeLive() {
         val vPipe = videoPipeline ?: return
-        val currentlyThrottled = manual30FpsSaverEnabled || autoThermal30FpsActive || autoThermalNative30BitrateTrimActive
-        val newThrottleState = !currentlyThrottled
+        val currentlyCooling = manualCoolModeEnabled || autoThermalCoolModeActive || autoThermalNative30BitrateTrimActive
+        val newCoolState = !currentlyCooling
 
         val liveThermal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             DiagnosticsLogger.readThermalStatus(this)
@@ -2425,74 +2653,65 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
             0
         }
         if (shouldBlockManual30FpsRelease(
-                requestingThrottleOff = !newThrottleState,
-                autoThermalActive = autoThermal30FpsActive || autoThermalNative30BitrateTrimActive,
+                requestingThrottleOff = !newCoolState,
+                autoThermalActive = autoThermalCoolModeActive || autoThermalNative30BitrateTrimActive,
                 currentThermalStatus = liveThermal
             )
         ) {
-            manual30FpsSaverEnabled = false
+            manualCoolModeEnabled = false
             val liveTemp = if (cachedLiveTempC > 1.0f) cachedLiveTempC else DiagnosticsLogger.readBatteryTempC(this)
             val tempTag = if (liveTemp > 1.0f) String.format(Locale.US, " (%.1f°C)", liveTemp) else ""
             Toast.makeText(
                 this,
-                "Still in Severe warmth$tempTag — holding 30 FPS until cooled.",
+                "Still in Severe warmth$tempTag — holding CFR-Safe Cool Mode until cooled.",
                 Toast.LENGTH_SHORT
             ).show()
             pillController?.refreshExpandedControls()
             return
         }
 
-        val prevThrottle30 = vPipe.thermalThrottle30Fps
-        manual30FpsSaverEnabled = newThrottleState
-        if (!newThrottleState) {
-            autoThermal30FpsActive = false
+        manualCoolModeEnabled = newCoolState
+        if (!newCoolState) {
+            autoThermalCoolModeActive = false
             autoThermalNative30BitrateTrimActive = false
             severeThermalEnteredElapsedMs = 0L
         }
-        val nextThrottle30 = newThrottleState && activeNegotiatedFps > 30
-        vPipe.thermalThrottle30Fps = nextThrottle30
-        wasThermalThrottledLastTick = newThrottleState
+        vPipe.thermalThrottle30Fps = newCoolState && activeNegotiatedFps > 30
 
-        if (newThrottleState) {
-            val scaledBps = if (activeNegotiatedFps > 30) {
-                max(minAdaptiveBitrateBps, (maxConfiguredBitrateBps * 60) / 100)
-            } else {
-                val safe30Floor = computeNative30FpsSafeThermalFloorBps()
-                if (maxConfiguredBitrateBps > safe30Floor) {
-                    max(safe30Floor, (maxConfiguredBitrateBps * 75) / 100)
-                } else {
-                    maxConfiguredBitrateBps
-                }
-            }
-            activeBitrateBps = scaledBps
-            activeThermalCeilingBps = scaledBps
-            if (vPipe.activeSceneMode == "LIVE") {
-                vPipe.setBitrateOnFly(activeBitrateBps)
-            }
-            val compRatio = if (activeNegotiatedFps > 30) 60 else 75
-            vPipe.setCompanionBitrateOnFly(max(1_200_000, (maxConfiguredCompanionBps * compRatio) / 100))
-        } else {
-            activeBitrateBps = maxConfiguredBitrateBps
-            activeThermalCeilingBps = maxConfiguredBitrateBps
-            if (vPipe.activeSceneMode == "LIVE") {
-                vPipe.setBitrateOnFly(activeBitrateBps)
-            }
-            vPipe.setCompanionBitrateOnFly(maxConfiguredCompanionBps)
+        val newCeiling = computeThermalBitrateCeilingBps(
+            maxConfiguredBps = maxConfiguredBitrateBps,
+            minAbrFloorBps = minAdaptiveBitrateBps,
+            native30FloorBps = computeNative30FpsSafeThermalFloorBps(),
+            activeNegotiatedFps = activeNegotiatedFps,
+            coolModeActive = newCoolState,
+            tempGuardActive = solTempGuardActive && !newCoolState
+        )
+        activeThermalCeilingBps = newCeiling
+        lastAppliedThermalCeilingBps = newCeiling
+        activeBitrateBps = newCeiling
+        if (vPipe.activeSceneMode == "LIVE") {
+            vPipe.setBitrateOnFly(activeBitrateBps)
         }
-        if (nextThrottle30 != prevThrottle30) {
-            vPipe.requestSyncFrame()
+
+        val compRatio = when {
+            newCoolState && activeNegotiatedFps > 30 -> 65
+            newCoolState -> 75
+            solTempGuardActive -> 85
+            else -> 100
         }
+        vPipe.setCompanionBitrateOnFly(max(1_200_000, (maxConfiguredCompanionBps * compRatio) / 100))
+
         val mbpsTag = String.format(Locale.US, "%.1f", activeBitrateBps / 1_000_000.0)
-        if (newThrottleState) {
-            val modeTag = if (activeNegotiatedFps > 30) "30 FPS & $mbpsTag Mbps" else "$mbpsTag Mbps"
+        if (newCoolState) {
+            val modeTag = if (activeNegotiatedFps > 30) "locked 60 FPS CFR • 30 Hz capture • $mbpsTag Mbps" else "$mbpsTag Mbps"
             DiagnosticsLogger.log(
                 "THERMAL",
-                "Manual Cool Mode enabled from floating menu ($modeTag)."
+                "Manual CFR-Safe Cool Mode enabled from floating menu ($modeTag)."
             )
         } else {
             DiagnosticsLogger.log(
                 "THERMAL",
-                "Manual Cool Mode disabled from floating menu; restored ${activeNegotiatedFps} FPS & $mbpsTag Mbps."
+                "Manual Cool Mode disabled from floating menu; restored full ${activeNegotiatedFps} Hz capture & $mbpsTag Mbps."
             )
         }
         pillController?.refreshExpandedControls()
@@ -2537,7 +2756,7 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
         rtmpConnected = true
         rtmpConnectedSinceElapsedMs = SystemClock.elapsedRealtime()
         zeroThroughputStallTicks = 0
-        reconnectScheduled.set(false)
+        cancelPendingReconnectTimer()
         val serverTag = if (usingBackupUrl) "Backup RTMPS (?backup=1)" else "Primary RTMPS"
         DiagnosticsLogger.log("NETWORK", "Connected to $serverTag ingest. Stream is LIVE.")
         probeIngestTcpRttIfNeeded()
@@ -2600,28 +2819,7 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
 
     private fun onPrimaryAuthSuccess(sessionGen: Long) {}
 
-    // Unused legacy interface methods (kept so SolStreamService still implements ConnectChecker cleanly)
-    override fun onConnectionStarted(url: String) {}
-    override fun onConnectionSuccess() {}
-    override fun onNewBitrate(bitrate: Long) {}
-    override fun onConnectionFailed(reason: String) {}
-    override fun onDisconnect() {}
-    override fun onAuthError() {}
-    override fun onAuthSuccess() {}
-
-    // === NOTIFICATION, WAKELOCK & WIFI LOW-LATENCY LOCK HELPERS ===
-    private fun acquirePartialWakeLock() {
-        try {
-            if (wakeLock?.isHeld == true) return
-            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SolStreamStudio::BroadcastLock").apply {
-                setReferenceCounted(false)
-                acquire(6 * 60 * 60 * 1000L)
-            }
-        } catch (_: Exception) {
-        }
-    }
-
+    // === NOTIFICATION & WIFI LOW-LATENCY LOCK HELPERS (ZERO PARTIAL_WAKE_LOCK FOR PLAY VITALS) ===
     private fun acquireWifiLowLatencyLock() {
         try {
             if (wifiLock?.isHeld == true) return
@@ -2658,7 +2856,7 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
                 "Stream Recovery Alerts",
                 NotificationManager.IMPORTANCE_HIGH
             ).apply {
-                description = "1-tap reconnect alert if Android closes SolStream during a live broadcast"
+                description = "1-tap reconnect alert if Android closes SolStream or stops screen capture"
                 setShowBadge(false)
             }
             nm.createNotificationChannel(reconnCh)
@@ -2724,8 +2922,6 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
         const val ACTION_START_STREAM = "com.solgaming.solstreamstudio.ACTION_START_STREAM"
         const val ACTION_STOP_STREAM = "com.solgaming.solstreamstudio.ACTION_STOP_STREAM"
         const val ACTION_START_BENCHMARK = "com.solgaming.solstreamstudio.ACTION_START_BENCHMARK"
-        const val ACTION_START_GLIP_BENCH = "com.solgaming.solstreamstudio.ACTION_START_BENCHMARK"
-        const val ACTION_STOP_GLIP_BENCH = "com.solgaming.solstreamstudio.ACTION_STOP_STREAM"
         const val ACTION_TOGGLE_MIC_MUTE = "com.solgaming.solstreamstudio.ACTION_TOGGLE_MIC_MUTE"
         const val ACTION_TOGGLE_BRB = "com.solgaming.solstreamstudio.ACTION_TOGGLE_BRB"
         const val ACTION_MARK_CLIP = "com.solgaming.solstreamstudio.ACTION_MARK_CLIP"
@@ -2775,9 +2971,6 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
         val isBenchmarkRunning: Boolean
             get() = instance?.benchmarkOnlyActive == true
 
-        val isGlipBenchmarkRunning: Boolean
-            get() = instance?.benchmarkOnlyActive == true
-
         fun cancelReconnectPromptIfVisible(context: Context) {
             try {
                 (context.applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
@@ -2789,15 +2982,82 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
             }
         }
 
-        fun pushLiveSettingsIfRunning(settings: StreamSettings) {
-            val svc = instance ?: return
-            if (svc.broadcastActive) {
-                svc.mainHandler.post { svc.saveAndPushSettings(settings) }
+        /**
+         * Stage 1 SolTempGuard™ Predictive QP-Saturated Cushion (v1.6.5):
+         * Reuses the existing 10.5s rate-limited thermal headroom ratio (no extra OS polls) and
+         * safely no-ops on Android 10–12 where KEY_VIDEO_QP_AVERAGE is unavailable (avgQp == -1).
+         */
+        internal fun evaluateSolTempGuardState(
+            currentlyActive: Boolean,
+            thermalStatus: Int,
+            headroomRatio: Float,
+            avgQp: Int,
+            severeCoolModeActive: Boolean
+        ): Boolean {
+            if (severeCoolModeActive || thermalStatus < PowerManager.THERMAL_STATUS_MODERATE) return false
+            if (avgQp !in 1..63) return false
+            return if (!currentlyActive) {
+                headroomRatio >= 0.88f && avgQp <= 15
+            } else {
+                headroomRatio >= 0.82f && avgQp < 18
             }
         }
 
         /**
-         * First-Keyframe Connect Gate release decision (v1.6.4):
+         * Unified Thermal Bitrate Ceiling Calculator (v1.6.5):
+         * Routes BOTH Stage 1 SolTempGuard™ (-15%) and Stage 2 CFR-Safe Cool Mode (-35% on 60 FPS,
+         * -25% on native 30 FPS) into activeThermalCeilingBps so Ping Guard ABR 2.0 never fights cooling.
+         */
+        internal fun computeThermalBitrateCeilingBps(
+            maxConfiguredBps: Int,
+            minAbrFloorBps: Int,
+            native30FloorBps: Int,
+            activeNegotiatedFps: Int,
+            coolModeActive: Boolean,
+            tempGuardActive: Boolean
+        ): Int {
+            return when {
+                coolModeActive && activeNegotiatedFps > 30 ->
+                    max(minAbrFloorBps, (maxConfiguredBps * 65) / 100)
+                coolModeActive -> {
+                    if (maxConfiguredBps > native30FloorBps) {
+                        max(native30FloorBps, (maxConfiguredBps * 75) / 100)
+                    } else {
+                        maxConfiguredBps
+                    }
+                }
+                tempGuardActive ->
+                    max(minAbrFloorBps, (maxConfiguredBps * 85) / 100)
+                else -> maxConfiguredBps
+            }
+        }
+
+        /**
+         * Distinguishes offline device DNS failures (Wi-Fi died before 5G took over) from genuine
+         * YouTube Primary ingest failures so offline retries never falsely lock onto Backup Server.
+         */
+        internal fun isOfflineDnsResolveFailure(reason: String): Boolean {
+            val low = reason.lowercase(Locale.US)
+            return low.contains("unable to resolve host") ||
+                low.contains("no address associated with hostname") ||
+                low.contains("unknownhost") ||
+                low.contains("network is unreachable")
+        }
+
+        internal fun shouldSwitchToYoutubeBackup(
+            immediateHandover: Boolean,
+            reason: String,
+            nonDnsReconnectCount: Int,
+            hasBackupUrl: Boolean,
+            alreadyUsingBackup: Boolean
+        ): Boolean {
+            if (immediateHandover || !hasBackupUrl || alreadyUsingBackup) return false
+            if (isOfflineDnsResolveFailure(reason)) return false
+            return nonDnsReconnectCount >= 2
+        }
+
+        /**
+         * First-Keyframe Connect Gate release decision:
          * Opens immediately on a verified keyframe, or fails open after 2.5s so exotic/AV1
          * encoders can never stall black.
          */
@@ -2968,9 +3228,6 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
             }
         }
 
-        internal fun formatOverlayQueueTag(qFrames: Int): String =
-            if (qFrames >= 0) "Q:${qFrames}f" else "Q:N/A"
-
         internal fun convertRttMicrosToMs(rawRttUs: Long): Long {
             if (rawRttUs <= 0L) return -1L
             return max(1L, (rawRttUs + 500L) / 1000L)
@@ -2997,8 +3254,6 @@ class SolStreamService : AccessibilityService(), ConnectChecker {
             val bytesOk = (qBytes < 0L) || (qBytes in 0L..180_000L)
             return framesOk && bytesOk
         }
-
-        fun isAccessibilityConnected(context: Context): Boolean = isAccessibilityEnabled(context)
 
         fun isAccessibilityEnabled(context: Context): Boolean {
             return try {
