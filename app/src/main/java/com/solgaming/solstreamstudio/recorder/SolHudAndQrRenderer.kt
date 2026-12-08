@@ -1,9 +1,9 @@
 /*
-- ॐ नमः शिवाय (Om Namah Shivaya)
-- SolStream Studio — Ultra-Lightweight Mobile Gaming Broadcast Engine
-- Copyright (c) 2026 Sol (@Sol_CODM / github.com/PppP01). All rights reserved.
-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-- Commercial redistribution, rebranding, or app-store monetization prohibited without written license.
+ * ॐ नमः शिवाय (Om Namah Shivaya)
+ * SolStream Studio — Ultra-Lightweight Mobile Gaming Broadcast Engine
+ * Copyright (c) 2026 Sol (@Sol_CODM / github.com/PppP01). All rights reserved.
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * Commercial redistribution, rebranding, or app-store monetization prohibited without written license.
  */
 
 package com.solgaming.solstreamstudio.recorder
@@ -31,12 +31,12 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
-- Pure-Kotlin GPU Overlay & Media Utility for SolStream Studio (v1.6.1):
-- 1. SolHUD™ Live Telemetry Badge (480x72 = 138 KB reused scratch bitmap, zero per-frame GC) + 3s EMA bitrate smoother.
-- 2. ISO/IEC 18004 QR Code Generator (Versions 1..10, Error Correction Level M, Byte Mode, up to 213 UTF-8 bytes)
--    with zero third-party dependencies and crisp 256x256 white-bordered card output.
-- 3. Pure-Kotlin 4x4 Column-Major OpenGL Corner Quad & 9:16 Shorts Safe-Stack Layout Calculator (100% JVM unit-testable).
-- 4. Zero-permission Android 10–18 MediaStore Screenshot saver (IS_PENDING = 1 -> 0, JPEG quality 92).
+ * Pure-Kotlin GPU Overlay & Media Utility for SolStream Studio (v1.6.5):
+ * 1. SolHUD™ Live Telemetry Badge (480x72 = 138 KB reused scratch bitmap, zero per-frame GC) + 3s EMA bitrate smoother.
+ * 2. ISO/IEC 18004 QR Code Generator (Versions 1..10, Error Correction Level M, Byte Mode, up to 213 UTF-8 bytes)
+ *    with zero third-party dependencies and crisp 256x256 white-bordered card output.
+ * 3. Pure-Kotlin 4x4 Column-Major OpenGL Corner Quad & 9:16 Shorts Safe-Stack Layout Calculator (100% JVM unit-testable).
+ * 4. Zero-permission Android 10–18 MediaStore Screenshot saver (IS_PENDING = 1 -> 0, JPEG quality 92).
  */
 object SolHudAndQrRenderer {
 
@@ -203,7 +203,7 @@ object SolHudAndQrRenderer {
     }
 
     /**
-     * Single source of truth for 9:16 YouTube Shorts top-area stacking (v1.6.1):
+     * Single source of truth for 9:16 YouTube Shorts top-area stacking:
      * - Strictly anchors everything at or below SHORTS_TOP_SAFE_NDC (+0.700 = 15% from top) so
      *   YouTube's mobile @channel bar, viewer counter, and crown never cover SolHUD, Avatar, QR, or Loupes.
      * - Separates Row 1 (SolHUD Left | PNGTuber Center-Right | QR Right) cleanly above Row 2 (Loupes)
@@ -243,7 +243,7 @@ object SolHudAndQrRenderer {
         var hasLoupeBand = false
         var loupeBottomNdc = 0f
         var loupeTopNdc = 0f
-        var headerTopNdc = topCeilingNdc
+        val headerTopNdc = topCeilingNdc
         var headerBandNdc = 0f
 
         if (hasHeaderOverlays) {
@@ -394,9 +394,9 @@ object SolHudAndQrRenderer {
         fps: Int,
         tempC: Float,
         bitrateMbps: Float,
-        isThrottled30: Boolean
+        isCoolMode: Boolean
     ): String {
-        val fpsTag = if (isThrottled30) "${max(0, fps)} FPS COOL" else "${max(0, fps)} FPS"
+        val fpsTag = if (isCoolMode) "${max(0, fps)} FPS COOL" else "${max(0, fps)} FPS"
         val tempTag = if (tempC > 1.0f) String.format(Locale.US, "%.1f°C", tempC) else "--.-°C"
         val mbpsTag = String.format(Locale.US, "%.1fM", max(0f, bitrateMbps))
         return "$fpsTag  •  $tempTag  •  $mbpsTag"
@@ -407,7 +407,7 @@ object SolHudAndQrRenderer {
         fps: Int,
         tempC: Float,
         bitrateMbps: Float,
-        isThrottled30: Boolean
+        isCoolMode: Boolean
     ) {
         val canvas = Canvas(target)
         canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
@@ -423,7 +423,7 @@ object SolHudAndQrRenderer {
         canvas.drawRoundRect(pillRect, 28f, 28f, fillPaint)
 
         val accentColor = when {
-            isThrottled30 || tempC >= 43.0f -> Color.parseColor("#FF9100")
+            isCoolMode || tempC >= 43.0f -> Color.parseColor("#FF9100")
             tempC >= 40.5f -> Color.parseColor("#FFD600")
             else -> Color.parseColor("#00E5FF")
         }
@@ -451,7 +451,7 @@ object SolHudAndQrRenderer {
         canvas.drawCircle(dotCx, dotCy, 11f, haloPaint)
         canvas.drawCircle(dotCx, dotCy, 5.5f, dotPaint)
 
-        val line = formatHudTelemetryLine(fps, tempC, bitrateMbps, isThrottled30)
+        val line = formatHudTelemetryLine(fps, tempC, bitrateMbps, isCoolMode)
         val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
