@@ -1,9 +1,9 @@
 /*
-- ॐ नमः शिवाय (Om Namah Shivaya)
-- SolStream Studio — Ultra-Lightweight Mobile Gaming Broadcast Engine
-- Copyright (c) 2026 Sol (@Sol_CODM / github.com/PppP01). All rights reserved.
-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-- Commercial redistribution, rebranding, or app-store monetization prohibited without written license.
+ * ॐ नमः शिवाय (Om Namah Shivaya)
+ * SolStream Studio — Ultra-Lightweight Mobile Gaming Broadcast Engine
+ * Copyright (c) 2026 Sol (@Sol_CODM / github.com/PppP01). All rights reserved.
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * Commercial redistribution, rebranding, or app-store monetization prohibited without written license.
  */
 
 package com.solgaming.solstreamstudio
@@ -80,10 +80,10 @@ data class MicCalibrationAdvice(
 }
 
 /**
-- Per-session exact-launched worker completion barrier.
-- Ensures shared AudioRecord / MicDspProcessor / AAC MediaCodec resources are released
-- strictly ONCE and ONLY after ALL launched audio workers (SolFloatAudioMixer + SolAacDrain)
-- have fully exited their finally blocks.
+ * Per-session exact-launched worker completion barrier.
+ * Ensures shared AudioRecord / MicDspProcessor / AAC MediaCodec resources are released
+ * strictly ONCE and ONLY after ALL launched audio workers (SolFloatAudioMixer + SolAacDrain)
+ * have fully exited their finally blocks.
  */
 internal class AudioWorkerBarrier {
     private var activeWorkers = 0
@@ -96,8 +96,8 @@ internal class AudioWorkerBarrier {
     }
 
     /**
-- Called inside each launched worker's finally block.
-- Returns true ONLY for the final worker to exit after [requestRelease] has been invoked.
+     * Called inside each launched worker's finally block.
+     * Returns true ONLY for the final worker to exit after [requestRelease] has been invoked.
      */
     @Synchronized
     fun onWorkerExited(): Boolean {
@@ -110,9 +110,9 @@ internal class AudioWorkerBarrier {
     }
 
     /**
-- Called by [SolDualAudioEngine.stopStreamingAudio] after joining workers.
-- Returns true immediately if all workers have already exited; otherwise defers
-- release cleanly to the last remaining worker's [onWorkerExited].
+     * Called by [SolDualAudioEngine.stopStreamingAudio] after joining workers.
+     * Returns true immediately if all workers have already exited; otherwise defers
+     * release cleanly to the last remaining worker's [onWorkerExited].
      */
     @Synchronized
     fun requestRelease(): Boolean {
@@ -132,12 +132,12 @@ internal class AudioWorkerBarrier {
 }
 
 /**
-- Zero-allocation, phase-continuous causal linear resampler for strict OEM microphone HALs
-- that reject 48 kHz capture and only expose 44.1 kHz or 16 kHz PCM_16BIT.
+ * Zero-allocation, phase-continuous causal linear resampler for strict OEM microphone HALs
+ * that reject 48 kHz capture and only expose 44.1 kHz or 16 kHz PCM_16BIT.
  *
-- Uses a deliberate 1-input-sample causal lookahead (constant linear-phase group delay of
-- 22.7 us at 44.1 kHz or 62.5 us at 16 kHz) so every 10 ms block boundary maintains exact
-- uniform time spacing without clamping or needing samples from the next uncaptured block.
+ * Uses a deliberate 1-input-sample causal lookahead (constant linear-phase group delay of
+ * 22.7 us at 44.1 kHz or 62.5 us at 16 kHz) so every 10 ms block boundary maintains exact
+ * uniform time spacing without clamping or needing samples from the next uncaptured block.
  */
 internal class LinearMonoResampler48k(val sourceRateHz: Int) {
     val sourceSamplesPer10ms: Int = max(1, (sourceRateHz * 10) / 1000)
@@ -474,9 +474,9 @@ class SolDualAudioEngine(private val context: Context) {
     }
 
     /**
-- Watches for hot-plugged Wired/USB-C/Bluetooth headsets AND output headphones so both
-- HardwareAcousticMode AND effectiveSpeakerAec refresh immediately without leaving hardware
-- AEC active on headphones.
+     * Watches for hot-plugged Wired/USB-C/Bluetooth headsets AND output headphones so both
+     * HardwareAcousticMode AND effectiveSpeakerAec refresh immediately without leaving hardware
+     * AEC active on headphones.
      */
     private fun registerDynamicAudioRouteWatcher() {
         try {
@@ -531,10 +531,10 @@ class SolDualAudioEngine(private val context: Context) {
     }
 
     /**
-- Universal 2-Pass AAC-LC Encoder Configurator:
-- Attempt 1 configures with explicit KEY_MAX_INPUT_SIZE = 32768 and requested bitrate;
-- Attempt 2 falls back to a bare-metal AAC-LC format (without KEY_MAX_INPUT_SIZE and clamped
-- to <= 192 kbps) so older Android 10/11 MediaTek/Unisoc audio codecs never fail initialization.
+     * Universal 2-Pass AAC-LC Encoder Configurator:
+     * Attempt 1 configures with explicit KEY_MAX_INPUT_SIZE = 32768 and requested bitrate;
+     * Attempt 2 falls back to a bare-metal AAC-LC format (without KEY_MAX_INPUT_SIZE and clamped
+     * to <= 192 kbps) so older Android 10/11 MediaTek/Unisoc audio codecs never fail initialization.
      */
     private fun createAndConfigureAacEncoder(bitrateBps: Int): MediaCodec? {
         val hwAacName = try {
@@ -1273,7 +1273,7 @@ class SolDualAudioEngine(private val context: Context) {
                 totalFramesMixed++
 
                 try {
-                    val inIdx = codec.dequeueInputBuffer(8_000L)
+                    val inIdx = codec.dequeueInputBuffer(15_000L)
                     if (inIdx >= 0) {
                         val codecBuf = codec.getInputBuffer(inIdx)
                         if (codecBuf != null) {
@@ -1439,8 +1439,8 @@ class SolDualAudioEngine(private val context: Context) {
     }
 
     /**
-- Strictly matches ONLY our own AudioRecord.audioSessionId so another app's in-game voice chat
-- session never triggers false [MIC_OK] or silence events.
+     * Strictly matches ONLY our own AudioRecord.audioSessionId so another app's in-game voice chat
+     * session never triggers false [MIC_OK] or silence events.
      */
     private fun findOurRecordingConfiguration(rec: AudioRecord): AudioRecordingConfiguration? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return null
@@ -1664,9 +1664,9 @@ class SolDualAudioEngine(private val context: Context) {
     }
 
     /**
-- Wraps an active microphone AudioRecord across 48 kHz PCM_FLOAT, 48 kHz PCM_16BIT,
-- and alternate-sample-rate PCM_16BIT fallbacks, always delivering exact 480-sample / 48 kHz
-- mono float frames with zero per-frame allocations.
+     * Wraps an active microphone AudioRecord across 48 kHz PCM_FLOAT, 48 kHz PCM_16BIT,
+     * and alternate-sample-rate PCM_16BIT fallbacks, always delivering exact 480-sample / 48 kHz
+     * mono float frames with zero per-frame allocations.
      */
     private class OpenedMicSession(
         val record: AudioRecord,
@@ -1762,12 +1762,12 @@ class SolDualAudioEngine(private val context: Context) {
         }
 
         /**
-- Guards automatic microphone rebuilds against false triggers on legitimate digital silence:
-- - Enforces a strict 15-second cooldown between recovery attempts.
-- - Recovers quickly (~300 ms) on real AudioRecord read errors.
-- - Recovers after 1.5s of exact zeros ONLY when Android confirms isClientSilenced == true.
-- - NEVER restarts a healthy silent mic when Android reports isClientSilenced == false.
-- - Allows an 8-second exact-zero fallback only if recording configuration is unavailable (null).
+         * Guards automatic microphone rebuilds against false triggers on legitimate digital silence:
+         * - Enforces a strict 15-second cooldown between recovery attempts.
+         * - Recovers quickly (~300 ms) on real AudioRecord read errors.
+         * - Recovers after 1.5s of exact zeros ONLY when Android confirms isClientSilenced == true.
+         * - NEVER restarts a healthy silent mic when Android reports isClientSilenced == false.
+         * - Allows an 8-second exact-zero fallback only if recording configuration is unavailable (null).
          */
         internal fun shouldTriggerMicRecovery(
             consecutiveReadErrors: Int,
@@ -1799,10 +1799,10 @@ class SolDualAudioEngine(private val context: Context) {
         @Volatile var lastCalibrationAdvice: MicCalibrationAdvice? = null
 
         /**
-- Android 17 Background Audio Hardening helper (v1.6.1):
-- Immediately stops any active offline 10s Mic Test recording or AudioTrack playback
-- when MainActivity moves to background (onStop), preventing background AudioTrack
-- playback outside a Foreground Service. Zero impact on live streaming audio.
+         * Android 17 Background Audio Hardening helper (v1.6.1):
+         * Immediately stops any active offline 10s Mic Test recording or AudioTrack playback
+         * when MainActivity moves to background (onStop), preventing background AudioTrack
+         * playback outside a Foreground Service. Zero impact on live streaming audio.
          */
         fun stopOfflineMicTestIfActive() {
             if (isCalibrationRecording.get()) {
@@ -1821,8 +1821,8 @@ class SolDualAudioEngine(private val context: Context) {
         }
 
         /**
-- Determines the active HardwareAcousticMode from the connected/routed microphone
-- and speakerphone setting so SolLuxe™ 3.0 Pure tunes its 4x3 matrix automatically.
+         * Determines the active HardwareAcousticMode from the connected/routed microphone
+         * and speakerphone setting so SolLuxe™ 3.0 Pure tunes its 4x3 matrix automatically.
          */
         fun detectHardwareAcousticMode(
             context: Context,
@@ -1848,8 +1848,8 @@ class SolDualAudioEngine(private val context: Context) {
         }
 
         /**
-- Computes whether Speakerphone AEC should actually be enabled on the microphone route.
-- Strictly returns FALSE whenever wired/USB/Bluetooth headphones or headsets are connected.
+         * Computes whether Speakerphone AEC should actually be enabled on the microphone route.
+         * Strictly returns FALSE whenever wired/USB/Bluetooth headphones or headsets are connected.
          */
         fun computeEffectiveSpeakerAec(
             context: Context,
