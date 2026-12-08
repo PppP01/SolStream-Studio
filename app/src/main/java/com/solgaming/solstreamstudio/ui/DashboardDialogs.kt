@@ -96,15 +96,19 @@ object DashboardDialogs {
                 "ColorOS/OxygenOS Tip: Turn ON Allow Background Activity and lock SolStream in Recents."
             mfr.contains("vivo") || mfr.contains("iqoo") ->
                 "Vivo/iQOO Tip: Allow High Background Power Consumption, lock in Recents, and keep Game Frame Interpolation OFF."
+            mfr.contains("motorola") || mfr.contains("moto") ->
+                "Motorola Tip: Set Battery → Unrestricted, disable RAM Boost / Adaptive Battery throttling, and lock SolStream in Recents."
+            mfr.contains("nothing") || mfr.contains("cmf") ->
+                "Nothing/CMF Tip: Set Battery → Unrestricted in App Info and keep RAM Booster OFF for smoother marathon streams."
             else ->
                 "Android Tip: Set Battery → Unrestricted in App Info so Android never cuts long broadcasts."
         }
     }
 
     /**
-     * In-App 9:16 YouTube Shorts Safe-Zone Visual Previewer (v1.6.3 SolShorts™ Studio).
-     * Mirrors SolHudAndQrRenderer.computeShortsTopLayout() and SolVideoPipeline.kt's exact NDC math
-     * across phones (16:9..21:9) AND Android tablets (4:3..16:10).
+     * In-App 9:16 YouTube Shorts Safe-Zone Visual Previewer (v1.6.5 SolShorts™ Studio).
+     * Mirrors SolHudAndQrRenderer.computeShortsTopLayout() and SolVideoPipeline.kt's exact 3-tier
+     * Capture Cooler (1600 / 1760 / 1920) & NDC math across phones AND Android tablets.
      */
     fun showShortsSafeZonePreviewDialog(
         activity: Activity,
@@ -124,13 +128,23 @@ object DashboardDialogs {
             framing == "SMART" && zoomPct > 100 -> (((1.0f - (100.0f / zoomPct.toFloat())) * 50.0f).coerceIn(0f, 40f))
             else -> 0.0f
         }
+
+        val mapSuppressed = SolVideoPipeline.isMinimapLoupeSuppressedByShield(
+            settings.shortsMinimapLoupe,
+            settings.minimapShieldEnabled,
+            settings.minimapShieldCorner
+        )
+        val hasActiveLoupes = !settings.shortsScoreLoupe.equals("OFF", ignoreCase = true) ||
+            (!settings.shortsMinimapLoupe.equals("OFF", ignoreCase = true) && !mapSuppressed)
+
         val (capW, capH) = SolVideoPipeline.scaleCaptureForShortsCooler(
             rawW = panelLong,
             rawH = panelShort,
             framingMode = framing,
             smartZoomPercent = zoomPct,
             coolerEnabled = settings.shortsCaptureCooler,
-            outShortSidePx = targetShortSidePx
+            outShortSidePx = targetShortSidePx,
+            hasActiveLoupes = hasActiveLoupes
         )
         val rawPx = panelLong.toLong() * panelShort.toLong()
         val capPx = capW.toLong() * capH.toLong()
@@ -156,11 +170,6 @@ object DashboardDialogs {
             ).apply { bottomMargin = dp(activity, 10) }
         )
 
-        val mapSuppressed = SolVideoPipeline.isMinimapLoupeSuppressedByShield(
-            settings.shortsMinimapLoupe,
-            settings.minimapShieldEnabled,
-            settings.minimapShieldCorner
-        )
         val coolerLine = when {
             !settings.shortsCaptureCooler ->
                 "Capture Cooler: OFF (Full ${panelLong}×${panelShort} panel capture)"
@@ -526,6 +535,14 @@ object DashboardDialogs {
                 "★ YOUR DEVICE: ONEPLUS / OPPO / REALME (${Build.MODEL})\n" +
                     "1. App Info → Battery Usage → turn ON 'Allow background activity'.\n" +
                     "2. Lock SolStream Studio in Recents so memory cleaner skips it."
+            mfr.contains("motorola") || mfr.contains("moto") ->
+                "★ YOUR DEVICE: MOTOROLA (${Build.MODEL})\n" +
+                    "1. App Info → Battery → Unrestricted.\n" +
+                    "2. Disable RAM Boost / Adaptive Battery throttling and lock SolStream in Recents."
+            mfr.contains("nothing") || mfr.contains("cmf") ->
+                "★ YOUR DEVICE: NOTHING / CMF (${Build.MODEL})\n" +
+                    "1. App Info → Battery → Unrestricted.\n" +
+                    "2. Keep RAM Booster OFF so games & broadcast buffers stay in fast physical RAM."
             else ->
                 "★ YOUR DEVICE: ${Build.MANUFACTURER.uppercase(Locale.US)} ${Build.MODEL}\n" +
                     "1. App Info → Battery → Unrestricted (keeps 3+ hour streams uninterrupted)."
@@ -569,8 +586,9 @@ object DashboardDialogs {
             badgeText = "CARD 3 • PREVENT 3-HOUR STREAM CUTS",
             titleText = "Long-Stream Anti-Kill & Over-Game Reconnect",
             bodyContent = "$detectedAntiKillBlock\n\n" +
-                "• Exact OS Kill Diagnostics (Android 11+) & Over-Game Reconnect: If Android unexpectedly closes SolStream during a marathon stream, SolStream logs the exact kernel kill reason (ApplicationExitInfo), auto-archives your 60s checkpoint into Past History, and pops an over-game Reconnect prompt so you can resume live without leaving your match.\n" +
-                "• Fast Network Handover: Switching between Wi-Fi and 5G triggers a fast automatic RTMP reconnect over the new route.",
+                "• Entire Screen vs. Single-App Capture: Choose 'Entire Screen' in Android's capture popup if you want your stream to survive a game crash or restart (Single-App mode stops capture whenever the game exits, though SolStream now pops a 2-tap Over-Game Reconnect banner!).\n" +
+                "• Exact OS Kill Diagnostics (Android 11+) & Over-Game Reconnect: If Android unexpectedly closes SolStream, it logs the exact kernel kill reason (ApplicationExitInfo), archives your 60s checkpoint into Past History, and pops an over-game Reconnect prompt.\n" +
+                "• Instant 0.3s Network Handover: Switching between Wi-Fi and 5G cancels any waiting retry backoff and reconnects straight to Primary ingest.",
             accentHex = "#10B981"
         )
         antiKillCard.addView(
@@ -583,11 +601,11 @@ object DashboardDialogs {
         guideContainer.addView(
             makeGuideCard(
                 context = activity,
-                badgeText = "CARD 4 • SOLCORE™ CINEMA, SOLPHASELOCK™ & SOLSHORTS™",
-                titleText = "Cinema Grading, AMD RCAS, 9:16 Loupes & SolHUD™",
-                bodyContent = "• Single-Pass Cinema Video Engine (0% CPU): Stack AgX Cinema, Blockbuster (Gold & Teal 256×16 3D LUT), or Esports Clarity with True AMD RCAS (halo-free sharpen), Adaptive Dark-Corner Boost, Perceptual Vivid Pop, and 5-Step Kelvin Temp (ICY / COOL / NEUTRAL / GOLDEN / WARM) across 360p–4K.\n" +
-                    "• SolPhaseLock™ & 5-Tap Kawase Blur: Locks 60/30 FPS capture cleanly to 60/120 Hz display VSYNC windows while cutting Shorts/Privacy blur GPU load by ~44%.\n" +
-                    "• SolShorts™ Studio & Pro Overlays: Dock zero-copy Score+Killfeed (55%) & Minimap (38%) Loupes below YouTube's 15% header (with 1-tap Lobby Pause), opt-in SolHUD™, offline Corner QR, PNGTuber Avatar, and pill-free 1080p 📸 Shot thumbnails.\n" +
+                badgeText = "CARD 4 • SOLCLARITY™ ULTRA 2.0, CFR COOLING & SOLSHORTS™",
+                titleText = "Crisp-RGSS, OLED Cinema, Zero-Flicker Cooling & Loupes",
+                bodyContent = "• Zero-LUT SolClarity™ Ultra 2.0 (0% CPU, SDR & Full-Stack 10-Bit HLG10): 5-Tap Adaptive Crisp-RGSS keeps 1080p/Shorts HUD & edges razor sharp with zero grass shimmer. Stack Sol Cinema, RRR Blockbuster (Gold & Teal + Film Color Density), or Esports Clarity (dark-corner enemy boost for CODM & horror games) with Grade-Aware AMOLED Vivid 2.0, Luma-CAS (Y-only), Adaptive Dark-Corner Boost, and 5-Step Kelvin Temp.\n" +
+                    "• Zero-Flicker CFR-Safe Cooling & SolTempGuard™: Cushions saturated bitrate early at QP 14–15 and keeps YouTube output locked at strict 60.00 FPS CFR during Cool Mode & BRB (using 30 Hz capture + zero-motion HEVC skip frames) so mobile viewers never see flicker!\n" +
+                    "• SolShorts™ Studio & Pro Overlays: 3-Tier Capture Cooler (1600 / 1760 / 1920), 55% Score+Killfeed & 38% Minimap Loupes below YT's 15% bar (1-tap Lobby Pause), SolHUD™, offline QR, PNGTuber Avatar, and 1080p 📸 Shot thumbnails.\n" +
                     "• Safe Notification Shade: Exactly 3 quick actions (Mute Mic, Scene/BRB, ★ Clip) — Stop stays safely locked inside the app & Floating Pill with 2-tap confirm.",
                 accentHex = "#38BDF8"
             )
@@ -661,7 +679,7 @@ object DashboardDialogs {
         onOpenBatteryUnrestricted: () -> Unit,
         onOpenAccessibilityDisclosure: () -> Unit
     ) {
-        val mfr = Build.MANUFACTURER.lowercase(Locale.US)
+        val mfr = "${Build.MANUFACTURER} ${Build.BRAND}".lowercase(Locale.US)
         val detectedBrandTip = when {
             mfr.contains("samsung") ->
                 "★ DETECTED PHONE: SAMSUNG ONE UI (${Build.MODEL})\n" +
@@ -679,6 +697,12 @@ object DashboardDialogs {
                 "★ DETECTED PHONE: ONEPLUS / REALME / OPPO (OxygenOS / ColorOS / Realme UI)\n" +
                     "• Battery Lock: App Info → Battery Usage → turn ON 'Allow background activity' and lock SolStream in Recents.\n" +
                     "• HyperBoost: Keep Balanced thermal mode for 3+ hour streams."
+            mfr.contains("motorola") || mfr.contains("moto") ->
+                "★ DETECTED PHONE: MOTOROLA (${Build.MODEL})\n" +
+                    "• Battery Lock: App Info → Battery → Unrestricted, disable RAM Boost / Adaptive Battery throttling, and lock SolStream in Recents."
+            mfr.contains("nothing") || mfr.contains("cmf") ->
+                "★ DETECTED PHONE: NOTHING / CMF (${Build.MODEL})\n" +
+                    "• Battery Lock: App Info → Battery → Unrestricted and keep RAM Booster OFF for steady marathon broadcasts."
             else ->
                 "★ DETECTED PHONE: ${Build.MANUFACTURER.uppercase(Locale.US)} ${Build.MODEL}\n" +
                     "• Set Battery to 'Unrestricted' in App Info so Android never pauses your background broadcast."
@@ -686,7 +710,8 @@ object DashboardDialogs {
 
         val msg = "$detectedBrandTip\n\n" +
             "1. LONG-STREAM BATTERY PROTECTION (Zero Extra Permissions):\n" +
-            "• Tap 'Battery / App Info' below → Battery → select 'Unrestricted'.\n\n" +
+            "• Tap 'Battery / App Info' below → Battery → select 'Unrestricted'.\n" +
+            "• Capture Tip: Pick 'Entire Screen' in Android's capture dialog if you want your broadcast to survive game crashes/restarts.\n\n" +
             "2. ENABLE ASSISTIVE FLOATING BROADCAST DOCK:\n" +
             "• Tap 'Step 3: Accessibility' below → Accept disclosure → switch SolStream Studio ON in 1 tap to display the floating in-game control pill.\n\n" +
             "3. EARPHONES, WIRED & USB-C MICS (SolLuxe™ 3.0 Pure 4×3 Matrix):\n" +
