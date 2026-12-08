@@ -61,9 +61,9 @@ import kotlin.math.roundToInt
  */
 object DashboardDialogs {
 
-    const val PRIVACY_POLICY_URL =
-        "https://github.com/PppP01/SolStream-Studio-Releases/blob/main/PRIVACY_POLICY.md"
-
+const val PRIVACY_POLICY_URL =
+        "https://pppp01.github.io/SolStream-Studio-Releases/PRIVACY_POLICY.html"
+    
     private val netTestBusy = AtomicBoolean(false)
 
     val isNetworkTestRunning: Boolean
