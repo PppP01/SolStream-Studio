@@ -127,7 +127,7 @@ internal interface PillActions {
 
 /**
  * Self-contained 3-tab Accessibility Ghost Floating Pill, IME Keyboard Blur detector,
- * and Over-Game OS-Kill Reconnect Banner.
+ * and Over-Game OS-Kill / Capture-Stop Reconnect Banner.
  * Keeps SolStreamService focused purely on broadcast lifecycle, networking, ABR, and thermal control.
  */
 internal class SolFloatingPillController(
@@ -182,7 +182,7 @@ internal class SolFloatingPillController(
     private var btnOvDucking: TextView? = null
     private var btnOvMicRoute: TextView? = null
 
-    // Tab 1 (Video, SolClarity™ Ultra, SolShorts™ Studio & Pro Overlays) live buttons
+    // Tab 1 (Video, SolClarity™ Ultra 2.0, SolShorts™ Studio & Pro Overlays) live buttons
     private var btnOvSceneSelect: TextView? = null
     private var btnOvUpscaler: TextView? = null
     private var btnOvFraming: TextView? = null
@@ -263,7 +263,7 @@ internal class SolFloatingPillController(
 
     /**
      * Shows a compact top-center floating reconnect prompt directly over the game when Android
-     * unexpectedly killed SolStream during a live stream and Accessibility restarted the service.
+     * unexpectedly killed SolStream or revoked Single-App capture mid-match.
      * Auto-dismisses after 90 seconds if ignored so it never lingers over gameplay.
      */
     fun showKillRecoveryBanner(
@@ -290,8 +290,17 @@ internal class SolFloatingPillController(
         }
 
         val hintSuffix = if (!killReasonHint.isNullOrBlank()) " ($killReasonHint)" else ""
+        val isCaptureRevokedHint = killReasonHint.equals("Game Closed", ignoreCase = true) ||
+            killReasonHint.equals("Capture Stopped", ignoreCase = true) ||
+            killReasonHint.equals("Screen Locked", ignoreCase = true)
+        val bannerTitle = if (isCaptureRevokedHint) {
+            "⚠️ Screen capture stopped$hintSuffix"
+        } else {
+            "⚠️ Android closed SolStream$hintSuffix"
+        }
+
         val titleTv = TextView(context).apply {
-            text = "⚠️ Android closed SolStream$hintSuffix"
+            text = bannerTitle
             setTextColor(Color.parseColor("#FDE68A"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.DEFAULT_BOLD
@@ -495,12 +504,12 @@ internal class SolFloatingPillController(
         btnOvMicRoute = makePillMiniBtn("Mic:Phone Studio", "#38BDF8") { actions.onCycleMicHardware() }
         audioPane.addView(makeAlignedGridRow(btnOvBlastTamer!!, btnOvDucking!!, btnOvMicRoute!!))
 
-        // === TAB 1: 🎬 VIDEO, SOLCLARITY™ ULTRA, SOLSHORTS™ STUDIO, PRO OVERLAYS & DUAL PRIVACY BLUR ===
+        // === TAB 1: 🎬 VIDEO, SOLCLARITY™ ULTRA 2.0, SOLSHORTS™ STUDIO, PRO OVERLAYS & DUAL PRIVACY BLUR ===
         val videoPane = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
         }
-        videoPane.addView(makePillSectionMicroHeader("SOLCORE™ FRAMING & SCALER"))
+        videoPane.addView(makePillSectionMicroHeader("SOLCLARITY™ FRAMING & SCALER"))
         btnOvSceneSelect = makePillMiniBtn("Scene:LIVE", "#00E5FF") { actions.onCycleScene() }
         btnOvFraming = makePillMiniBtn("Frame:FIT", "#38BDF8") { actions.onCycleFramingMode() }
         btnOvZoom = makePillMiniBtn("Zoom:108%", "#38BDF8") { actions.onCycleSmartZoom() }
@@ -528,7 +537,7 @@ internal class SolFloatingPillController(
         shortsStudioSection = shortsSection
         videoPane.addView(shortsSection)
 
-        videoPane.addView(makePillSectionMicroHeader("SOLCLARITY™ ULTRA FILTERS"))
+        videoPane.addView(makePillSectionMicroHeader("SOLCLARITY™ ULTRA 2.0 FILTERS"))
         btnOvFilmic = makePillMiniBtn("Grade:OFF", "#94A3B8") { actions.onToggleCinematicFilmic() }
         btnOvVivid = makePillMiniBtn("Vivid:OFF", "#94A3B8") { actions.onToggleAmoledVivid() }
         btnOvShadowBoost = makePillMiniBtn("Shadow+:OFF", "#94A3B8") { actions.onToggleShadowBoost() }
@@ -556,14 +565,14 @@ internal class SolFloatingPillController(
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
         }
-        netPane.addView(makePillSectionMicroHeader("SOLRELAY™ BITRATE & THERMAL COOLER"))
+        netPane.addView(makePillSectionMicroHeader("SOLRELAY™ BITRATE & CFR THERMAL COOLER"))
         val btnBitDown = makePillMiniBtn("− Mbps", "#38BDF8") { actions.onStepLiveBitrate(-1) }
         tvOvBitrateReadout = makePillMiniBtn("📡 20.0 Mbps", "#00E5FF") {}
         val btnBitUp = makePillMiniBtn("+ Mbps", "#38BDF8") { actions.onStepLiveBitrate(1) }
         netPane.addView(makeAlignedGridRow(btnBitDown, tvOvBitrateReadout!!, btnBitUp))
 
         btnOvAbrToggle = makePillMiniBtn("ABR:ON", "#00E5FF") { actions.onToggleAbr() }
-        btnOvThermal30Saver = makePillMiniBtn("30FPS Cool:AUTO", "#00E5FF") { actions.onToggleThermal30FpsSaver() }
+        btnOvThermal30Saver = makePillMiniBtn("Cool Mode:AUTO", "#00E5FF") { actions.onToggleThermal30FpsSaver() }
         netPane.addView(makeAlignedGridRow(btnOvAbrToggle!!, btnOvThermal30Saver!!))
 
         netPane.addView(makePillSectionMicroHeader("LIVE STREAM & HARDWARE TELEMETRY"))
@@ -912,7 +921,7 @@ internal class SolFloatingPillController(
         )
         stylePillControlBtn(btnOvMicRoute, "Mic:${snap.shortMicPillLabel}", isOn = false, isSelector = true)
 
-        // Tab 1 (Video, SolClarity™ Ultra, SolShorts™ Studio & Phase 1 Pro Overlays)
+        // Tab 1 (Video, SolClarity™ Ultra 2.0, SolShorts™ Studio & Phase 1 Pro Overlays)
         stylePillControlBtn(btnOvUpscaler, "Scale:${s.upscalerMode}", isOn = s.upscalerMode != "BILINEAR", isSelector = true)
         stylePillControlBtn(btnOvFraming, "Frame:${s.framingMode}", isOn = s.framingMode != "FIT", isSelector = true)
         stylePillControlBtn(btnOvZoom, "Zoom:${s.smartZoomPercent}%", isOn = s.framingMode == "SMART" && s.smartZoomPercent > 100, isSelector = true)
@@ -1031,13 +1040,14 @@ internal class SolFloatingPillController(
         )
         stylePillControlBtn(btnOvAbrToggle, if (s.adaptiveBitrate) "ABR:ON" else "ABR:OFF", isOn = s.adaptiveBitrate)
 
-        val saver30 = snap.thermalThrottle30Fps || snap.manual30FpsSaverEnabled || snap.autoThermalNative30BitrateTrimActive
-        val saverLabel = when {
-            snap.manual30FpsSaverEnabled -> "30FPS Cool:ON"
-            saver30 -> "30FPS Cool:ACTIVE"
-            else -> "30FPS Cool:AUTO"
+        val coolActive = snap.thermalThrottle30Fps || snap.manual30FpsSaverEnabled || snap.autoThermalNative30BitrateTrimActive
+        val coolLabel = when {
+            snap.manual30FpsSaverEnabled -> "Cool Mode:ON"
+            snap.thermalThrottle30Fps -> "Cool Mode:CFR"
+            coolActive -> "Cool Mode:GUARD"
+            else -> "Cool Mode:AUTO"
         }
-        stylePillControlBtn(btnOvThermal30Saver, saverLabel, isOn = saver30, isSelector = !saver30)
+        stylePillControlBtn(btnOvThermal30Saver, coolLabel, isOn = coolActive, isSelector = !coolActive)
 
         tvOvFpsAndThermalReadout?.text =
             "🎥 Stream: ${snap.encodedFps}fps (Game: ${snap.freshCaptureFps}) • Thermal: ${snap.thermalPressurePercent}%"
