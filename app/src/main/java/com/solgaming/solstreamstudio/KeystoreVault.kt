@@ -54,13 +54,13 @@ data class StreamSettings(
     val framingMode: String = "FIT",              // "FIT", "STRETCH", "SMART", "FILL"
     val smartZoomPercent: Int = 108,              // 100..250% (10-step landscape & 9:16 center zoom)
 
-    // === OpenGL ES 3.0/2.0 SolClarity™ Ultra Visual Engine, Stackable Filters & Scenes ===
+    // === OpenGL ES 3.0/2.0 SolClarity™ Ultra 2.0 Visual Engine, Stackable Filters & Scenes ===
     val glEngineMode: String = "AUTO",            // "AUTO", "ES30", "ES20"
-    val upscalerMode: String = "BICUBIC",         // "BILINEAR", "BICUBIC" (auto-RGSS), "LANCZOS" (auto-RGSS)
+    val upscalerMode: String = "BICUBIC",         // "BILINEAR", "BICUBIC" (Auto Crisp-RGSS), "LANCZOS" (Auto Crisp-RGSS)
     val hdr10Enabled: Boolean = false,            // True 10-Bit BT.2020 HLG10 HDR (when HW Main10 supported)
     val cinematicFilmic: Boolean = false,         // Backwards-compatible mirror of (cinemaGradeMode != "OFF")
     val cinemaGradeMode: String = "OFF",          // "OFF", "SOL_CINEMA", "BLOCKBUSTER", "ESPORTS"
-    val amoledVivid: Boolean = false,             // Stackable AMOLED Vivid 2.0 (Samsung S24/S25/S26 Ultra pop)
+    val amoledVivid: Boolean = false,             // Grade-Aware AMOLED Vivid 2.0 (Samsung S24/S25/S26 Ultra pop)
     val shadowBoost: Boolean = false,             // Stackable Adaptive Dark-Corner Enemy Clarifier
     val colorTempFilter: String = "NEUTRAL",      // 5-Step Kelvin: "ICY", "COOL", "NEUTRAL", "GOLDEN", "WARM"
     val gpuSharpen: Boolean = false,              // Stackable Phase-Locked Luma-CAS (Y-only, halo-free)
@@ -105,14 +105,14 @@ data class StreamSettings(
     val vadDuckingPercent: Int = 0,               // 0, 10, 15, 20, 25, 30, 35, 40, 50, 60, 70%
     val micSyncDelayMs: Int = 0,                  // 0, 15, 30, 45, 60, 80, 100, 120, 150, 180, 200 ms
 
-    // === Survival, Privacy & v1.4.0 Extensions ===
+    // === Survival, Privacy & Extensions ===
     val brbMuteMicToo: Boolean = true,
     val wifiLowLatencyLock: Boolean = true,
     val overlayPosition: String = "FULL",         // "FULL", "TOP_LEFT", "TOP_RIGHT", "BOTTOM_LEFT", "BOTTOM_RIGHT"
     val autoBlurKeyboard: Boolean = true,         // Automatically blurs bottom half of stream when IME keyboard opens
     val simulcastSplitEncode: Boolean = false,    // Mode 2: Uses secondary HW encoder for 1080p H.264 simulcast on Flagship/Ultra
 
-    // === Phase 1 (v1.5.0+) Pro Broadcast Overlays (Strictly Opt-In, 0 MB VRAM When OFF) ===
+    // === Pro Broadcast Overlays (Strictly Opt-In, 0 MB VRAM When OFF) ===
     val hudTelemetryEnabled: Boolean = false,     // SolHUD™ Live GPU FPS • °C • Mbps badge (visible in Single-App Capture)
     val hudTelemetryCorner: String = "TOP_LEFT",  // "TOP_LEFT", "TOP_RIGHT", "BOTTOM_LEFT", "BOTTOM_RIGHT"
     val qrOverlayEnabled: Boolean = false,        // Pure-Kotlin offline Corner QR (YouTube / Discord / Creator Link)
@@ -122,12 +122,12 @@ data class StreamSettings(
     val pngTuberCorner: String = "BOTTOM_LEFT",   // "TOP_LEFT", "TOP_RIGHT", "BOTTOM_LEFT", "BOTTOM_RIGHT"
     val pngTuberSizePercent: Int = 18,            // 12..30% of output frame height
 
-    // === v1.6.0+ SolShorts™ Studio Controls (All Freely Toggleable — Zero Locks/Caps) ===
+    // === SolShorts™ Studio Controls (All Freely Toggleable — Zero Locks/Caps) ===
     val shortsVerticalAnchor: String = "CENTER",  // "CENTER" (0%) or "ABOVE_CHAT" (+10% upward shift above YouTube Shorts chat)
     val shortsMinimapLoupe: String = "OFF",       // "OFF", "TOP_RIGHT", "TOP_LEFT" (0-copy GPU radar crop above gameplay)
     val shortsScoreLoupe: String = "OFF",         // "OFF", "TOP_LEFT_FEED" (Score+Killfeed), "TOP_LEFT" (Score/Squad), "TOP_CENTER"
     val shortsHeaderLayout: Boolean = false,      // Docks SolHUD / QR / PNGTuber cleanly above gameplay in 9:16 mode
-    val shortsCaptureCooler: Boolean = true       // Toggleable lighter <=1080p 9:16 capture + landscape-first VirtualDisplay startup
+    val shortsCaptureCooler: Boolean = true       // Toggleable 3-tier <=1080p 9:16 capture cooler (1600 / 1760 / 1920)
 )
 
 data class StudioProfile(
@@ -429,7 +429,7 @@ object KeystoreVault {
         }
         val swapped = primaryFullEndpoint
             .replace("a.rtmps.youtube.com", "b.rtmps.youtube.com", ignoreCase = true)
-            .replace("a.rtmp.youtube.com", "b.rtmp.youtube.com", ignoreCase = true)
+            .replace("a.rtmp.youtube.com", "b.rtmps.youtube.com", ignoreCase = true)
         return if (swapped.contains("backup=1")) {
             swapped
         } else if (swapped.contains("?")) {
@@ -533,17 +533,7 @@ object KeystoreVault {
         return decryptSecret(blob)
     }
 
-    // === ENDPOINT BUILDERS ===
-    fun buildFullStreamEndpoint(context: Context): String? {
-        val settings = loadSettings(context)
-        return buildActivePrimaryEndpoint(context, settings)
-    }
-
-    fun buildBackupStreamEndpoint(context: Context): String? {
-        val primary = buildFullStreamEndpoint(context) ?: return null
-        return deriveYoutubeBackupUrl(primary)
-    }
-
+    // === ACTIVE ENDPOINT BUILDERS ===
     fun buildActivePrimaryEndpoint(context: Context, settings: StreamSettings): String? {
         val baseUrl = getRtmpsUrl(context)
         val shortsKey = getShortsStreamKey(context)
@@ -671,7 +661,7 @@ object KeystoreVault {
             }
         }
 
-        // v1.6.4 SolClarity™ Ultra Pre-Selected Tier Visual Defaults (Zero-Darkening, Ready Out of the Box)
+        // SolClarity™ Ultra 2.0 Pre-Selected Tier Visual Defaults (Zero-Darkening, Ready Out of the Box)
         val tierUpscaler = when (tier) {
             DeviceTier.LITE -> "BILINEAR"
             DeviceTier.ULTRA -> "LANCZOS"
@@ -1200,7 +1190,7 @@ object KeystoreVault {
             put("autoBlurKeyboard", safe.autoBlurKeyboard)
             put("simulcastSplitEncode", safe.simulcastSplitEncode)
 
-            // Phase 1 (v1.5.0+) Pro Broadcast Overlays
+            // Pro Broadcast Overlays
             put("hudTelemetryEnabled", safe.hudTelemetryEnabled)
             put("hudTelemetryCorner", sanitizeOverlayCorner(safe.hudTelemetryCorner, "TOP_LEFT"))
             put("qrOverlayEnabled", safe.qrOverlayEnabled)
@@ -1210,7 +1200,7 @@ object KeystoreVault {
             put("pngTuberCorner", sanitizeOverlayCorner(safe.pngTuberCorner, "BOTTOM_LEFT"))
             put("pngTuberSizePercent", safe.pngTuberSizePercent.coerceIn(12, 30))
 
-            // v1.6.0+ SolShorts™ Studio Controls
+            // SolShorts™ Studio Controls
             put("shortsVerticalAnchor", sanitizeShortsVerticalAnchor(safe.shortsVerticalAnchor))
             put("shortsMinimapLoupe", sanitizeShortsMinimapLoupe(safe.shortsMinimapLoupe))
             put("shortsScoreLoupe", sanitizeShortsScoreLoupe(safe.shortsScoreLoupe))
