@@ -80,7 +80,7 @@ enum class DeviceTier(
     HIGH(
         id = "HIGH",
         title = "High",
-        badgeSummary = "Upper Mid-Range • 1080p60/1440p60 + TMU Bicubic + Native C RNNoise",
+        badgeSummary = "Upper Mid-Range • 1080p60/1440p60 + Crisp-RGSS + Native C RNNoise",
         defaultWidth = 1920,
         defaultHeight = 1080,
         defaultFps = 60,
@@ -557,7 +557,8 @@ object CodecCapabilityProbe {
     }
 
     /**
-     * Maps cryptic SoC model strings (e.g., s5e9945, SM8650, SM6450, MT6897) to clean global processor names.
+     * Maps cryptic SoC model strings (e.g., s5e9945, SM8850, MT6993, GS601) to clean global processor names.
+     * Specific 2025–2026 silicon IDs are ordered strictly before generic family checks so older rules never swallow them.
      * Uses nullable defaults so JVM JUnit tests (where Build.HARDWARE is null) never throw NPE.
      */
     fun formatFriendlySocName(rawSoc: String?, hardwareFallback: String? = Build.HARDWARE): String {
@@ -566,14 +567,22 @@ object CodecCapabilityProbe {
         val combined = "$safeRaw $safeHw".trim()
         val u = combined.uppercase(Locale.US)
         return when {
+            // Samsung Exynos (2026 -> 2022)
+            u.contains("S5E9965") -> "Samsung Exynos 2600"
+            u.contains("S5E9955") -> "Samsung Exynos 2500"
             u.contains("S5E9945") -> "Samsung Exynos 2400e"
             u.contains("S5E9940") -> "Samsung Exynos 2400"
-            u.contains("S5E9955") -> "Samsung Exynos 2500"
             u.contains("S5E9925") -> "Samsung Exynos 2200"
+            u.contains("S5E8865") -> "Samsung Exynos 1680"
             u.contains("S5E8855") -> "Samsung Exynos 1580"
             u.contains("S5E8845") -> "Samsung Exynos 1480"
             u.contains("S5E8835") -> "Samsung Exynos 1380"
             u.contains("S5E8825") -> "Samsung Exynos 1280"
+            // Qualcomm Snapdragon (2026 -> 2020)
+            u.contains("SM8975") -> "Snapdragon 8 Elite Gen 6 Extreme"
+            u.contains("SM8950") -> "Snapdragon 8 Elite Gen 6"
+            u.contains("SM8850") -> "Snapdragon 8 Elite Gen 5"
+            u.contains("SM8845") -> "Snapdragon 8 Gen 5"
             u.contains("SM8750") -> "Snapdragon 8 Elite"
             u.contains("SM8650") -> "Snapdragon 8 Gen 3"
             u.contains("SM8635") -> "Snapdragon 8s Gen 3"
@@ -582,6 +591,7 @@ object CodecCapabilityProbe {
             u.contains("SM8450") -> "Snapdragon 8 Gen 1"
             u.contains("SM8350") -> "Snapdragon 888"
             u.contains("SM8250") -> "Snapdragon 865/870"
+            u.contains("SM7750") -> "Snapdragon 7 Gen 4"
             u.contains("SM7675") -> "Snapdragon 7+ Gen 3"
             u.contains("SM7635") -> "Snapdragon 7s Gen 3"
             u.contains("SM7550") -> "Snapdragon 7 Gen 3"
@@ -589,10 +599,14 @@ object CodecCapabilityProbe {
             u.contains("SM7435") -> "Snapdragon 7s Gen 2"
             u.contains("SM6450") -> "Snapdragon 6 Gen 1"
             u.contains("SM6375") -> "Snapdragon 695"
+            // MediaTek Dimensity (2026 -> 2022)
+            u.contains("MT6995") -> "MediaTek Dimensity 9600"
+            u.contains("MT6993") -> "MediaTek Dimensity 9500"
             u.contains("MT6991") -> "MediaTek Dimensity 9400"
             u.contains("MT6989") -> "MediaTek Dimensity 9300"
             u.contains("MT6985") -> "MediaTek Dimensity 9200"
             u.contains("MT6983") -> "MediaTek Dimensity 9000"
+            u.contains("MT6899") -> "MediaTek Dimensity 8400"
             u.contains("MT6897") -> "MediaTek Dimensity 8300"
             u.contains("MT6896") -> "MediaTek Dimensity 8200"
             u.contains("MT6895") -> "MediaTek Dimensity 8100"
@@ -600,7 +614,9 @@ object CodecCapabilityProbe {
             u.contains("MT6878") -> "MediaTek Dimensity 7300"
             u.contains("MT6877") -> "MediaTek Dimensity 7050"
             u.contains("MT6835") -> "MediaTek Dimensity 6300"
-            u.contains("TENSOR G5") || u.contains("LAGUNA") -> "Google Tensor G5"
+            // Google Tensor (specific generations strictly before generic TENSOR fallback)
+            u.contains("TENSOR G6") || u.contains("MALIBU") || u.contains("GS601") -> "Google Tensor G6"
+            u.contains("TENSOR G5") || u.contains("LAGUNA") || u.contains("GS501") -> "Google Tensor G5"
             u.contains("TENSOR G4") || u.contains("ZUMA PRO") -> "Google Tensor G4"
             u.contains("TENSOR G3") || u.contains("ZUMA") -> "Google Tensor G3"
             u.contains("TENSOR G2") || u.contains("CLOUDRIPPER") -> "Google Tensor G2"
