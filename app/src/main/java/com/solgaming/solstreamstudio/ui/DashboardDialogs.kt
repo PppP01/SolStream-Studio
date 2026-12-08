@@ -13,14 +13,17 @@ import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Build
 import android.os.PersistableBundle
+import android.util.DisplayMetrics
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -43,6 +46,7 @@ import java.net.URI
 import java.net.URL
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
@@ -57,6 +61,9 @@ import kotlin.math.roundToInt
  */
 object DashboardDialogs {
 
+    const val PRIVACY_POLICY_URL =
+        "https://github.com/PppP01/SolStream-Studio-Releases/blob/main/PRIVACY_POLICY.md"
+
     private val netTestBusy = AtomicBoolean(false)
 
     val isNetworkTestRunning: Boolean
@@ -65,6 +72,22 @@ object DashboardDialogs {
     internal fun buildPlayStoreListingUrls(packageName: String): Pair<String, String> {
         val cleanPkg = packageName.trim().ifBlank { "com.solgaming.solstreamstudio" }
         return "market://details?id=$cleanPkg" to "https://play.google.com/store/apps/details?id=$cleanPkg"
+    }
+
+    fun openPrivacyPolicyUrl(activity: Activity) {
+        try {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(PRIVACY_POLICY_URL)).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
+            }
+            activity.startActivity(intent)
+        } catch (_: Exception) {
+            copyPlainTextToClipboard(activity, "SolStream Privacy Policy", PRIVACY_POLICY_URL)
+            Toast.makeText(
+                activity,
+                "No browser found — Privacy Policy URL copied to clipboard.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
     }
 
     fun copyPlainTextToClipboard(context: Context, label: String, text: String) {
@@ -105,6 +128,29 @@ object DashboardDialogs {
         }
     }
 
+    private fun readPhysicalPanelLongShort(activity: Activity): Pair<Int, Int> {
+        return try {
+            val wm = activity.windowManager
+            val (rawW, rawH) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val bounds = wm.maximumWindowMetrics.bounds
+                bounds.width() to bounds.height()
+            } else {
+                val dm = DisplayMetrics()
+                @Suppress("DEPRECATION")
+                wm.defaultDisplay.getRealMetrics(dm)
+                dm.widthPixels to dm.heightPixels
+            }
+            val longSide = max(rawW, rawH).coerceAtLeast(1280).let { if (it % 2 == 0) it else it - 1 }
+            val shortSide = min(rawW, rawH).coerceAtLeast(720).let { if (it % 2 == 0) it else it - 1 }
+            longSide to shortSide
+        } catch (_: Exception) {
+            val dm = activity.resources.displayMetrics
+            val longSide = max(dm.widthPixels, dm.heightPixels).coerceAtLeast(1280).let { if (it % 2 == 0) it else it - 1 }
+            val shortSide = min(dm.widthPixels, dm.heightPixels).coerceAtLeast(720).let { if (it % 2 == 0) it else it - 1 }
+            longSide to shortSide
+        }
+    }
+
     /**
      * In-App 9:16 YouTube Shorts Safe-Zone Visual Previewer (v1.6.5 SolShorts™ Studio).
      * Mirrors SolHudAndQrRenderer.computeShortsTopLayout() and SolVideoPipeline.kt's exact 3-tier
@@ -114,9 +160,7 @@ object DashboardDialogs {
         activity: Activity,
         settings: StreamSettings
     ) {
-        val dm = activity.resources.displayMetrics
-        val panelLong = max(dm.widthPixels, dm.heightPixels).coerceAtLeast(1280)
-        val panelShort = min(dm.widthPixels, dm.heightPixels).coerceAtLeast(720)
+        val (panelLong, panelShort) = readPhysicalPanelLongShort(activity)
         val srcAspect = (panelLong.toFloat() / panelShort.toFloat()).coerceIn(1.25f, 2.40f)
         val dstAspect = 9.0f / 16.0f
 
@@ -611,21 +655,25 @@ object DashboardDialogs {
             )
         )
 
-        guideContainer.addView(
-            makeGuideCard(
-                context = activity,
-                badgeText = "CARD 5 • PRIVACY POLICY & OPEN-SOURCE LICENSES",
-                titleText = "Data Safety, Accessibility & Credits",
-                bodyContent = "• Zero Developer Data Collection: All video/audio processing runs locally on-device and streams solely to your configured RTMP/RTMPS ingest. Zero developer servers, zero analytics, zero ads. Voluntary Cloudflare speed tests send standard network request metadata (IP/HTTP headers) directly to Cloudflare; tapping Check Play Store Update opens the official Google Play Store listing.\n" +
-                    "• Hardware Keystore: Stream keys are encrypted via Android Keystore (AES-256-GCM) and auto-redacted ([REDACTED_KEY]) from logs.\n" +
-                    "• AccessibilityService Policy: Used optionally solely to display the assistive floating broadcast control dock over full-screen games (microphone capture uses Android's standard RECORD_AUDIO permission). Strictly sets isAccessibilityTool=\"false\", canRetrieveWindowContent=\"false\", canPerformGestures=\"false\", and subscribes to zero accessibility events — cannot read screen text or passwords.\n\n" +
-                    "Open-Source Credits:\n" +
-                    "1. RootEncoder 2.8.2 (Pedro Sánchez / pedroSG94) — Apache-2.0\n" +
-                    "2. Xiph RNNoise v0.1.1 (Xiph.Org & Jean-Marc Valin) — BSD 3-Clause\n" +
-                    "3. AndroidX (Core, AppCompat, ExifInterface), Material & Kotlin Coroutines — Apache-2.0",
-                accentHex = "#64748B"
-            )
+        val privacyCard = makeGuideCard(
+            context = activity,
+            badgeText = "CARD 5 • PRIVACY POLICY & OPEN-SOURCE LICENSES",
+            titleText = "Data Safety, Accessibility & Credits",
+            bodyContent = "• Zero Developer Data Collection: All video/audio processing runs locally on-device and streams solely to your configured RTMP/RTMPS ingest. Zero developer servers, zero analytics, zero ads. Voluntary Cloudflare speed tests send standard network request metadata (IP/HTTP headers) directly to Cloudflare; tapping Check Play Store Update opens the official Google Play Store listing.\n" +
+                "• Hardware Keystore: Stream keys are encrypted via Android Keystore (AES-256-GCM) and auto-redacted ([REDACTED_KEY]) from logs.\n" +
+                "• AccessibilityService Policy: Used optionally solely to display the assistive floating broadcast control dock over full-screen games (microphone capture uses Android's standard RECORD_AUDIO permission). Strictly sets isAccessibilityTool=\"false\", canRetrieveWindowContent=\"false\", canPerformGestures=\"false\", and subscribes to zero accessibility events — no information is ever accessed, collected, used, logged, stored, or shared off your device.\n\n" +
+                "Open-Source Credits:\n" +
+                "1. RootEncoder 2.8.2 (Pedro Sánchez / pedroSG94) — Apache-2.0\n" +
+                "2. Xiph RNNoise v0.1.1 (Xiph.Org & Jean-Marc Valin) — BSD 3-Clause\n" +
+                "3. AndroidX (Core, AppCompat, ExifInterface), Material & Kotlin Coroutines — Apache-2.0",
+            accentHex = "#64748B"
         )
+        privacyCard.addView(
+            makeDialogButton(activity, "🔒 Open Full Privacy Policy", "#0D3652") {
+                openPrivacyPolicyUrl(activity)
+            }
+        )
+        guideContainer.addView(privacyCard)
 
         val scroll = ScrollView(activity).apply {
             setBackgroundColor(Color.parseColor("#050A14"))
@@ -646,13 +694,13 @@ object DashboardDialogs {
         onSkipToStream: () -> Unit
     ) {
         val msg = "SolStream Studio optionally uses the Android AccessibilityService API solely to display an assistive floating in-game broadcast control dock (TYPE_ACCESSIBILITY_OVERLAY) over full-screen games for one-tap microphone mute, privacy blur shield, scene switching, overlay toggles, clean thumbnail capture, and clip markers.\n\n" +
-            "Microphone & Audio Capture Note:\n" +
-            "• Microphone audio is captured separately via Android's standard RECORD_AUDIO permission, and internal game audio uses Android's MediaProjection playback capture when permitted by the game.\n" +
-            "• On supported Android versions, keeping this optional overlay active also allows Android's concurrent audio-input rules to operate while broadcasting over games.\n\n" +
+            "Microphone & Audio Note:\n" +
+            "• Microphone audio is captured separately via Android's standard RECORD_AUDIO permission, and internal game audio uses Android's MediaProjection playback capture when permitted by the game.\n\n" +
             "Privacy & Security Guarantee:\n" +
             "• SolStream Studio declares isAccessibilityTool=\"false\", canRetrieveWindowContent=\"false\", and canPerformGestures=\"false\", and subscribes to zero accessibility events.\n" +
             "• It CANNOT inspect, read, or collect screen text, passwords, messages, or personal data, and CANNOT perform automated taps or gestures.\n" +
-            "• Zero audio, video, or personal data is ever sent to developer servers; all streams go directly to your own configured RTMP/RTMPS server."
+            "• No information from the AccessibilityService is ever accessed, collected, used, logged, stored, or shared off your device; all streams go directly to your own configured RTMP/RTMPS server.\n" +
+            "• You may decline or disable this service at any time in Android Settings and continue streaming without the floating dock."
 
         val builder = AlertDialog.Builder(activity)
             .setTitle("Assistive Floating Broadcast Dock Disclosure")
@@ -992,7 +1040,7 @@ object DashboardDialogs {
                 }
 
                 var uploadMbps = -1.0
-                var loadedRttMs = -1L
+                val loadedRttMs = AtomicLong(-1L)
                 val probeDone = AtomicBoolean(false)
 
                 val loadedPingThread = Thread({
@@ -1006,7 +1054,7 @@ object DashboardDialogs {
                     } catch (_: Exception) {
                     }
                     if (loadedList.isNotEmpty()) {
-                        loadedRttMs = loadedList.average().roundToInt().toLong().coerceAtLeast(1L)
+                        loadedRttMs.set(loadedList.average().roundToInt().toLong().coerceAtLeast(1L))
                     }
                 }, "SolBloatPing")
 
@@ -1046,7 +1094,8 @@ object DashboardDialogs {
                     try { upConn?.disconnect() } catch (_: Exception) {}
                 }
 
-                val bloatDeltaMs = if (loadedRttMs > 0L) max(0L, loadedRttMs - idleAvgMs) else -1L
+                val measuredLoadedRttMs = loadedRttMs.get()
+                val bloatDeltaMs = if (measuredLoadedRttMs > 0L) max(0L, measuredLoadedRttMs - idleAvgMs) else -1L
                 val bloatGrade = when {
                     bloatDeltaMs < 0L -> "N/A"
                     bloatDeltaMs <= 15L -> "+${bloatDeltaMs}ms (Grade A+ Zero Bufferbloat)"
