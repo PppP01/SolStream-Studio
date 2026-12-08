@@ -6,7 +6,7 @@
 **Developer / Studio:** Sol Studio (Pranshu Veer Singh / @Sol_CODM)  
 **Primary Support Email:** pranshuveersingh@gmail.com  
 **Creator & Channel Contact:** pranshu123451234@gmail.com  
-**Official Releases & Issue Tracker:** https://github.com/PppP01/SolStream-Studio-Releases  
+**Official Releases & Documentation:** https://github.com/PppP01/SolStream-Studio-Releases  
 
 ---
 
@@ -27,7 +27,7 @@ We built SolStream Studio on a strict **Zero Developer Data Collection** archite
 - **100% Real-Time On-Device Processing:** Screen video (`MediaProjection`) and microphone/internal game audio (`AudioRecord` / `AudioPlaybackCapture`) are captured and processed in real time inside your device's memory (RAM) **only** when you explicitly tap **"GO LIVE — START STREAM"** or run the optional **"10s Studio Voice Test"**.
 - **Per-Game Internal Audio Policy:** Internal game audio capture uses Android's `AudioPlaybackCapture` API for eligible `GAME`, `MEDIA`, and `UNKNOWN` audio usages only when permitted by the individual game's Android capture policy (`USAGE_VOICE_COMMUNICATION` streams are excluded by Android). If a game restricts internal capture, the App falls back cleanly to microphone audio.
 - **Direct User-Configured Transmission (`INTERNET`, `ACCESS_NETWORK_STATE`, `ACCESS_WIFI_STATE`):** During a live broadcast, encoded video (HEVC / H.264 / AV1) and audio (AAC-LC) packets are streamed directly from your phone to the RTMP/RTMPS ingest server URL that **you** explicitly configure (such as YouTube Live, Twitch, Kick, or a custom RTMP server). Your broadcast streams never pass through any server owned or operated by Sol Studio.
-- **Local 10-Second Voice Calibration File:** When you run the optional 10-second microphone calibration test, a temporary PCM audio sample (`sol_mic_test_48k.pcm`) is written strictly to your device's private app cache directory (`context.cacheDir`) so you can listen to your microphone settings. It is never uploaded anywhere and can be deleted in one tap at any time.
+- **Local 10-Second Voice Calibration File:** When you run the optional 10-second microphone calibration test, a temporary PCM audio sample (`sol_mic_test_48k.pcm`) is written strictly to your device's private app cache directory (`context.cacheDir`) so you can listen to your microphone settings. It is never uploaded anywhere, stops automatically if the App moves to the background, and can be deleted in one tap at any time.
 
 ### B. Stream Key Security, Studio Profiles, Backups & Hardware Encryption (`AndroidKeyStore`)
 - Your RTMP/RTMPS stream keys (Primary, YouTube Shorts Slot #2, Twitch, and Kick/Custom Simulcast) are encrypted locally on your device using the **Android Hardware Keystore (`AES-256-GCM` backed by StrongBox or Trusted Execution Environment)** before being stored in private device preferences.
@@ -36,14 +36,14 @@ We built SolStream Studio on a strict **Zero Developer Data Collection** archite
 
 ### C. Custom Scene Graphics, PNGTuber Avatars, Offline QR & Clean Screenshots
 - **Custom Images (Zero Broad Storage Permissions & Zero Camera Permission):** When you select a custom *Starting Soon*, *BRB*, *9:16 Poster*, *.PNG Corner Logo*, or *2-PNG PNGTuber Avatar (Idle / Talking)* image using Android's system photo picker (`ACTION_GET_CONTENT`), the selected image is resized and cached locally inside your device's private internal app storage (`context.filesDir`). SolStream Studio never requests `CAMERA`, `READ_EXTERNAL_STORAGE`, `WRITE_EXTERNAL_STORAGE`, or `READ_MEDIA_IMAGES`.
-- **100% Offline Corner QR Code Generation:** Any optional text or link (such as a UPI link, YouTube channel URL, or Discord invite) entered for the Corner QR overlay is converted into a QR image completely offline on your device in local code. It is never sent to any external QR API or developer server.
+- **100% Offline Corner QR Code Generation:** Any optional text or link (such as a YouTube channel URL, Discord invite, or creator link) entered for the Corner QR overlay is converted into a QR image completely offline on your device in local code. It is never sent to any external QR API or developer server.
 - **1-Tap Clean Thumbnails (`MediaStore`):** Only when you manually tap **"📸 Shot"** during a live broadcast does SolStream capture a single clean OpenGL frame and save it locally as a JPEG file in your device's `Pictures/SolStream/` folder via Android's scoped `MediaStore` API (requiring zero broad storage permissions). Screenshots remain strictly on your device and are never uploaded by SolStream Studio.
 
 ---
 
 ## 3. Prominent Disclosure: Android AccessibilityService API
 
-SolStream Studio **optionally** uses the Android `AccessibilityService` API (`com.solgaming.solstreamstudio.SolStreamService`) solely to display an **assistive floating in-game broadcast control dock (`TYPE_ACCESSIBILITY_OVERLAY`)** over full-screen games. This compact, draggable pill allows users to mute/unmute their microphone, toggle the keyboard/minimap privacy blur shield, switch scenes, toggle HUD/QR/Avatar overlays, capture clean thumbnails, or mark highlight clip timestamps without leaving their game.
+SolStream Studio **optionally** uses the Android `AccessibilityService` API (`com.solgaming.solstreamstudio.SolStreamService`) solely to display an **assistive floating in-game broadcast control dock (`TYPE_ACCESSIBILITY_OVERLAY`)** over full-screen games. This compact, draggable pill allows users to mute/unmute their microphone, toggle the keyboard/minimap privacy blur shield, switch scenes, toggle HUD/QR/Avatar/Loupe overlays, capture clean thumbnails, or mark highlight clip timestamps without leaving their game.
 
 **Separate Audio Permission Note:** Microphone capture is performed separately via Android's standard `RECORD_AUDIO` permission (`AudioRecord`), and internal game audio uses Android's `MediaProjection` playback capture when permitted by the game.
 
@@ -77,11 +77,12 @@ Because Sol Studio collects **zero** user data on any external server, all setti
 - **Streaming Platforms:** When you stream to YouTube Live, Twitch, Kick, or another RTMP/RTMPS provider, your broadcast stream is governed by the privacy policy and terms of service of that respective platform.
 - **Optional User-Initiated Network Tools & Store Links (Ordinary Request Metadata Notice):**
   - **Internet Speed & Bufferbloat Test:** Only when you manually tap *"Test Internet"* does the App exchange synthetic test bytes with **Cloudflare Speed** (`speed.cloudflare.com`) to measure download/upload speed and router bufferbloat. No personal account data or stream keys are sent, though Cloudflare naturally receives ordinary network request metadata (such as your IP address and standard HTTP headers) governed by Cloudflare's privacy policy.
-  - **Google Play Store Update Check:** Only when you manually tap *"Check Play Store Update"* does the App open the official **Google Play Store** listing for SolStream Studio (`market://details?id=com.solgaming.solstreamstudio` or `https://play.google.com/store/apps/details?id=com.solgaming.solstreamstudio`). The App performs zero background update API requests and never downloads APKs outside Google Play.
-- **Open-Source Libraries:** SolStream Studio incorporates the following open-source components, which run locally on your device and collect zero user data:
+  - **Google Play Store Updates:** Only when you manually tap *"Check Play Store Update"* does the App open the official Google Play Store listing for `com.solgaming.solstreamstudio` (`market://details?id=com.solgaming.solstreamstudio` or `https://play.google.com/store/apps/details?id=com.solgaming.solstreamstudio`). The App performs zero background update API requests and never downloads APKs outside Google Play. Any interaction with Google Play is governed by Google's Privacy Policy.
+- **Open-Source Libraries:** SolStream Studio incorporates open-source components that run 100% locally on your device and collect zero user data:
   - **RootEncoder** (`com.github.pedroSG94.RootEncoder`) — Copyright (c) Pedro Sánchez (`pedroSG94`), licensed under the Apache License, Version 2.0.
   - **Xiph RNNoise** (`xiph/rnnoise` v0.1.1) — Copyright (c) Xiph.Org Foundation and Jean-Marc Valin, licensed under the BSD 3-Clause License.
   - **AndroidX (Core, AppCompat, ExifInterface), Material Components & Kotlin Coroutines** — Apache License, Version 2.0.
+  - Full copyright and license notices are also published in [**`THIRD_PARTY_NOTICES.md`**](https://github.com/PppP01/SolStream-Studio-Releases/blob/main/THIRD_PARTY_NOTICES.md).
 
 ---
 
@@ -96,4 +97,4 @@ We may update this Privacy Policy from time to time to reflect new app features 
 If you have any questions or concerns regarding this Privacy Policy or SolStream Studio's privacy practices, please contact us:
 - **Developer / Studio:** Sol Studio (Pranshu Veer Singh / @Sol_CODM)
 - **Support Email:** pranshuveersingh@gmail.com / pranshu123451234@gmail.com
-- **Official Releases & Issue Tracker:** https://github.com/PppP01/SolStream-Studio-Releases
+- **Official Releases & Policies:** https://github.com/PppP01/SolStream-Studio-Releases
