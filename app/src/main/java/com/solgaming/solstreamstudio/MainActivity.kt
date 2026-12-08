@@ -151,14 +151,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnNetTest: Button
     private lateinit var tvNetTestResult: TextView
 
-    // Card 3: SolCore Ultra™ Video Engine, Segmented Pills, Visuals, SolShorts™ Studio & Pro Overlays
+    // Card 3: SolClarity™ Ultra 2.0 Video Engine, Segmented Pills, Compact Live Status Line, Visuals & Pro Overlays
     private val resPillButtons = mutableMapOf<Int, Button>()
     private val codecPillButtons = mutableMapOf<String, Button>()
     private val fpsPillButtons = mutableMapOf<Int, Button>()
     private val framingPillButtons = mutableMapOf<String, Button>()
-    private lateinit var btnCodec: Button
-    private lateinit var btnResolution: Button
-    private lateinit var btnFps: Button
+    private lateinit var tvVideoStatusLine: TextView
     private lateinit var btnOrientationFlip: Button
     private lateinit var btnBitrateDown: Button
     private lateinit var btnBitrateCycle: Button
@@ -166,7 +164,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnRateControl: Button
     private lateinit var btnAbr: Button
     private lateinit var btnUpscaler: Button
-    private lateinit var btnFraming: Button
     private lateinit var btnSmartZoom: Button
     private lateinit var btnFilmic: Button
     private lateinit var btnAmoledVivid: Button
@@ -250,7 +247,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnGoLive: Button
     private lateinit var btnReportsQuick: Button
     private lateinit var btnSavedClipsQuick: Button
-    private lateinit var btnGlipBench: Button
+    private lateinit var btnBenchmarkApp: Button
 
     private val dashboardStopResetRunnable = Runnable {
         if (!isFinishing && !isDestroyed && SolStreamService.isBroadcastLive && ::btnGoLive.isInitialized) {
@@ -261,7 +258,7 @@ class MainActivity : AppCompatActivity() {
     private val idleTelemetryRefreshRunnable = object : Runnable {
         override fun run() {
             if (!isFinishing && !isDestroyed) {
-                if (!SolStreamService.isBroadcastLive && !SolStreamService.isGlipBenchmarkRunning) {
+                if (!SolStreamService.isBroadcastLive && !SolStreamService.isBenchmarkRunning) {
                     val idleHealth = CodecCapabilityProbe.readLiveHardwareHealth(this@MainActivity)
                     tvLiveBanner.text = "STATUS: ${idleHealth.toIdleStatusBanner()}"
                 }
@@ -1046,14 +1043,14 @@ class MainActivity : AppCompatActivity() {
         cardStream.addView(tvNetTestResult)
         container.addView(cardStream)
 
-        // === CARD 3: SOLCORE ULTRA VIDEO ENGINE, DIRECT-TAP PILLS, SOLCLARITY™ ULTRA, SOLSHORTS™ & PRO OVERLAYS ===
+        // === CARD 3: SOLCLARITY™ ULTRA 2.0 VIDEO ENGINE, DIRECT-TAP PILLS, SOLSHORTS™ & PRO OVERLAYS ===
         val cardVideo = sectionCard(
             heading = "3. Video Engine (360p–4K60 • 0.5–100M)",
-            engineBadge = "SOLCLARITY™ ULTRA",
+            engineBadge = "SOLCLARITY™ 2.0",
             badgeHex = "#2979FF"
         )
         cardVideo.addView(
-            bodyText("Plays at 120–185 Hz on your display while SolPhaseLock™ & hardware silicon encode steady 60/30 FPS. Tap any Resolution, Codec, FPS, or Framing pill below.")
+            bodyText("Plays at 120–185 Hz on your display while SolPhaseLock™ & hardware silicon encode steady 60/30 FPS CFR. Tap any Resolution, Codec, FPS, or Framing pill below.")
         )
 
         cardVideo.addView(labelText("Direct-Tap Stream Resolution:"))
@@ -1161,14 +1158,20 @@ class MainActivity : AppCompatActivity() {
         }
         cardVideo.addView(framingRow)
 
-        btnCodec = actionButton("", "#13284A") { cycleCodec() }
-        btnResolution = actionButton("", "#13284A") { cycleResolution() }
-        btnFps = actionButton("", "#13284A") {
-            updateSetting(
-                settings.copy(fps = if (settings.fps == 60) 30 else 60),
-                requiresRestartIfLive = true
-            )
+        // Compact Live Video Status Line (replaces 4 redundant cycle buttons while preserving [Next] / platform lock notices)
+        tvVideoStatusLine = TextView(this).apply {
+            setTextColor(Color.parseColor("#7DD3FC"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.8f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = roundedDrawable("#081629", "#1E3A5F")
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(2); bottomMargin = dp(2) }
         }
+        cardVideo.addView(tvVideoStatusLine)
+
         btnOrientationFlip = actionButton("", "#13284A") { cycleOrientationAndFlip() }
 
         btnBitrateDown = actionButton("− Mbps", "#153969") { stepBitrate(-1) }
@@ -1180,16 +1183,14 @@ class MainActivity : AppCompatActivity() {
             updateSetting(settings.copy(adaptiveBitrate = !settings.adaptiveBitrate))
         }
         btnUpscaler = actionButton("", "#13284A") { cycleUpscaler() }
-        btnFraming = actionButton("", "#13284A") { cycleFraming() }
         btnSmartZoom = actionButton("", "#13284A") { cycleSmartZoom() }
 
-        cardVideo.addView(buttonRow(btnCodec, btnResolution))
-        cardVideo.addView(buttonRow(btnFps, btnOrientationFlip))
+        cardVideo.addView(btnOrientationFlip)
         cardVideo.addView(buttonRow(btnBitrateDown, btnBitrateCycle, btnBitrateUp))
         cardVideo.addView(buttonRow(btnRateControl, btnAbr))
-        cardVideo.addView(buttonRow(btnUpscaler, btnFraming, btnSmartZoom))
+        cardVideo.addView(buttonRow(btnUpscaler, btnSmartZoom))
 
-        cardVideo.addView(labelText("Stackable Single-Pass SolClarity™ Ultra Filters (0% CPU • SDR & HDR10):"))
+        cardVideo.addView(labelText("Stackable Single-Pass SolClarity™ Ultra 2.0 Filters (0% CPU • SDR & HDR10):"))
         btnFilmic = actionButton("", "#101929") { cycleCinemaGrade() }
         btnAmoledVivid = actionButton("", "#101929") { toggleAmoledVivid() }
         btnShadowBoost = actionButton("", "#101929") {
@@ -1566,14 +1567,14 @@ class MainActivity : AppCompatActivity() {
         btnSavedClipsQuick = actionButton("★ Saved Clips & AI Highlights", "#4C1D95") {
             DashboardDialogs.showSavedClipsDialog(this) { refreshAllUi() }
         }
-        btnGlipBench = actionButton("Benchmark Other App", "#152338") {
+        btnBenchmarkApp = actionButton("Benchmark Other App", "#152338") {
             toggleCompetitorBenchmark()
         }
 
         cardLaunch.addView(buttonRow(btnReportsQuick, btnSavedClipsQuick))
         cardLaunch.addView(
             buttonRow(
-                btnGlipBench,
+                btnBenchmarkApp,
                 actionButton("Refresh Mics / HW Scan", "#152338") { refreshHardwareAndMicsAsync() },
                 actionButton("Check Play Store Update", "#152338") { openPlayStoreUpdatePage() }
             )
@@ -1587,7 +1588,7 @@ class MainActivity : AppCompatActivity() {
 
         // === FOOTER ===
         val footer = TextView(this).apply {
-            text = "ॐ नमः शिवाय\nMade by Sol (@Sol_CODM) • SolApex™ HyperStream v$appVersionName (SolClarity™ Ultra • SolLuxe™ 3.0 Pure • SolRelay Omega • SolCodec)"
+            text = "ॐ नमः शिवाय\nMade by Sol (@Sol_CODM) • SolApex™ HyperStream v$appVersionName (SolClarity™ Ultra 2.0 • SolLuxe™ 3.0 Pure • SolRelay Omega • SolCodec)"
             setTextColor(Color.parseColor("#64748B"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             gravity = Gravity.CENTER
@@ -1910,7 +1911,7 @@ class MainActivity : AppCompatActivity() {
                 "STATUS: Screen capture paused by Android (lock/system). Tap orange button below to re-approve!"
             isLive ->
                 "STATUS: ${SolStreamService.currentLiveStateLabel} • Live controls & Floating Pill sync in 0 ms"
-            SolStreamService.isGlipBenchmarkRunning ->
+            SolStreamService.isBenchmarkRunning ->
                 "STATUS: Passive Benchmark Recording Thermal & RAM for $benchmarkTargetAppName..."
             else ->
                 "STATUS: ${idleHealth.toIdleStatusBanner()}"
@@ -2039,7 +2040,7 @@ class MainActivity : AppCompatActivity() {
             "Test Internet: Download, Upload, RTT & Bitrate Advisor"
         }
 
-        // Card 3: Direct-Tap Pills & Video Engine (with clear destination lock dimming)
+        // Card 3: Direct-Tap Pills, Compact Live Status Line & Video Engine
         val restartSuffix = if (isLive) " [Next]" else ""
         val av1Available = scanSummary.av1Hardware != null &&
             (scanSummary.av1Hardware?.supports1440p60 == true || scanSummary.av1Hardware?.supports1080p60 == true)
@@ -2060,18 +2061,23 @@ class MainActivity : AppCompatActivity() {
             styleToggleBtn(btn, isOn = settings.framingMode.equals(fKey, ignoreCase = true))
         }
 
-        btnCodec.text = if (strictDest) {
-            "Codec: H264 (Locked for ${activeStrictDestinationName()})$restartSuffix"
-        } else {
-            "Codec: ${settings.codec}" + (if (!av1Available && settings.codec != "AV1") " (AV1: No HW)" else "") + restartSuffix
+        val frameDisp = if (settings.framingMode == "STRETCH") "STRETCH 16:9" else settings.framingMode
+        val statusExtras = buildList {
+            if (strictDest) {
+                add("Locked for ${activeStrictDestinationName()} (H.264 CBR <=1080p ${destMaxMbps}M)")
+            } else if (!av1Available && effectiveActiveCodec != "AV1") {
+                add("AV1: No HW")
+            }
+            if (longDim <= 864 && settings.fps == 60) {
+                add("YT 480p plays @30")
+            }
+            if (isLive) {
+                add("Codec/Res/FPS apply [Next]")
+            }
         }
-        btnResolution.text = if (strictDest) {
-            "Res: $heroResShort (Max 1080p)$restartSuffix"
-        } else {
-            "Res: $heroResShort$restartSuffix"
-        }
-        btnFps.text = "Stream: ${settings.fps} FPS$restartSuffix" +
-            (if (longDim <= 864 && settings.fps == 60) " (YT 480p plays @30)" else "")
+        val extraLineSuffix = if (statusExtras.isNotEmpty()) " • ${statusExtras.joinToString(" • ")}" else ""
+        tvVideoStatusLine.text = "Active: $heroResShort • ${settings.fps} FPS • $effectiveActiveCodec • $frameDisp$extraLineSuffix"
+
         btnOrientationFlip.text = if (settings.isVertical) {
             "Format: 9:16 Vertical Shorts$restartSuffix"
         } else {
@@ -2094,10 +2100,8 @@ class MainActivity : AppCompatActivity() {
         btnUpscaler.text = if (settings.upscalerMode == "BILINEAR") {
             "Scaler: BILINEAR"
         } else {
-            "Scaler: ${settings.upscalerMode} (Auto-RGSS)"
+            "Scaler: ${settings.upscalerMode} (Auto Crisp-RGSS)"
         }
-        val frameDisp = if (settings.framingMode == "STRETCH") "STRETCH (16:9 Full)" else settings.framingMode
-        btnFraming.text = "Framing: $frameDisp"
         btnSmartZoom.text = "Zoom: ${settings.smartZoomPercent}% (100–250%)"
 
         val activeGrade = KeystoreVault.sanitizeCinemaGradeMode(settings.cinemaGradeMode)
@@ -2149,8 +2153,9 @@ class MainActivity : AppCompatActivity() {
 
         val hasActiveLoupes = !settings.shortsScoreLoupe.equals("OFF", ignoreCase = true) ||
             (!settings.shortsMinimapLoupe.equals("OFF", ignoreCase = true) && !mapSuppressed)
-        val highResShortsCooler = settings.framingMode.equals("FILL", ignoreCase = true) ||
-            (settings.framingMode.equals("SMART", ignoreCase = true) && settings.smartZoomPercent >= 135) ||
+        val tier1920ShortsCooler = settings.framingMode.equals("FILL", ignoreCase = true) ||
+            (settings.framingMode.equals("SMART", ignoreCase = true) && settings.smartZoomPercent >= 175)
+        val tier1760ShortsCooler = (settings.framingMode.equals("SMART", ignoreCase = true) && settings.smartZoomPercent >= 135) ||
             hasActiveLoupes
 
         btnShortsCaptureCooler.text = when {
@@ -2158,8 +2163,10 @@ class MainActivity : AppCompatActivity() {
                 "Shorts Capture Cooler: OFF (Full Raw Panel Capture)$restartSuffix"
             shortDim > 1080 ->
                 "Shorts Capture Cooler: ON (Auto-Bypassed >1080p)$restartSuffix"
-            highResShortsCooler ->
+            tier1920ShortsCooler ->
                 "Shorts Capture Cooler (1920p Sharp • -33% BW): ON$restartSuffix"
+            tier1760ShortsCooler ->
+                "Shorts Capture Cooler (1760p Balanced • -44% BW): ON$restartSuffix"
             else ->
                 "Shorts Capture Cooler (1600p Cool • -53% BW): ON$restartSuffix"
         }
@@ -2400,7 +2407,7 @@ class MainActivity : AppCompatActivity() {
             btnGoLive.background = roundedDrawable("#00695C", "#00E5FF")
         }
 
-        btnGlipBench.text = if (SolStreamService.isGlipBenchmarkRunning) {
+        btnBenchmarkApp.text = if (SolStreamService.isBenchmarkRunning) {
             "Stop & Save $benchmarkTargetAppName Benchmark"
         } else {
             "Benchmark Other App"
@@ -2466,7 +2473,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // === v1.6.4 SOLCLARITY™ ULTRA CINEMA GRADE, VIVID 2.0 & 5-STEP KELVIN HANDLERS ===
+    // === SOLCLARITY™ ULTRA 2.0 CINEMA GRADE, VIVID 2.0 & 5-STEP KELVIN HANDLERS ===
     private fun cycleCinemaGrade() {
         val order = KeystoreVault.CINEMA_GRADE_ORDER
         val cur = KeystoreVault.sanitizeCinemaGradeMode(settings.cinemaGradeMode)
@@ -2760,22 +2767,6 @@ class MainActivity : AppCompatActivity() {
         updateSetting(settings.copy(codec = codecKey), requiresRestartIfLive = true)
     }
 
-    private fun cycleCodec() {
-        if (KeystoreVault.isStrictH264Destination(settings)) {
-            Toast.makeText(
-                this,
-                "Codec is locked to H.264 for ${activeStrictDestinationName()} compatibility.",
-                Toast.LENGTH_SHORT
-            ).show()
-            return
-        }
-        val av1Ok = scanSummary.av1Hardware != null &&
-            (scanSummary.av1Hardware?.supports1440p60 == true || scanSummary.av1Hardware?.supports1080p60 == true)
-        val order = if (av1Ok) listOf("HEVC", "H264", "AV1") else listOf("HEVC", "H264")
-        val next = order[(order.indexOf(settings.codec) + 1) % order.size]
-        updateSetting(settings.copy(codec = next), requiresRestartIfLive = true)
-    }
-
     private fun selectResolutionDirect(longW: Int, shortH: Int) {
         val maxLong = KeystoreVault.maxLongSideForDestination(settings)
         if (longW > maxLong) {
@@ -2878,12 +2869,6 @@ class MainActivity : AppCompatActivity() {
         val order = listOf("BILINEAR", "BICUBIC", "LANCZOS")
         val next = order[(order.indexOf(settings.upscalerMode) + 1) % order.size]
         updateSetting(settings.copy(upscalerMode = next))
-    }
-
-    private fun cycleFraming() {
-        val order = listOf("FIT", "STRETCH", "SMART", "FILL")
-        val next = order[(order.indexOf(settings.framingMode) + 1) % order.size]
-        updateSetting(settings.copy(framingMode = next))
     }
 
     private fun cycleSmartZoom() {
@@ -3540,9 +3525,9 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "Stop SolStream live broadcast before benchmarking another app.", Toast.LENGTH_SHORT).show()
             return
         }
-        if (SolStreamService.isGlipBenchmarkRunning) {
+        if (SolStreamService.isBenchmarkRunning) {
             startService(Intent(this, SolStreamService::class.java).apply {
-                action = SolStreamService.ACTION_STOP_GLIP_BENCH
+                action = SolStreamService.ACTION_STOP_STREAM
             })
             return
         }
@@ -3562,7 +3547,7 @@ class MainActivity : AppCompatActivity() {
                     ContextCompat.startForegroundService(
                         this,
                         Intent(this, SolStreamService::class.java).apply {
-                            action = SolStreamService.ACTION_START_GLIP_BENCH
+                            action = SolStreamService.ACTION_START_BENCHMARK
                         }
                     )
                 } catch (e: Exception) {
@@ -3648,7 +3633,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun isAccessibilityServiceEnabled(): Boolean {
-        if (SolStreamService.isAccessibilityConnected(this)) return true
+        if (SolStreamService.isAccessibilityEnabled(this)) return true
         val enabled = Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: return false
         return enabled.contains("$packageName/${SolStreamService::class.java.name}") ||
             enabled.contains("$packageName/.SolStreamService")
