@@ -138,9 +138,6 @@ class MicDspProcessor(private val sampleRate: Int = 48000) {
             synchronized(configWriteLock) { config = config.copy(velvetWarmthEnabled = value) }
         }
 
-    // Legacy compatibility property (Stage 10 tone balancer removed in SolLuxe™ 3.0 Pure)
-    @Volatile var aiToneBalancerEnabled: Boolean = false
-
     var compressorEnabled: Boolean
         get() = config.compressorEnabled
         set(value) {
