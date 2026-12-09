@@ -92,7 +92,7 @@ data class BenchmarkSnapshot(
 
 object DiagnosticsLogger {
 
-    const val ENGINE_VERSION = "v1.6.5"
+    const val ENGINE_VERSION = "v1.6.6"
     const val RECONNECT_FRESH_WINDOW_MS = 180_000L // 3 minutes (60s checkpoint + OS restart headroom)
 
     // Standard AOSP ApplicationExitInfo reason codes (kept as pure constants for Android 10 & JVM unit test safety)
@@ -112,6 +112,7 @@ object DiagnosticsLogger {
     internal const val EXIT_REASON_FREEZER = 14
     internal const val EXIT_REASON_PACKAGE_STATE_CHANGE = 15
     internal const val EXIT_REASON_PACKAGE_UPDATED = 16
+    internal const val EXIT_REASON_ANOMALY = 18
 
     private const val MAX_EVENTS = 160
     private const val MAX_CLIPS = 60
@@ -139,6 +140,12 @@ object DiagnosticsLogger {
     @Volatile private var lastPssSampleRealtimeMs: Long = 0L
     @Volatile private var lastAiClutchRealtimeMs: Long = 0L
     @Volatile private var finalMicStatusSnapshot: String = ""
+
+    // Cached sysfs SoC thermal zone indices (avoids repeating 26 SELinux-blocked stat() syscalls every 2s on Main Thread)
+    @Volatile private var cachedSocThermalZones: IntArray = IntArray(0)
+    @Volatile private var socThermalZonesProbed: Boolean = false
+    @Volatile private var lastSocTempPollRealtimeMs: Long = 0L
+    @Volatile private var lastSocTempValueC: Float = -1f
 
     @Volatile var sessionStartMs: Long = 0L
     @Volatile var sessionEndMs: Long = 0L
@@ -187,6 +194,7 @@ object DiagnosticsLogger {
             return fmt.format(Date(timeMs))
         }
         synchronized(timeFmtLock) {
+            timeFmt.timeZone = TimeZone.getDefault()
             return timeFmt.format(Date(timeMs))
         }
     }
@@ -232,7 +240,7 @@ object DiagnosticsLogger {
     }
 
     /**
-     * Translates an Android 11+ ApplicationExitInfo record into a plain-English diagnostic verdict
+     * Translates an Android 11–17 ApplicationExitInfo record into a plain-English diagnostic verdict
      * showing the exact kernel/OS kill reason, memory footprint at death, and 12-hour timestamp.
      */
     internal fun formatApplicationExitSummary(
@@ -276,10 +284,22 @@ object DiagnosticsLogger {
                 "Stopped because a system dependency process died"
             EXIT_REASON_EXIT_SELF ->
                 "Process exited normally (status=$status)"
-            EXIT_REASON_OTHER ->
-                "Killed by Android / OEM background manager (REASON_OTHER)"
-            else ->
-                "OS Exit Reason #$reason (status=$status)"
+            EXIT_REASON_ANOMALY ->
+                "Terminated by Android OS resource anomaly monitor (REASON_ANOMALY)"
+            EXIT_REASON_OTHER -> {
+                if (description?.contains("memorylimiter", ignoreCase = true) == true) {
+                    "Killed by Android 17 Memory Limiter (AnonSwap / device RAM limit exceeded)"
+                } else {
+                    "Killed by Android / OEM background manager (REASON_OTHER)"
+                }
+            }
+            else -> {
+                if (description?.contains("memorylimiter", ignoreCase = true) == true) {
+                    "Killed by Android 17 Memory Limiter (AnonSwap / device RAM limit exceeded)"
+                } else {
+                    "OS Exit Reason #$reason (status=$status)"
+                }
+            }
         }
         val memParts = mutableListOf<String>()
         if (pssKb > 0L) memParts.add("PSS ${pssKb / 1024L} MB")
@@ -301,9 +321,11 @@ object DiagnosticsLogger {
     ): String {
         val descLow = description?.lowercase(Locale.US).orEmpty()
         return when {
+            descLow.contains("memorylimiter") -> "Android 17 RAM Limit"
             reason == EXIT_REASON_LOW_MEMORY || descLow.contains("lmk") -> "Low RAM (LMKD)"
             reason == EXIT_REASON_SIGNALED && status == 9 -> "OS SIGKILL / RAM"
             reason == EXIT_REASON_EXCESSIVE_RESOURCE_USAGE || descLow.contains("therm") -> "Thermal / CPU Limit"
+            reason == EXIT_REASON_ANOMALY -> "OS Resource Limit"
             reason == EXIT_REASON_CRASH_NATIVE -> "GPU / Native Crash"
             reason == EXIT_REASON_ANR -> "App Timeout (ANR)"
             reason == EXIT_REASON_CRASH -> "App Crash"
@@ -367,11 +389,12 @@ object DiagnosticsLogger {
 
     /**
      * Parses sysfs thermal_zone temp readings reported in millidegrees (42500 -> 42.5°C),
-     * decidegrees (425 -> 42.5°C), or whole degrees (42 -> 42.0°C). Returns -1f if out of range.
+     * decidegrees (425 -> 42.5°C, up to 1150 -> 115.0°C), or whole degrees (42 -> 42.0°C).
+     * Returns -1f if out of range.
      */
     internal fun parseThermalZoneTempC(rawValue: Long): Float {
         val degC = when {
-            rawValue > 1000L -> rawValue / 1000.0f
+            rawValue >= 10_000L -> rawValue / 1000.0f
             rawValue in 200L..1150L -> rawValue / 10.0f
             else -> rawValue.toFloat()
         }
@@ -568,7 +591,7 @@ object DiagnosticsLogger {
     // === 60-SECOND SINGLE-SLOT STORAGE AUTO-CHECKPOINT (SURVIVES SUDDEN OS MEMORY/THERMAL KILLS) ===
 
     @Synchronized
-    fun saveLiveCheckpoint(context: Context, skipHealthResample: Boolean = false) {
+    fun saveLiveCheckpoint(context: Context, skipHealthResample: Boolean = true) {
         if (sessionStartMs <= 0L || isSessionFinalized) return
         try {
             persistSavedClips(context)
@@ -679,9 +702,13 @@ object DiagnosticsLogger {
         val temp = liveHealth.batteryTempC
         startTempC = temp
         peakTempC = temp
-        peakSocTempC = readOptionalSocTempC()
+        peakSocTempC = readOptionalSocTempC(force = true)
         worstThermalState = liveHealth.thermalStatus
-        lastThermalHeadroom = if (liveHealth.thermalHeadroomRatio.isNaN()) -1f else liveHealth.thermalHeadroomRatio
+        lastThermalHeadroom = if (liveHealth.thermalHeadroomRatio.isNaN() || liveHealth.thermalHeadroomRatio <= 0f) {
+            -1f
+        } else {
+            liveHealth.thermalHeadroomRatio
+        }
         lastBatteryPercent = readBatteryPercentage(context)
         startPowerSourceLabel = liveHealth.powerSourceLabel
         lastPowerSourceLabel = liveHealth.powerSourceLabel
@@ -770,7 +797,7 @@ object DiagnosticsLogger {
         val s = health.thermalStatus
         if (t > peakTempC) peakTempC = t
         if (startTempC <= 0f && t > 0f) startTempC = t
-        val socT = readOptionalSocTempC()
+        val socT = readOptionalSocTempC(force = false)
         if (socT > peakSocTempC) peakSocTempC = socT
         if (s > worstThermalState) worstThermalState = s
         if (!health.thermalHeadroomRatio.isNaN() && health.thermalHeadroomRatio > 0f) {
@@ -851,22 +878,43 @@ object DiagnosticsLogger {
     }
 
     /**
-     * Reads peak temperature across verified CPU/SoC/GPU thermal zones only (checking each zone's `type`
-     * file first). Per-zone error handling prevents a single unreadable sysfs node from aborting the scan.
-     * Supports millidegrees, decidegrees, and whole degrees. Returns -1f if SELinux blocks /sys/class/thermal.
+     * Reads peak temperature across verified CPU/SoC/GPU thermal zones only (probed once per process
+     * to avoid repeated SELinux-blocked stat() syscalls on Main Thread, and rate-limited to every 10s
+     * when readable). Returns -1f if SELinux blocks /sys/class/thermal.
      */
-    private fun readOptionalSocTempC(): Float {
-        var maxSocTemp = -1f
-        for (idx in 0..25) {
-            try {
-                val typeFile = File("/sys/class/thermal/thermal_zone$idx/type")
-                if (!typeFile.canRead()) continue
-                val zoneType = typeFile.readText().trim()
-                if (!isVerifiedSocThermalZoneType(zoneType)) continue
+    private fun readOptionalSocTempC(force: Boolean = false): Float {
+        if (!socThermalZonesProbed) {
+            val verified = ArrayList<Int>(6)
+            for (idx in 0..25) {
+                try {
+                    val typeFile = File("/sys/class/thermal/thermal_zone$idx/type")
+                    if (!typeFile.canRead()) continue
+                    val zoneType = typeFile.readText().trim()
+                    if (!isVerifiedSocThermalZoneType(zoneType)) continue
+                    val tempFile = File("/sys/class/thermal/thermal_zone$idx/temp")
+                    if (!tempFile.canRead()) continue
+                    verified.add(idx)
+                } catch (_: Throwable) {
+                    continue
+                }
+            }
+            cachedSocThermalZones = verified.toIntArray()
+            socThermalZonesProbed = true
+        }
 
-                val tempFile = File("/sys/class/thermal/thermal_zone$idx/temp")
-                if (!tempFile.canRead()) continue
-                val raw = tempFile.readText().trim().toLongOrNull() ?: continue
+        val zones = cachedSocThermalZones
+        if (zones.isEmpty()) return -1f
+
+        val nowMs = SystemClock.elapsedRealtime()
+        if (!force && lastSocTempPollRealtimeMs > 0L && nowMs - lastSocTempPollRealtimeMs < 10_000L) {
+            return lastSocTempValueC
+        }
+        lastSocTempPollRealtimeMs = nowMs
+
+        var maxSocTemp = -1f
+        for (idx in zones) {
+            try {
+                val raw = File("/sys/class/thermal/thermal_zone$idx/temp").readText().trim().toLongOrNull() ?: continue
                 val degC = parseThermalZoneTempC(raw)
                 if (degC > maxSocTemp) {
                     maxSocTemp = degC
@@ -875,6 +923,7 @@ object DiagnosticsLogger {
                 continue
             }
         }
+        lastSocTempValueC = maxSocTemp
         return maxSocTemp
     }
 
@@ -1001,7 +1050,7 @@ object DiagnosticsLogger {
         if (isLiveCheckpoint) {
             sb.appendLine("Checkpoint Status: LIVE / INCOMPLETE (Auto-saved at ${formatWallClockNow()} — survives sudden OS memory/thermal kills)")
         }
-        sb.appendLine("Engine Architecture: SolApex™ HyperStream (Video: SolClarity™ Ultra 2.0 | Audio: SolLuxe™ 3.0 Pure | Broadcast: SolRelay Omega | Silicon: SolCodec)")
+        sb.appendLine("Engine Architecture: SolApex™ HyperStream (Video: SolClarity™ Ultra 2.1 | Audio: SolLuxe™ 3.0 Pure | Broadcast: SolRelay Omega | Silicon: SolCodec)")
         sb.appendLine("Privacy Guarantee: Stream keys, notifications, and voice audio are NEVER included.")
         sb.appendLine(
             "Device: ${scan.friendlyHardwareLine()} | RAM: ${scan.totalRamGb}GB | Display: ${scan.maxDisplayHz}Hz | GL: ${scan.maxGlEsVersion}"
