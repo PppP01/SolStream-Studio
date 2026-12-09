@@ -23,20 +23,23 @@ import kotlin.math.pow
 import kotlin.math.sqrt
 
 /**
- * Self-contained OpenGL ES 3.0 (Fast-FP16 + highp Color Math) & ES 2.0 SolClarity™ Ultra 2.0 shader bank.
+ * Self-contained OpenGL ES 3.0 (Fast-FP16 + highp Color Math) & ES 2.0 SolClarity™ Ultra 2.1 shader bank.
  *
  * Zero-LUT, 0-byte VRAM single-pass broadcast pipeline (HEVC, H.264 & AV1 • 360p–4K • 16:9 & 9:16 • SDR & 10-Bit HDR10):
  * 1. Scale-Aware Spatial Clarity Engine (-80% vertex varying traffic vs v1.6.4):
- *    - Downscaling (scaleRatio < 0.95): 5-Tap Adaptive Crisp-RGSS (distinct BICUBIC & LANCZOS modes)
+ *    - Downscaling (scaleRatio < 0.95): 5-Tap Adaptive Crisp-RGSS (upgraded BICUBIC 0.16..0.38 & LANCZOS 0.22..0.48)
  *      delivers razor HUD/edge clarity even with Luma-CAS OFF while suppressing 1px grass/fence shimmer.
  *    - Upscaling (scaleRatio >= 0.95): Precomputed uTexSize clamped 5-tap TMU Bicubic or Lanczos.
  *    - Blur passes: Single-pass 5-Tap Rotated Kawase Blur (-44.4% blur reads, 0 B extra VRAM).
- * 2. Phase-Locked Luminance-Only AMD FidelityFX CAS (Luma-CAS, Y-only, full ±1.0 texel cardinal taps)
- *    + Zero-Extra-Tap Adaptive Dark-Corner Boost (reuses spatial neighbor taps when Luma-CAS is OFF).
- * 3. Highp Broadcast Grades with Subtractive Film Color Density & OLED Black Toe Anchor (0.10+ never darkens):
+ * 2. Phase-Locked Luminance-Only AMD FidelityFX CAS (Luma-CAS, Y-only, full ±1.0 texel cardinal taps),
+ *    2.2px Local 3D Clarity (medium-scale luminance relief inside Sol Cinema / RRR Blockbuster with noise dead-zone,
+ *    HUD halo guard & automatic Bilinear/Cool-Mode bypass), and Zero-Extra-Tap Adaptive Dark-Corner Boost.
+ * 3. Highp Broadcast Grades with v1.6.2-DNA HDR-ACES Dynamic Range Compression (+23%..+27% indoor shadow lift,
+ *    highlight headroom at 0.709 / 0.811, exact 1.000 white, 70% luma / 30% per-channel blend for zero yellow-to-pink shift),
+ *    Subtractive Film Color Density & OLED Black Toe Anchor:
  *    OFF | SOL_CINEMA | BLOCKBUSTER (RRR Gold & Teal, ΔLuma == 0.000 shadows) | ESPORTS (Dark-Corner Clarity).
- * 4. Grade-Aware AMOLED Vivid 2.0 with True Warm Skin-Only Guard (protects skin without dulling Red or Gold/Yellow)
- *    and automatic duplicate-S-curve damping when stacked with any Cinema Grade.
+ * 4. Unchoked Grade-Aware AMOLED Vivid 2.0 with True Warm Skin-Only Guard (protects skin without dulling Red or Gold/Yellow)
+ *    and smooth highlight roll-off above 0.86 luma.
  * 5. 5-Step BT.709 Luminance-Balanced Kelvin White Balance (ICY 7500K .. WARM 4800K).
  * 6. Full-Stack ITU-R BT.2087 (BT.709 -> BT.2020) + ARIB STD-B67 / BT.2100 HLG OETF for BOTH gameplay (OES)
  *    AND premultiplied-alpha UI overlays (RGBA_FS scaled to exact ITU-R BT.2408 203-nit / 75% HLG reference white).
@@ -115,7 +118,7 @@ internal object GlShaderBank {
     /**
      * Resolves the optimal single-pass spatial mode based on user scaler choice, exact visible
      * output-to-input pixel ratio, and CFR-Safe Cool Mode state:
-     * - Cool Mode / Blur / BILINEAR -> 1-tap BILINEAR (consistent across ALL frames, zero flicker).
+     * - Cool Mode / Blur / BILINEAR -> 1-tap BILINEAR (consistent across ALL frames, zero flicker, bypasses 2.2px Clarity).
      * - Downscale (scaleRatio < 0.95) -> 5-Tap Adaptive Crisp-RGSS (keeps BICUBIC & LANCZOS distinct).
      * - Upscale (scaleRatio >= 0.95) -> Clamped 5-Tap TMU BICUBIC or LANCZOS.
      */
@@ -145,6 +148,38 @@ internal object GlShaderBank {
 
     private fun mix(a: Float, b: Float, t: Float): Float = a + (b - a) * t
 
+    /**
+     * Exact 1:1 CPU mirror of v1.6.6 HDR-ACES tone curve:
+     * - Deep OLED black toe (0.05 -> 0.039)
+     * - v1.6.2-DNA indoor shadow & midtone lift (0.15 -> 0.185, 0.20 -> 0.254, 0.30 -> 0.375, 0.50 -> 0.563)
+     * - True HDR highlight headroom (0.70 -> 0.709, 0.85 -> 0.811)
+     * - Strictly monotonic pure white recovery (1.00 -> 1.000)
+     */
+    fun applyHdrAcesCurveCpu(xIn: Float): Float {
+        val x = xIn.coerceIn(0.0f, 1.0f)
+        val aces = ((x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f)).coerceIn(0.0f, 1.0f)
+        val blended = mix(x, aces, 0.54f)
+        val toe = 0.008f * smoothstep(0.005f, 0.045f, x) * (1.0f - smoothstep(0.055f, 0.130f, x))
+        val wRamp = smoothstep(0.78f, 1.00f, x)
+        val whiteRec = 0.10595f * wRamp * wRamp
+        return (blended - toe + whiteRec).coerceIn(0.0f, 1.0f)
+    }
+
+    /**
+     * Exact 1:1 CPU mirror of 2.2px Local 3D Clarity (medium-scale luminance relief):
+     * - 0.000 on flat walls (|diff| <= 0.015) and dark shadow noise (centerL <= 0.06)
+     * - 0.000 on sharp 1px white HUD text & crosshairs (|diff| >= 0.45)
+     * - Gentle ±0.045 max 3D pop on medium-scale gun barrels, walls & player outlines
+     */
+    fun computeLocalClarityDeltaCpu(centerL: Float, avgL: Float): Float {
+        val diff = centerL - avgL
+        val absDiff = abs(diff)
+        val noiseGate = smoothstep(0.015f, 0.055f, absDiff)
+        val shadowGate = smoothstep(0.06f, 0.18f, centerL)
+        val hudGuard = 1.0f - smoothstep(0.22f, 0.45f, absDiff)
+        return (0.22f * diff * noiseGate * shadowGate * hudGuard).coerceIn(-0.045f, 0.045f)
+    }
+
     fun computeCrispRgssLumaCpu(
         cL: Float,
         t1L: Float,
@@ -158,7 +193,7 @@ internal object GlShaderBank {
         val r = scaleRatio.coerceIn(0.35f, 1.0f)
         val tRatio = smoothstep(0.45f, 0.95f, r)
         val rgssL = 0.25f * (t1L + t2L + t3L + t4L)
-        val wNegBase = if (isLanczos) mix(0.18f, 0.40f, tRatio) else mix(0.14f, 0.30f, tRatio)
+        val wNegBase = if (isLanczos) mix(0.22f, 0.48f, tRatio) else mix(0.16f, 0.38f, tRatio)
         val wNeg = wNegBase * (1.0f - 0.35f * sharpenStrength.coerceIn(0.0f, 1.0f))
 
         val mn4 = min(min(t1L, t2L), min(t3L, t4L))
@@ -206,16 +241,21 @@ internal object GlShaderBank {
         val luma = 0.2126f * r0 + 0.7152f * g0 + 0.0722f * b0
 
         if (mode < 1.5f) {
-            // SOL_CINEMA: OLED black toe anchor (0.00..0.098), readable indoor shadows (0.10+),
-            // luminous midtone-highlight S-pop, subtractive Film Color Density & silky roll-off.
-            val ba = 0.013f * smoothstep(0.005f, 0.042f, luma) * (1.0f - smoothstep(0.048f, 0.098f, luma))
-            val shLift = 0.022f * smoothstep(0.10f, 0.24f, luma) * (1.0f - smoothstep(0.28f, 0.52f, luma))
-            val midPop = 0.052f * smoothstep(0.24f, 0.68f, luma) * (1.0f - smoothstep(0.76f, 1.00f, luma))
-            val targetL = (luma - ba + shLift + midPop).coerceIn(0.0f, 1.0f)
-            val ratio = if (luma > 0.0005f) (targetL / luma).coerceIn(0.55f, 1.22f) else 1.0f
-            var lr = (r0 * ratio).coerceIn(0.0f, 1.0f)
-            var lg = (g0 * ratio).coerceIn(0.0f, 1.0f)
-            var lb = (b0 * ratio).coerceIn(0.0f, 1.0f)
+            // SOL_CINEMA (v1.6.2-DNA HDR-ACES): 70% luma-preserving + 30% per-channel blend
+            // keeps 3D color separation with zero yellow-to-pink shift, exact 1.000 white,
+            // +23%..+27% indoor shadow clarity, highlight headroom (0.709 / 0.811) & Film Color Density.
+            val targetL = applyHdrAcesCurveCpu(luma)
+            val ratio = if (luma > 0.0005f) (targetL / luma).coerceIn(0.55f, 1.35f) else 1.0f
+            val lumaR = (r0 * ratio).coerceIn(0.0f, 1.0f)
+            val lumaG = (g0 * ratio).coerceIn(0.0f, 1.0f)
+            val lumaB = (b0 * ratio).coerceIn(0.0f, 1.0f)
+            val perR = applyHdrAcesCurveCpu(r0)
+            val perG = applyHdrAcesCurveCpu(g0)
+            val perB = applyHdrAcesCurveCpu(b0)
+
+            var lr = mix(lumaR, perR, 0.30f).coerceIn(0.0f, 1.0f)
+            var lg = mix(lumaG, perG, 0.30f).coerceIn(0.0f, 1.0f)
+            var lb = mix(lumaB, perB, 0.30f).coerceIn(0.0f, 1.0f)
             var outL = 0.2126f * lr + 0.7152f * lg + 0.0722f * lb
             val curSat = max(lr, max(lg, lb)) - min(lr, min(lg, lb))
             val density = 1.0f - 0.05f * curSat * smoothstep(0.18f, 0.72f, outL)
@@ -223,7 +263,7 @@ internal object GlShaderBank {
             lg *= density
             lb *= density
             outL *= density
-            val sat = 1.0f + 0.12f * (1.0f - 0.30f * smoothstep(0.80f, 1.00f, outL))
+            val sat = 1.0f + 0.12f * (1.0f - 0.30f * smoothstep(0.82f, 1.00f, outL))
             return floatArrayOf(
                 (outL + (lr - outL) * sat).coerceIn(0.0f, 1.0f),
                 (outL + (lg - outL) * sat).coerceIn(0.0f, 1.0f),
@@ -232,18 +272,24 @@ internal object GlShaderBank {
         }
 
         if (mode < 2.5f) {
-            // RRR BLOCKBUSTER: IMAX black anchor + zero-luma-loss sapphire-teal shadows +
-            // radiant golden highlights + subtractive Film Color Density.
+            // RRR BLOCKBUSTER (v1.6.2-DNA HDR-ACES + IMAX black anchor + zero-luma-loss sapphire-teal shadows +
+            // radiant golden highlights + subtractive Film Color Density).
             if (r0 <= 0.0001f && g0 <= 0.0001f && b0 <= 0.0001f) return floatArrayOf(0f, 0f, 0f)
             if (r0 >= 0.9999f && g0 >= 0.9999f && b0 >= 0.9999f) return floatArrayOf(1f, 1f, 1f)
 
-            val ba = 0.015f * smoothstep(0.005f, 0.042f, luma) * (1.0f - smoothstep(0.048f, 0.096f, luma))
-            val hiLift = 0.042f * smoothstep(0.22f, 0.68f, luma) * (1.0f - smoothstep(0.76f, 1.00f, luma))
-            val targetL = (luma - ba + hiLift).coerceIn(0.0f, 1.0f)
-            val ratio = if (luma > 0.0005f) (targetL / luma).coerceIn(0.55f, 1.18f) else 1.0f
-            var r = (r0 * ratio).coerceIn(0.0f, 1.0f)
-            var g = (g0 * ratio).coerceIn(0.0f, 1.0f)
-            var b = (b0 * ratio).coerceIn(0.0f, 1.0f)
+            val imaxToe = 0.004f * smoothstep(0.005f, 0.042f, luma) * (1.0f - smoothstep(0.048f, 0.096f, luma))
+            val targetL = (applyHdrAcesCurveCpu(luma) - imaxToe).coerceIn(0.0f, 1.0f)
+            val ratio = if (luma > 0.0005f) (targetL / luma).coerceIn(0.55f, 1.35f) else 1.0f
+            val lumaR = (r0 * ratio).coerceIn(0.0f, 1.0f)
+            val lumaG = (g0 * ratio).coerceIn(0.0f, 1.0f)
+            val lumaB = (b0 * ratio).coerceIn(0.0f, 1.0f)
+            val perR = applyHdrAcesCurveCpu(r0)
+            val perG = applyHdrAcesCurveCpu(g0)
+            val perB = applyHdrAcesCurveCpu(b0)
+
+            var r = mix(lumaR, perR, 0.30f).coerceIn(0.0f, 1.0f)
+            var g = mix(lumaG, perG, 0.30f).coerceIn(0.0f, 1.0f)
+            var b = mix(lumaB, perB, 0.30f).coerceIn(0.0f, 1.0f)
 
             val curL = 0.2126f * r + 0.7152f * g + 0.0722f * b
             // Zero-luma-loss sapphire-teal shadow split (0.2126*(-0.032) + 0.7152*(0.004) + 0.0722*(0.055) ≈ 0.0000)
@@ -269,7 +315,7 @@ internal object GlShaderBank {
             g *= density
             b *= density
             outL *= density
-            val sat = 1.0f + 0.22f * (1.0f - 0.35f * smoothstep(0.82f, 1.00f, outL))
+            val sat = 1.0f + 0.22f * (1.0f - 0.35f * smoothstep(0.84f, 1.00f, outL))
             return floatArrayOf(
                 (outL + (r - outL) * sat).coerceIn(0.0f, 1.0f),
                 (outL + (g - outL) * sat).coerceIn(0.0f, 1.0f),
@@ -296,16 +342,19 @@ internal object GlShaderBank {
     }
 
     /**
-     * Grade-Aware AMOLED Vivid 2.0:
+     * Unchoked Grade-Aware AMOLED Vivid 2.0 (v1.6.6):
      * - Standalone (hasCinemaGrade == false): Full flagship Samsung OLED black toe + highlight pop + vivid chroma.
-     * - Stacked (hasCinemaGrade == true): Skips duplicate tone S-curve (prevents bright-map blowout & double
-     *   black-crush) and applies damped ~60% OLED chroma pop with highlight headroom roll-off.
+     * - Stacked on Sol Cinema / Esports (hasCinemaGrade == true): Skips duplicate tone S-curve and unlocks rich
+     *   +20%..+34% perceptual OLED vibrance with smooth highlight roll-off only above 0.86 luma.
+     * - Stacked on RRR Blockbuster (isBlockbuster == true): Scales stacked boost by 0.75x (+15%..+25%) so
+     *   RRR's native 1.22x saturation stays lush without neon clipping.
      */
     fun applyAmoledVivid2Cpu(
         rIn: Float,
         gIn: Float,
         bIn: Float,
-        hasCinemaGrade: Boolean = false
+        hasCinemaGrade: Boolean = false,
+        isBlockbuster: Boolean = false
     ): FloatArray {
         val r0 = rIn.coerceIn(0.0f, 1.0f)
         val g0 = gIn.coerceIn(0.0f, 1.0f)
@@ -333,10 +382,12 @@ internal object GlShaderBank {
         val curSat = max(tr, max(tg, tb)) - min(tr, min(tg, tb))
         val isSkin = computeSkinMaskCpu(tr, tg, tb)
         val skinGuard = 1.0f - (if (hasCinemaGrade) 0.35f else 0.30f) * isSkin
+        val hiRoll = 1.0f - 0.30f * smoothstep(0.86f, 1.00f, tonedL)
+        val gradeScale = if (hasCinemaGrade && isBlockbuster) 0.75f else 1.0f
         val satBoost = if (hasCinemaGrade) {
-            1.0f + (0.13f + 0.11f * (1.0f - curSat)) * skinGuard * (1.0f - 0.55f * smoothstep(0.68f, 0.96f, tonedL))
+            1.0f + (0.20f + 0.14f * (1.0f - curSat)) * gradeScale * skinGuard * hiRoll
         } else {
-            1.0f + (0.24f + 0.20f * (1.0f - curSat)) * skinGuard * (1.0f - 0.35f * smoothstep(0.84f, 1.00f, tonedL))
+            1.0f + (0.24f + 0.18f * (1.0f - curSat)) * skinGuard * hiRoll
         }
         return floatArrayOf(
             (tonedL + (tr - tonedL) * satBoost).coerceIn(0.0f, 1.0f),
@@ -478,34 +529,52 @@ internal object GlShaderBank {
             );
         }
 
+        highp float applyHdrAcesCurveHighp(highp float xIn) {
+            highp float x = clamp(xIn, 0.0, 1.0);
+            highp float aces = clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+            highp float blended = mix(x, aces, 0.54);
+            highp float toe = 0.008 * smoothstep(0.005, 0.045, x) * (1.0 - smoothstep(0.055, 0.130, x));
+            highp float wRamp = smoothstep(0.78, 1.00, x);
+            return clamp(blended - toe + 0.10595 * wRamp * wRamp, 0.0, 1.0);
+        }
+
         highp vec3 applyCinemaGradeHighp(highp vec3 col, mediump float mode) {
             highp vec3 kLuma = vec3(0.2126, 0.7152, 0.0722);
             highp float luma = dot(col, kLuma);
 
             if (mode < 1.5) {
-                // SOL_CINEMA: OLED black anchor + readable indoor shadows + luminous S-pop + Film Color Density
-                highp float ba = 0.013 * smoothstep(0.005, 0.042, luma) * (1.0 - smoothstep(0.048, 0.098, luma));
-                highp float shLift = 0.022 * smoothstep(0.10, 0.24, luma) * (1.0 - smoothstep(0.28, 0.52, luma));
-                highp float midPop = 0.052 * smoothstep(0.24, 0.68, luma) * (1.0 - smoothstep(0.76, 1.00, luma));
-                highp float targetL = clamp(luma - ba + shLift + midPop, 0.0, 1.0);
-                highp float ratio = (luma > 0.0005) ? clamp(targetL / luma, 0.55, 1.22) : 1.0;
-                highp vec3 lifted = clamp(col * ratio, 0.0, 1.0);
+                // SOL_CINEMA (v1.6.2-DNA HDR-ACES): 70% luma + 30% per-channel blend, exact 1.000 white,
+                // +23%..+27% indoor shadow clarity, highlight headroom (0.709 / 0.811) & Film Color Density.
+                highp float targetL = applyHdrAcesCurveHighp(luma);
+                highp float ratio = (luma > 0.0005) ? clamp(targetL / luma, 0.55, 1.35) : 1.0;
+                highp vec3 lumaCol = clamp(col * ratio, 0.0, 1.0);
+                highp vec3 perChCol = vec3(
+                    applyHdrAcesCurveHighp(col.r),
+                    applyHdrAcesCurveHighp(col.g),
+                    applyHdrAcesCurveHighp(col.b)
+                );
+                highp vec3 lifted = clamp(mix(lumaCol, perChCol, 0.30), 0.0, 1.0);
                 highp float outL = dot(lifted, kLuma);
                 highp float curSat = max(lifted.r, max(lifted.g, lifted.b)) - min(lifted.r, min(lifted.g, lifted.b));
                 highp float density = 1.0 - 0.05 * curSat * smoothstep(0.18, 0.72, outL);
                 lifted *= density;
                 outL *= density;
-                highp float sat = 1.0 + 0.12 * (1.0 - 0.30 * smoothstep(0.80, 1.00, outL));
+                highp float sat = 1.0 + 0.12 * (1.0 - 0.30 * smoothstep(0.82, 1.00, outL));
                 return clamp(vec3(outL) + (lifted - vec3(outL)) * sat, 0.0, 1.0);
             }
 
             if (mode < 2.5) {
-                // RRR BLOCKBUSTER: IMAX black anchor + zero-luma-loss sapphire-teal shadows + golden highlights
-                highp float ba = 0.015 * smoothstep(0.005, 0.042, luma) * (1.0 - smoothstep(0.048, 0.096, luma));
-                highp float hiLift = 0.042 * smoothstep(0.22, 0.68, luma) * (1.0 - smoothstep(0.76, 1.00, luma));
-                highp float targetL = clamp(luma - ba + hiLift, 0.0, 1.0);
-                highp float ratio = (luma > 0.0005) ? clamp(targetL / luma, 0.55, 1.18) : 1.0;
-                highp vec3 c = clamp(col * ratio, 0.0, 1.0);
+                // RRR BLOCKBUSTER: v1.6.2-DNA HDR-ACES + IMAX black anchor + zero-luma-loss sapphire-teal shadows + golden highlights
+                highp float imaxToe = 0.004 * smoothstep(0.005, 0.042, luma) * (1.0 - smoothstep(0.048, 0.096, luma));
+                highp float targetL = clamp(applyHdrAcesCurveHighp(luma) - imaxToe, 0.0, 1.0);
+                highp float ratio = (luma > 0.0005) ? clamp(targetL / luma, 0.55, 1.35) : 1.0;
+                highp vec3 lumaCol = clamp(col * ratio, 0.0, 1.0);
+                highp vec3 perChCol = vec3(
+                    applyHdrAcesCurveHighp(col.r),
+                    applyHdrAcesCurveHighp(col.g),
+                    applyHdrAcesCurveHighp(col.b)
+                );
+                highp vec3 c = clamp(mix(lumaCol, perChCol, 0.30), 0.0, 1.0);
                 highp float curL = dot(c, kLuma);
 
                 highp float shadowW = smoothstep(0.04, 0.14, curL) * (1.0 - smoothstep(0.16, 0.48, curL));
@@ -520,7 +589,7 @@ internal object GlShaderBank {
                 highp float density = 1.0 - 0.06 * curSat * smoothstep(0.18, 0.72, outL);
                 c *= density;
                 outL *= density;
-                highp float sat = 1.0 + 0.22 * (1.0 - 0.35 * smoothstep(0.82, 1.00, outL));
+                highp float sat = 1.0 + 0.22 * (1.0 - 0.35 * smoothstep(0.84, 1.00, outL));
                 return clamp(vec3(outL) + (c - vec3(outL)) * sat, 0.0, 1.0);
             }
 
@@ -544,6 +613,8 @@ internal object GlShaderBank {
         ) {
             highp vec3 col = baseCol;
             highp vec3 kLuma = vec3(0.2126, 0.7152, 0.0722);
+            highp vec3 darkAvg = spatialNeighborAvg;
+            mediump float hasDarkAvg = hasSpatialAvg;
 
             if (uSharpen > 0.01) {
                 // Full ±1.0 texel cardinal neighbors for crisp macro-edge Luma-CAS (zero color fringing)
@@ -568,18 +639,37 @@ internal object GlShaderBank {
                 highp float rcpW = 1.0 / max(1.0 + 4.0 * wLobe, 0.25);
                 highp float sharpL = clamp((cL + wLobe * (nL + sL + eL + wL)) * rcpW, 0.0, 1.0);
                 col = clamp(col + vec3(sharpL - cL), 0.0, 1.0);
+                darkAvg = 0.25 * (n + s + e + w);
+                hasDarkAvg = 1.0;
+            }
 
-                if (uShadowBoost > 0.5) {
-                    highp vec3 avg = 0.25 * (n + s + e + w);
-                    highp float ambLuma = dot(0.5 * (col + avg), kLuma);
-                    highp float darkMask = 1.0 - smoothstep(0.08, 0.44, ambLuma);
-                    col = clamp(col + (0.24 * darkMask) * col * (1.0 - col) * (1.0 - col), 0.0, 1.0);
-                }
-            } else if (uShadowBoost > 0.5) {
-                // Zero-extra-tap reuse when Crisp-RGSS/Bicubic/Lanczos ran; clean 4-tap fetch on BILINEAR
+            // 2.2px Local 3D Clarity (runs pre-grade inside Sol Cinema & RRR Blockbuster so flat walls stay exact 0.000;
+            // auto-bypassed on Bilinear / Lite tier / CFR-Safe Cool Mode; reuses its 4 taps for Adaptive Dark-Corner Boost).
+            if (uGradeMode > 0.5 && uGradeMode < 2.5 && uSpatialMode > 0.5) {
+                highp vec2 cStep = uTexelStep * 2.2;
+                highp vec3 c1 = TEX_FETCH(sTexture, sampleUv + cStep).rgb;
+                highp vec3 c2 = TEX_FETCH(sTexture, sampleUv - cStep).rgb;
+                highp vec3 c3 = TEX_FETCH(sTexture, sampleUv + vec2(cStep.x, -cStep.y)).rgb;
+                highp vec3 c4 = TEX_FETCH(sTexture, sampleUv + vec2(-cStep.x, cStep.y)).rgb;
+                highp vec3 clarityAvg = 0.25 * (c1 + c2 + c3 + c4);
+                highp float centerL = dot(col, kLuma);
+                highp float avgL = dot(clarityAvg, kLuma);
+                highp float diff = centerL - avgL;
+                highp float absDiff = abs(diff);
+                highp float noiseGate = smoothstep(0.015, 0.055, absDiff);
+                highp float shadowGate = smoothstep(0.06, 0.18, centerL);
+                highp float hudGuard = 1.0 - smoothstep(0.22, 0.45, absDiff);
+                highp float dL = clamp(0.22 * diff * noiseGate * shadowGate * hudGuard, -0.045, 0.045);
+                col = clamp(col + vec3(dL), 0.0, 1.0);
+                darkAvg = clarityAvg;
+                hasDarkAvg = 1.0;
+            }
+
+            if (uShadowBoost > 0.5) {
+                // Zero-extra-tap reuse when Luma-CAS, 2.2px Clarity, or Crisp-RGSS/Bicubic/Lanczos ran; clean 4-tap on BILINEAR
                 highp vec3 avg;
-                if (hasSpatialAvg > 0.5) {
-                    avg = spatialNeighborAvg;
+                if (hasDarkAvg > 0.5) {
+                    avg = darkAvg;
                 } else {
                     highp vec3 n = TEX_FETCH(sTexture, sampleUv + vec2(0.0, uTexelStep.y)).rgb;
                     highp vec3 s = TEX_FETCH(sTexture, sampleUv - vec2(0.0, uTexelStep.y)).rgb;
@@ -597,7 +687,7 @@ internal object GlShaderBank {
             }
 
             if (uVivid > 0.5) {
-                // Grade-Aware AMOLED Vivid 2.0 + True Warm Skin-Only Guard (Red & Gold stay at 1.00!)
+                // Unchoked Grade-Aware AMOLED Vivid 2.0 + True Warm Skin-Only Guard (Red & Gold stay at 1.00!)
                 highp vec3 toned;
                 if (uGradeMode < 0.5) {
                     highp float vLuma = dot(col, kLuma);
@@ -619,9 +709,11 @@ internal object GlShaderBank {
                     (1.0 - smoothstep(0.32, 0.55, rgDiff)) *
                     (1.0 - smoothstep(0.24, 0.42, gbDiff));
                 highp float skinGuard = 1.0 - ((uGradeMode > 0.5) ? 0.35 : 0.30) * isSkin;
+                highp float hiRoll = 1.0 - 0.30 * smoothstep(0.86, 1.00, tonedL);
+                highp float gradeScale = (uGradeMode > 1.5 && uGradeMode < 2.5) ? 0.75 : 1.0;
                 highp float satBoost = (uGradeMode > 0.5)
-                    ? (1.0 + (0.13 + 0.11 * (1.0 - curSat)) * skinGuard * (1.0 - 0.55 * smoothstep(0.68, 0.96, tonedL)))
-                    : (1.0 + (0.24 + 0.20 * (1.0 - curSat)) * skinGuard * (1.0 - 0.35 * smoothstep(0.84, 1.00, tonedL)));
+                    ? (1.0 + (0.20 + 0.14 * (1.0 - curSat)) * gradeScale * skinGuard * hiRoll)
+                    : (1.0 + (0.24 + 0.18 * (1.0 - curSat)) * skinGuard * hiRoll);
                 col = clamp(vec3(tonedL) + (toned - vec3(tonedL)) * satBoost, 0.0, 1.0);
             }
 
@@ -685,7 +777,7 @@ internal object GlShaderBank {
                 highp float rgssL = 0.25 * (t1L + t2L + t3L + t4L);
                 highp float baseL = dot(baseCol, kLuma);
 
-                highp float wNegBase = (uSpatialMode < 1.5) ? mix(0.14, 0.30, tRatio) : mix(0.18, 0.40, tRatio);
+                highp float wNegBase = (uSpatialMode < 1.5) ? mix(0.16, 0.38, tRatio) : mix(0.22, 0.48, tRatio);
                 highp float wNeg = wNegBase * (1.0 - 0.35 * clamp(uSharpen, 0.0, 1.0));
 
                 highp float mn4 = min(min(t1L, t2L), min(t3L, t4L));
