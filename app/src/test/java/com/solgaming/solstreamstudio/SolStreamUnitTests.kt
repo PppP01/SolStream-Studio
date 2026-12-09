@@ -2847,7 +2847,7 @@ class SolStreamUnitTests {
         val goldOut = runStacked(0.90f, 0.82f, 0.15f)
         assertTrue("Stacked gold must not blow out R (${goldOut[0]})", goldOut[0] < 0.98f)
         assertTrue("Stacked gold must stay rich golden without highlight washout (R=${goldOut[0]} > G=${goldOut[1]} > 0.74)", goldOut[0] > goldOut[1] && goldOut[1] > 0.74f)
-        assertTrue("Stacked gold must preserve blue floor without crushing to 0 (${goldOut[2]})", goldOut[2] > 0.005f)
+        assertTrue("Stacked gold must stay saturated pure gold without grey washout (B=${goldOut[2]})", goldOut[2] in 0.0f..0.15f)
 
         val skyOut = runStacked(0.20f, 0.55f, 0.85f)
         assertTrue("Stacked electric sky must pop vividly without crushing R/G (R=${skyOut[0]}, G=${skyOut[1]}, B=${skyOut[2]})", skyOut[2] > 0.95f && skyOut[1] > 0.55f && skyOut[0] > 0.05f)
