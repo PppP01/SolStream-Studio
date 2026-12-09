@@ -128,12 +128,14 @@ class SolStreamService : AccessibilityService() {
     private var appCpuSamplesSum: Long = 0L
     private var appCpuSamplesCount: Long = 0L
 
-    // Thermal stages: Stage 1 SolTempGuard™ (-15% QP-saturated) + Stage 2 CFR-Safe Cool Mode (-35% + 30 Hz capture)
+    // Thermal stages: Stage 1 SolTempGuard™ (-15% QP-saturated with 6s dwell & 45s hold) + Stage 2 CFR-Safe Cool Mode (-35% + 30 Hz capture)
     private var userManuallyOverrodeSharp = false
     private var manualCoolModeEnabled = false
     private var autoThermalCoolModeActive = false
     private var autoThermalNative30BitrateTrimActive = false
-    private var solTempGuardActive = false
+    private var solTempGuardState = SolTempGuardState()
+    private val solTempGuardActive: Boolean
+        get() = solTempGuardState.active
     private var severeThermalEnteredElapsedMs = 0L
     private var stickySevereOverrideUntilElapsedMs = 0L
 
@@ -629,7 +631,7 @@ class SolStreamService : AccessibilityService() {
         manualCoolModeEnabled = false
         autoThermalCoolModeActive = false
         autoThermalNative30BitrateTrimActive = false
-        solTempGuardActive = false
+        solTempGuardState = SolTempGuardState()
         severeThermalEnteredElapsedMs = 0L
         stickySevereOverrideUntilElapsedMs = 0L
         lastCheckpointSavedElapsedMs = SystemClock.elapsedRealtime()
@@ -902,7 +904,7 @@ class SolStreamService : AccessibilityService() {
             manualCoolModeEnabled = false
             autoThermalCoolModeActive = false
             autoThermalNative30BitrateTrimActive = false
-            solTempGuardActive = false
+            solTempGuardState = SolTempGuardState()
             micWasMutedBeforeSceneSwitch = false
             imeKeyboardVisible = false
             manualKeyboardBlurOverride = false
@@ -1898,7 +1900,7 @@ class SolStreamService : AccessibilityService() {
                 }
 
                 // 3-Stage Thermal Governor:
-                // Stage 1: SolTempGuard™ (MODERATE + headroom >= 0.88 + Avg QP in 1..15 -> -15% ceiling, zero ABR fight)
+                // Stage 1: SolTempGuard™ (MODERATE + headroom >= 0.88 + Avg QP in 1..15 for 6s -> -15% ceiling, 45s hold, sustained QP >= 22 exit)
                 // Stage 2: CFR-Safe Cool Mode (SEVERE -> locked 60 FPS CFR + 30 Hz capture + 1-tap BILINEAR + -35% ceiling)
                 // Stage 3: CRITICAL -> pause secondary companion first
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -2013,19 +2015,33 @@ class SolStreamService : AccessibilityService() {
                         }
                     }
 
-                    // Stage 1: SolTempGuard™ Predictive QP-Saturated Cushion (reuses lastThermalHeadroom; no-op on Android 10-12)
+                    // Stage 1: SolTempGuard™ Predictive QP-Saturated Cushion (6s dwell, 45s min hold, sustained QP >= 22 exit, ABR/queue-safe)
                     val anyStage2CoolActive = autoThermalCoolModeActive || autoThermalNative30BitrateTrimActive || manualCoolModeEnabled
-                    val nextTempGuard = evaluateSolTempGuardState(
-                        currentlyActive = solTempGuardActive,
+                    val tempGuardCushionBps = computeThermalBitrateCeilingBps(
+                        maxConfiguredBps = maxConfiguredBitrateBps,
+                        minAbrFloorBps = minAdaptiveBitrateBps,
+                        native30FloorBps = computeNative30FpsSafeThermalFloorBps(),
+                        activeNegotiatedFps = activeNegotiatedFps,
+                        coolModeActive = false,
+                        tempGuardActive = true
+                    )
+                    val wasTempGuardActive = solTempGuardState.active
+                    val nextTempGuardState = evaluateSolTempGuardTransition(
+                        state = solTempGuardState,
+                        nowElapsedMs = nowElapsed,
                         thermalStatus = thermal,
                         headroomRatio = headroom,
                         avgQp = DiagnosticsLogger.lastAverageQp,
-                        severeCoolModeActive = anyStage2CoolActive
+                        severeCoolModeActive = anyStage2CoolActive,
+                        isLiveScene = (vPipe.activeSceneMode == "LIVE"),
+                        activeBitrateBps = activeBitrateBps,
+                        cushionedCeilingBps = tempGuardCushionBps,
+                        sendQueueFrames = qFrames
                     )
-                    if (nextTempGuard != solTempGuardActive) {
-                        solTempGuardActive = nextTempGuard
-                        if (nextTempGuard) {
-                            val cushionMbps = String.format(Locale.US, "%.1f", (maxConfiguredBitrateBps * 0.85) / 1_000_000.0)
+                    solTempGuardState = nextTempGuardState
+                    if (nextTempGuardState.active != wasTempGuardActive) {
+                        if (nextTempGuardState.active) {
+                            val cushionMbps = String.format(Locale.US, "%.1f", tempGuardCushionBps / 1_000_000.0)
                             DiagnosticsLogger.log(
                                 "TEMP_GUARD",
                                 "SolTempGuard™ cushioned saturated bitrate to $cushionMbps Mbps (-15% heat at QP ${DiagnosticsLogger.lastAverageQp}) to keep 60 FPS cool."
@@ -2051,13 +2067,16 @@ class SolStreamService : AccessibilityService() {
                 activeThermalCeilingBps = newThermalCeilingBps
 
                 if (newThermalCeilingBps != lastAppliedThermalCeilingBps) {
-                    val steppingDown = newThermalCeilingBps < lastAppliedThermalCeilingBps
+                    val prevAppliedCeilingBps = lastAppliedThermalCeilingBps
+                    val steppingDown = newThermalCeilingBps < prevAppliedCeilingBps
                     lastAppliedThermalCeilingBps = newThermalCeilingBps
 
                     if (steppingDown) {
-                        if (activeBitrateBps > newThermalCeilingBps && vPipe.activeSceneMode == "LIVE") {
+                        if (activeBitrateBps > newThermalCeilingBps) {
                             activeBitrateBps = newThermalCeilingBps
-                            vPipe.setBitrateOnFly(activeBitrateBps)
+                            if (vPipe.activeSceneMode == "LIVE") {
+                                vPipe.setBitrateOnFly(activeBitrateBps)
+                            }
                         }
                         val compRatio = when {
                             anyCoolModeActive && activeNegotiatedFps > 30 -> 65
@@ -2070,7 +2089,14 @@ class SolStreamService : AccessibilityService() {
                     } else {
                         val compRatio = if (solTempGuardActive) 85 else 100
                         vPipe.setCompanionBitrateOnFly(max(1_200_000, (maxConfiguredCompanionBps * compRatio) / 100))
-                        if (!activeSettings.adaptiveBitrate || (droppedDelta == 0L && qFrames <= 5)) {
+                        if (shouldRestoreBitrateOnThermalCeilingRelease(
+                                adaptiveBitrateEnabled = activeSettings.adaptiveBitrate,
+                                activeBitrateBps = activeBitrateBps,
+                                prevCeilingBps = prevAppliedCeilingBps,
+                                droppedDelta = droppedDelta,
+                                qFrames = qFrames
+                            )
+                        ) {
                             activeBitrateBps = newThermalCeilingBps
                             if (vPipe.activeSceneMode == "LIVE") {
                                 vPipe.setBitrateOnFly(activeBitrateBps)
@@ -2671,13 +2697,16 @@ class SolStreamService : AccessibilityService() {
         }
 
         manualCoolModeEnabled = newCoolState
-        if (!newCoolState) {
+        if (newCoolState) {
+            solTempGuardState = SolTempGuardState()
+        } else {
             autoThermalCoolModeActive = false
             autoThermalNative30BitrateTrimActive = false
             severeThermalEnteredElapsedMs = 0L
         }
         vPipe.thermalThrottle30Fps = newCoolState && activeNegotiatedFps > 30
 
+        val prevCeiling = lastAppliedThermalCeilingBps
         val newCeiling = computeThermalBitrateCeilingBps(
             maxConfiguredBps = maxConfiguredBitrateBps,
             minAbrFloorBps = minAdaptiveBitrateBps,
@@ -2688,7 +2717,14 @@ class SolStreamService : AccessibilityService() {
         )
         activeThermalCeilingBps = newCeiling
         lastAppliedThermalCeilingBps = newCeiling
-        activeBitrateBps = newCeiling
+        if (newCoolState) {
+            activeBitrateBps = min(activeBitrateBps, newCeiling)
+        } else {
+            val wasThermalCapped = activeBitrateBps >= (prevCeiling - 100_000)
+            if (!activeSettings.adaptiveBitrate || wasThermalCapped) {
+                activeBitrateBps = newCeiling
+            }
+        }
         if (vPipe.activeSceneMode == "LIVE") {
             vPipe.setBitrateOnFly(activeBitrateBps)
         }
@@ -2935,6 +2971,18 @@ class SolStreamService : AccessibilityService() {
         private const val RECONNECT_NOTIF_ID = 1002
         internal const val FIRST_KEYFRAME_GATE_TIMEOUT_MS = 2_500L
 
+        internal const val SOL_TEMP_GUARD_ENTRY_STREAK_TICKS = 3      // 3 x 2s = 6s entry dwell
+        internal const val SOL_TEMP_GUARD_EXIT_QP_STREAK_TICKS = 3    // 3 x 2s = 6s sustained QP >= 22 exit
+        internal const val SOL_TEMP_GUARD_MIN_HOLD_MS = 45_000L       // 45s minimum hold once engaged (except < MODERATE)
+        internal const val SOL_TEMP_GUARD_MAX_ENTRY_QUEUE_FRAMES = 20 // never engage during Wi-Fi queue buildup
+
+        internal data class SolTempGuardState(
+            val active: Boolean = false,
+            val enteredElapsedMs: Long = 0L,
+            val entryStreak: Int = 0,
+            val highQpStreak: Int = 0
+        )
+
         val MASTER_BITRATE_LADDER_KBPS = intArrayOf(
             500, 800, 1000, 1500, 2000, 3000, 4500, 6000, 8000, 10000, 12000, 14000,
             16000, 18000, 20000, 24000, 30000, 35000, 40000, 50000, 65000, 80000, 100000
@@ -2983,28 +3031,90 @@ class SolStreamService : AccessibilityService() {
         }
 
         /**
-         * Stage 1 SolTempGuard™ Predictive QP-Saturated Cushion (v1.6.5):
-         * Reuses the existing 10.5s rate-limited thermal headroom ratio (no extra OS polls) and
-         * safely no-ops on Android 10–12 where KEY_VIDEO_QP_AVERAGE is unavailable (avgQp == -1).
+         * Stage 1 SolTempGuard™ Predictive QP-Saturated Cushion (v1.6.6 anti-flap hysteresis):
+         * - Immediate release if Stage 2 Cool Mode activates, thermal drops below MODERATE, or avgQp is unavailable (Android 10-12).
+         * - Entry requires 3 consecutive 2s ticks (6s) of MODERATE+ && headroom >= 0.88 && avgQp in 1..15 && LIVE scene
+         *   && sendQueueFrames <= 20 && activeBitrateBps > cushionedCeilingBps (never triggers while ABR is already lower).
+         * - Once engaged, holds for at least 45s (except immediate < MODERATE cool release), then exits only if
+         *   headroom < 0.82 or avgQp >= 22 persists for 3 consecutive 2s ticks (6s).
          */
-        internal fun evaluateSolTempGuardState(
-            currentlyActive: Boolean,
+        internal fun evaluateSolTempGuardTransition(
+            state: SolTempGuardState,
+            nowElapsedMs: Long,
             thermalStatus: Int,
             headroomRatio: Float,
             avgQp: Int,
-            severeCoolModeActive: Boolean
-        ): Boolean {
-            if (severeCoolModeActive || thermalStatus < PowerManager.THERMAL_STATUS_MODERATE) return false
-            if (avgQp !in 1..63) return false
-            return if (!currentlyActive) {
-                headroomRatio >= 0.88f && avgQp <= 15
+            severeCoolModeActive: Boolean,
+            isLiveScene: Boolean,
+            activeBitrateBps: Int,
+            cushionedCeilingBps: Int,
+            sendQueueFrames: Int
+        ): SolTempGuardState {
+            if (severeCoolModeActive || thermalStatus < PowerManager.THERMAL_STATUS_MODERATE || avgQp !in 1..63) {
+                return SolTempGuardState()
+            }
+
+            if (!state.active) {
+                val entryOk = isLiveScene &&
+                    headroomRatio >= 0.88f &&
+                    avgQp <= 15 &&
+                    sendQueueFrames <= SOL_TEMP_GUARD_MAX_ENTRY_QUEUE_FRAMES &&
+                    activeBitrateBps > cushionedCeilingBps
+                if (!entryOk) {
+                    return SolTempGuardState()
+                }
+                val nextStreak = state.entryStreak + 1
+                return if (nextStreak >= SOL_TEMP_GUARD_ENTRY_STREAK_TICKS) {
+                    SolTempGuardState(
+                        active = true,
+                        enteredElapsedMs = nowElapsedMs,
+                        entryStreak = 0,
+                        highQpStreak = 0
+                    )
+                } else {
+                    SolTempGuardState(
+                        active = false,
+                        enteredElapsedMs = 0L,
+                        entryStreak = nextStreak,
+                        highQpStreak = 0
+                    )
+                }
+            }
+
+            val nextHighQpStreak = if (avgQp >= 22) state.highQpStreak + 1 else 0
+            val holdElapsedMs = (nowElapsedMs - state.enteredElapsedMs).coerceAtLeast(0L)
+            val minHoldMet = holdElapsedMs >= SOL_TEMP_GUARD_MIN_HOLD_MS
+            val shouldRelease = minHoldMet &&
+                (headroomRatio < 0.82f || nextHighQpStreak >= SOL_TEMP_GUARD_EXIT_QP_STREAK_TICKS)
+            return if (shouldRelease) {
+                SolTempGuardState()
             } else {
-                headroomRatio >= 0.82f && avgQp < 18
+                state.copy(
+                    active = true,
+                    entryStreak = 0,
+                    highQpStreak = nextHighQpStreak
+                )
             }
         }
 
         /**
-         * Unified Thermal Bitrate Ceiling Calculator (v1.6.5):
+         * Prevents thermal ceiling release from spiking bitrate upward over an active Ping Guard ABR throttle:
+         * when ABR is enabled, only restore immediately if bitrate was actually capped by the previous thermal ceiling.
+         */
+        internal fun shouldRestoreBitrateOnThermalCeilingRelease(
+            adaptiveBitrateEnabled: Boolean,
+            activeBitrateBps: Int,
+            prevCeilingBps: Int,
+            droppedDelta: Long,
+            qFrames: Int
+        ): Boolean {
+            if (!adaptiveBitrateEnabled) return true
+            val wasThermalCapped = activeBitrateBps >= (prevCeilingBps - 100_000)
+            return wasThermalCapped && droppedDelta == 0L && qFrames <= 5
+        }
+
+        /**
+         * Unified Thermal Bitrate Ceiling Calculator (v1.6.6):
          * Routes BOTH Stage 1 SolTempGuard™ (-15%) and Stage 2 CFR-Safe Cool Mode (-35% on 60 FPS,
          * -25% on native 30 FPS) into activeThermalCeilingBps so Ping Guard ABR 2.0 never fights cooling.
          */
