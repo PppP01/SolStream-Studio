@@ -2959,7 +2959,7 @@ class SolStreamUnitTests {
 
     @Test
     fun solTempGuardAndThermalCeiling_enforce6sDwell45sHoldSustainedQp22AndAbrGuard() {
-        val idle = SolStreamService.SolTempGuardState()
+        val idle = SolStreamService.Companion.SolTempGuardState()
         val cushionBps = 13_600_000
 
         // 1. Android 10-12 (avgQp == -1) safely no-ops
