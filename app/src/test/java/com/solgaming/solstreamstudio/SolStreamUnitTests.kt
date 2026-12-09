@@ -1009,11 +1009,11 @@ class SolStreamUnitTests {
         assertEquals("SOL LUXE 3.0 (Pure Condenser)", MicDspProcessor.presetDisplayName("SOL_LUXE"))
     }
 
-    // === PHASE 1 (v1.5.0 – v1.6.5) UNIT TESTS ===
+    // === PHASE 1 (v1.5.0 – v1.6.6) UNIT TESTS ===
 
     @Test
     fun diagnosticsReportFreeze_stopsResamplingAfterSessionFinalized() {
-        assertEquals("v1.6.5", DiagnosticsLogger.ENGINE_VERSION)
+        assertEquals("v1.6.6", DiagnosticsLogger.ENGINE_VERSION)
         try {
             DiagnosticsLogger.resetSessionLifecycleForTests()
             assertEquals(0, DiagnosticsLogger.reconnectAttempts)
@@ -1964,7 +1964,7 @@ class SolStreamUnitTests {
         assertEquals("https://play.google.com/store/apps/details?id=com.solgaming.solstreamstudio", webUrl)
     }
 
-    // === v1.6.0 – v1.6.5 SOLSHORTS™ STUDIO 3-TIER CAPTURE COOLER & POST-CALL BT SCO SETTLE TESTS ===
+    // === v1.6.0 – v1.6.6 SOLSHORTS™ STUDIO 3-TIER CAPTURE COOLER & POST-CALL BT SCO SETTLE TESTS ===
 
     @Test
     fun shortsCaptureCooler_adapts3Tiers1600Cool1760BalancedAnd1920Sharp() {
@@ -2544,7 +2544,7 @@ class SolStreamUnitTests {
         assertEquals("2560x1440", SolStreamService.formatInitializingDimensions(1440, 2560, isVertical = false))
     }
 
-    // === v1.6.3 – v1.6.5 KILL DIAGNOSTICS, SOLCLARITY™ ULTRA 2.0, CFR COOLING & NET HANDOFF TESTS ===
+    // === v1.6.3 – v1.6.6 KILL DIAGNOSTICS, SOLCLARITY™ ULTRA 2.1, CFR COOLING & ANTI-FLAP TESTS ===
 
     @Test
     fun applicationExitInfoFormatter_mapsKernelReasonsMemoryAndShortBannerHints() {
@@ -2839,24 +2839,64 @@ class SolStreamUnitTests {
         assertTrue("CODM red enemy light must NOT trigger skinGuard", GlShaderBank.computeSkinMaskCpu(0.85f, 0.18f, 0.15f) < 0.05f)
         assertTrue("Bright gold/yellow loot must NOT trigger skinGuard", GlShaderBank.computeSkinMaskCpu(0.90f, 0.82f, 0.15f) < 0.05f)
 
-        // 3. Stacked Flagship Default preserves non-clipping highlights on Gold, Sky, Skin & bright dark-corner enemy
+        // 3. Stacked Flagship Default preserves non-clipping Gold, vivid Sky, natural Skin & bright dark-corner enemy
         fun runStacked(r: Float, g: Float, b: Float): FloatArray {
             val c = GlShaderBank.applyCinemaGradeCpu("SOL_CINEMA", r, g, b)
             return GlShaderBank.applyAmoledVivid2Cpu(c[0], c[1], c[2], hasCinemaGrade = true)
         }
         val goldOut = runStacked(0.90f, 0.82f, 0.15f)
         assertTrue("Stacked gold must not blow out R (${goldOut[0]})", goldOut[0] < 0.98f)
-        assertTrue("Stacked gold must remain golden (R=${goldOut[0]} > G=${goldOut[1]} > 0.80)", goldOut[0] > goldOut[1] && goldOut[1] > 0.80f)
+        assertTrue("Stacked gold must stay rich golden without highlight washout (R=${goldOut[0]} > G=${goldOut[1]} > 0.74)", goldOut[0] > goldOut[1] && goldOut[1] > 0.74f)
+        assertTrue("Stacked gold must preserve blue floor without crushing to 0 (${goldOut[2]})", goldOut[2] > 0.005f)
 
         val skyOut = runStacked(0.20f, 0.55f, 0.85f)
-        assertTrue("Stacked electric sky must stay below flat 1.0 clip (B=${skyOut[2]})", skyOut[2] < 0.999f)
+        assertTrue("Stacked electric sky must pop vividly without crushing R/G (R=${skyOut[0]}, G=${skyOut[1]}, B=${skyOut[2]})", skyOut[2] > 0.95f && skyOut[1] > 0.55f && skyOut[0] > 0.05f)
 
         val skinOut = runStacked(0.76f, 0.56f, 0.44f)
         assertTrue("Stacked human skin must avoid sunburn clipping (R=${skinOut[0]})", skinOut[0] < 0.90f)
 
         val enemyOut = runStacked(0.14f, 0.16f, 0.15f)
         val enemyOutL = 0.2126f * enemyOut[0] + 0.7152f * enemyOut[1] + 0.0722f * enemyOut[2]
-        assertTrue("Dark indoor enemy must stay brighter than native 0.155 (was $enemyOutL)", enemyOutL > 0.155f)
+        assertTrue("Dark indoor enemy must get strong v1.6.2-DNA lift above 0.180 (was $enemyOutL)", enemyOutL > 0.180f)
+    }
+
+    @Test
+    fun solClarityV166_hdrAcesCurveLocal3dClarityAndUnchokedAmoled_verifyExactTargets() {
+        // 1. HDR-ACES tone curve: strictly monotonic [0..1], exact 0.000/1.000 endpoints, v1.6.2-DNA lift + headroom
+        assertEquals(0.000f, GlShaderBank.applyHdrAcesCurveCpu(0.00f), 1e-5f)
+        assertEquals(1.000f, GlShaderBank.applyHdrAcesCurveCpu(1.00f), 1e-4f)
+        assertEquals(0.039f, GlShaderBank.applyHdrAcesCurveCpu(0.05f), 0.003f)
+        assertEquals(0.185f, GlShaderBank.applyHdrAcesCurveCpu(0.15f), 0.003f)
+        assertEquals(0.254f, GlShaderBank.applyHdrAcesCurveCpu(0.20f), 0.003f)
+        assertEquals(0.375f, GlShaderBank.applyHdrAcesCurveCpu(0.30f), 0.003f)
+        assertEquals(0.563f, GlShaderBank.applyHdrAcesCurveCpu(0.50f), 0.003f)
+        assertEquals(0.709f, GlShaderBank.applyHdrAcesCurveCpu(0.70f), 0.003f)
+        assertEquals(0.811f, GlShaderBank.applyHdrAcesCurveCpu(0.85f), 0.003f)
+
+        var prev = -1.0f
+        for (i in 0..100) {
+            val y = GlShaderBank.applyHdrAcesCurveCpu(i / 100.0f)
+            assertTrue("HDR-ACES curve must stay monotonic at step $i ($y >= $prev)", y >= prev - 1e-6f)
+            prev = y
+        }
+
+        // 2. 2.2px Local 3D Clarity: 0.000 on flat walls, dark shadows & 1px white HUD; gentle ±0.045 pop on 3D edges
+        assertEquals(0.0f, GlShaderBank.computeLocalClarityDeltaCpu(centerL = 0.50f, avgL = 0.495f), 1e-6f)
+        assertEquals(0.0f, GlShaderBank.computeLocalClarityDeltaCpu(centerL = 0.04f, avgL = 0.14f), 1e-6f)
+        assertEquals(0.0f, GlShaderBank.computeLocalClarityDeltaCpu(centerL = 0.95f, avgL = 0.25f), 1e-6f)
+
+        val bright3dEdge = GlShaderBank.computeLocalClarityDeltaCpu(centerL = 0.40f, avgL = 0.26f)
+        assertTrue("2.2px Clarity bright 3D edge ($bright3dEdge) must lift gently in [0.025..0.035]", bright3dEdge in 0.025f..0.035f)
+
+        val dark3dEdge = GlShaderBank.computeLocalClarityDeltaCpu(centerL = 0.30f, avgL = 0.44f)
+        assertTrue("2.2px Clarity dark 3D edge ($dark3dEdge) must deepen gently in [-0.035..-0.025]", dark3dEdge in -0.035f..-0.025f)
+
+        // 3. RRR Blockbuster stacked AMOLED scales gently below Sol Cinema stacked AMOLED to prevent neon clipping
+        val cineStacked = GlShaderBank.applyAmoledVivid2Cpu(0.70f, 0.40f, 0.25f, hasCinemaGrade = true, isBlockbuster = false)
+        val rrrStacked = GlShaderBank.applyAmoledVivid2Cpu(0.70f, 0.40f, 0.25f, hasCinemaGrade = true, isBlockbuster = true)
+        val cineChroma = max(cineStacked[0], max(cineStacked[1], cineStacked[2])) - min(cineStacked[0], min(cineStacked[1], cineStacked[2]))
+        val rrrChroma = max(rrrStacked[0], max(rrrStacked[1], rrrStacked[2])) - min(rrrStacked[0], min(rrrStacked[1], rrrStacked[2]))
+        assertTrue("RRR stacked AMOLED chroma ($rrrChroma) must stay gentler than Sol Cinema stacked ($cineChroma)", rrrChroma < cineChroma && rrrChroma > 0.45f)
     }
 
     @Test
@@ -2918,67 +2958,175 @@ class SolStreamUnitTests {
     }
 
     @Test
-    fun solTempGuardAndThermalCeiling_cushionQp14WithoutFightingAbrOrAndroid10To12() {
-        // Android 10-12 (avgQp == -1) must safely no-op
+    fun solTempGuardAndThermalCeiling_enforce6sDwell45sHoldSustainedQp22AndAbrGuard() {
+        val idle = SolStreamService.SolTempGuardState()
+        val cushionBps = 13_600_000
+
+        // 1. Android 10-12 (avgQp == -1) safely no-ops
+        val noQp = SolStreamService.evaluateSolTempGuardTransition(
+            state = idle,
+            nowElapsedMs = 10_000L,
+            thermalStatus = PowerManager.THERMAL_STATUS_MODERATE,
+            headroomRatio = 0.92f,
+            avgQp = -1,
+            severeCoolModeActive = false,
+            isLiveScene = true,
+            activeBitrateBps = 16_000_000,
+            cushionedCeilingBps = cushionBps,
+            sendQueueFrames = 0
+        )
+        assertFalse(noQp.active)
+
+        // 2. Entry blocked when ABR already lowered bitrate, send queue is backed up, or scene is BRB
         assertFalse(
-            SolStreamService.evaluateSolTempGuardState(
-                currentlyActive = false,
+            SolStreamService.evaluateSolTempGuardTransition(
+                state = idle.copy(entryStreak = 2),
+                nowElapsedMs = 10_000L,
                 thermalStatus = PowerManager.THERMAL_STATUS_MODERATE,
                 headroomRatio = 0.92f,
-                avgQp = -1,
-                severeCoolModeActive = false
+                avgQp = 14,
+                severeCoolModeActive = false,
+                isLiveScene = true,
+                activeBitrateBps = 10_800_000,
+                cushionedCeilingBps = cushionBps,
+                sendQueueFrames = 0
+            ).active
+        )
+        assertFalse(
+            SolStreamService.evaluateSolTempGuardTransition(
+                state = idle.copy(entryStreak = 2),
+                nowElapsedMs = 10_000L,
+                thermalStatus = PowerManager.THERMAL_STATUS_MODERATE,
+                headroomRatio = 0.92f,
+                avgQp = 14,
+                severeCoolModeActive = false,
+                isLiveScene = true,
+                activeBitrateBps = 16_000_000,
+                cushionedCeilingBps = cushionBps,
+                sendQueueFrames = 25
+            ).active
+        )
+        assertFalse(
+            SolStreamService.evaluateSolTempGuardTransition(
+                state = idle.copy(entryStreak = 2),
+                nowElapsedMs = 10_000L,
+                thermalStatus = PowerManager.THERMAL_STATUS_MODERATE,
+                headroomRatio = 0.92f,
+                avgQp = 14,
+                severeCoolModeActive = false,
+                isLiveScene = false,
+                activeBitrateBps = 16_000_000,
+                cushionedCeilingBps = cushionBps,
+                sendQueueFrames = 0
+            ).active
+        )
+
+        // 3. Entry dwell: requires 3 consecutive 2s ticks (6s) at MODERATE + headroom >= 0.88 + QP <= 15
+        val t1 = SolStreamService.evaluateSolTempGuardTransition(
+            idle, 10_000L, PowerManager.THERMAL_STATUS_MODERATE, 0.88f, 14, false, true, 16_000_000, cushionBps, 0
+        )
+        assertFalse(t1.active)
+        assertEquals(1, t1.entryStreak)
+
+        val t2 = SolStreamService.evaluateSolTempGuardTransition(
+            t1, 12_000L, PowerManager.THERMAL_STATUS_MODERATE, 0.89f, 15, false, true, 16_000_000, cushionBps, 0
+        )
+        assertFalse(t2.active)
+        assertEquals(2, t2.entryStreak)
+
+        val engaged = SolStreamService.evaluateSolTempGuardTransition(
+            t2, 14_000L, PowerManager.THERMAL_STATUS_MODERATE, 0.90f, 14, false, true, 16_000_000, cushionBps, 0
+        )
+        assertTrue(engaged.active)
+        assertEquals(14_000L, engaged.enteredElapsedMs)
+
+        // 4. 45s minimum hold blocks flapping on brief QP 18-24 spikes or headroom dip while still MODERATE
+        val holdTick1 = SolStreamService.evaluateSolTempGuardTransition(
+            engaged, 30_000L, PowerManager.THERMAL_STATUS_MODERATE, 0.80f, 24, false, true, cushionBps, cushionBps, 0
+        )
+        val holdTick2 = SolStreamService.evaluateSolTempGuardTransition(
+            holdTick1, 32_000L, PowerManager.THERMAL_STATUS_MODERATE, 0.80f, 24, false, true, cushionBps, cushionBps, 0
+        )
+        val holdTick3 = SolStreamService.evaluateSolTempGuardTransition(
+            holdTick2, 34_000L, PowerManager.THERMAL_STATUS_MODERATE, 0.80f, 24, false, true, cushionBps, cushionBps, 0
+        )
+        assertTrue("45s hold must prevent premature flapping while thermal is still MODERATE", holdTick3.active)
+
+        // 5. Immediate cool exit bypasses 45s hold when Android drops below MODERATE or Stage 2 Cool Mode engages
+        assertFalse(
+            SolStreamService.evaluateSolTempGuardTransition(
+                engaged, 20_000L, PowerManager.THERMAL_STATUS_LIGHT, 0.80f, 14, false, true, cushionBps, cushionBps, 0
+            ).active
+        )
+        assertFalse(
+            SolStreamService.evaluateSolTempGuardTransition(
+                engaged, 20_000L, PowerManager.THERMAL_STATUS_SEVERE, 0.96f, 14, true, true, cushionBps, cushionBps, 0
+            ).active
+        )
+
+        // 6. After 45s hold: brief 1s IDR keyframe spike (QP 22 then QP 16) stays engaged; 3x sustained QP >= 22 exits
+        val afterHold = 14_000L + SolStreamService.SOL_TEMP_GUARD_MIN_HOLD_MS
+        val idrSpike1 = SolStreamService.evaluateSolTempGuardTransition(
+            engaged, afterHold, PowerManager.THERMAL_STATUS_MODERATE, 0.88f, 22, false, true, cushionBps, cushionBps, 0
+        )
+        assertTrue(idrSpike1.active)
+        assertEquals(1, idrSpike1.highQpStreak)
+
+        val idrRecovered = SolStreamService.evaluateSolTempGuardTransition(
+            idrSpike1, afterHold + 2_000L, PowerManager.THERMAL_STATUS_MODERATE, 0.88f, 16, false, true, cushionBps, cushionBps, 0
+        )
+        assertTrue(idrRecovered.active)
+        assertEquals(0, idrRecovered.highQpStreak)
+
+        val q1 = SolStreamService.evaluateSolTempGuardTransition(
+            idrRecovered, afterHold + 4_000L, PowerManager.THERMAL_STATUS_MODERATE, 0.88f, 22, false, true, cushionBps, cushionBps, 0
+        )
+        val q2 = SolStreamService.evaluateSolTempGuardTransition(
+            q1, afterHold + 6_000L, PowerManager.THERMAL_STATUS_MODERATE, 0.88f, 23, false, true, cushionBps, cushionBps, 0
+        )
+        assertTrue(q2.active)
+        val q3 = SolStreamService.evaluateSolTempGuardTransition(
+            q2, afterHold + 8_000L, PowerManager.THERMAL_STATUS_MODERATE, 0.88f, 22, false, true, cushionBps, cushionBps, 0
+        )
+        assertFalse("3 consecutive QP >= 22 ticks after 45s must release cushion", q3.active)
+
+        // Headroom cooling < 0.82 after 45s also releases cleanly
+        assertFalse(
+            SolStreamService.evaluateSolTempGuardTransition(
+                engaged, afterHold, PowerManager.THERMAL_STATUS_MODERATE, 0.81f, 14, false, true, cushionBps, cushionBps, 0
+            ).active
+        )
+
+        // 7. Thermal ceiling release must NOT spike over an active ABR throttle (fixes Session #4 09:25:17 spike)
+        assertFalse(
+            SolStreamService.shouldRestoreBitrateOnThermalCeilingRelease(
+                adaptiveBitrateEnabled = true,
+                activeBitrateBps = 4_900_000,
+                prevCeilingBps = 11_900_000,
+                droppedDelta = 0L,
+                qFrames = 0
             )
         )
-        // Enters at MODERATE + headroom >= 0.88 + QP <= 15
         assertTrue(
-            SolStreamService.evaluateSolTempGuardState(
-                currentlyActive = false,
-                thermalStatus = PowerManager.THERMAL_STATUS_MODERATE,
-                headroomRatio = 0.88f,
-                avgQp = 14,
-                severeCoolModeActive = false
+            SolStreamService.shouldRestoreBitrateOnThermalCeilingRelease(
+                adaptiveBitrateEnabled = true,
+                activeBitrateBps = 11_900_000,
+                prevCeilingBps = 11_900_000,
+                droppedDelta = 0L,
+                qFrames = 0
             )
         )
-        // Hysteresis holds at headroom 0.84 + QP 16
         assertTrue(
-            SolStreamService.evaluateSolTempGuardState(
-                currentlyActive = true,
-                thermalStatus = PowerManager.THERMAL_STATUS_MODERATE,
-                headroomRatio = 0.84f,
-                avgQp = 16,
-                severeCoolModeActive = false
-            )
-        )
-        // Exits when headroom drops below 0.82 or QP reaches 18 or Severe Cool Mode takes over
-        assertFalse(
-            SolStreamService.evaluateSolTempGuardState(
-                currentlyActive = true,
-                thermalStatus = PowerManager.THERMAL_STATUS_MODERATE,
-                headroomRatio = 0.81f,
-                avgQp = 14,
-                severeCoolModeActive = false
-            )
-        )
-        assertFalse(
-            SolStreamService.evaluateSolTempGuardState(
-                currentlyActive = true,
-                thermalStatus = PowerManager.THERMAL_STATUS_MODERATE,
-                headroomRatio = 0.90f,
-                avgQp = 18,
-                severeCoolModeActive = false
-            )
-        )
-        assertFalse(
-            SolStreamService.evaluateSolTempGuardState(
-                currentlyActive = true,
-                thermalStatus = PowerManager.THERMAL_STATUS_SEVERE,
-                headroomRatio = 0.96f,
-                avgQp = 14,
-                severeCoolModeActive = true
+            SolStreamService.shouldRestoreBitrateOnThermalCeilingRelease(
+                adaptiveBitrateEnabled = false,
+                activeBitrateBps = 4_900_000,
+                prevCeilingBps = 11_900_000,
+                droppedDelta = 5L,
+                qFrames = 20
             )
         )
 
-        // Unified thermal ceiling scales cleanly without ABR fight
+        // 8. Unified thermal ceiling scales cleanly without ABR fight
         assertEquals(
             20_000_000,
             SolStreamService.computeThermalBitrateCeilingBps(20_000_000, 6_000_000, 12_000_000, 60, coolModeActive = false, tempGuardActive = false)
