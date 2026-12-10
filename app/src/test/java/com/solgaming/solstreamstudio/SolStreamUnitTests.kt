@@ -1013,7 +1013,7 @@ class SolStreamUnitTests {
 
     @Test
     fun diagnosticsReportFreeze_stopsResamplingAfterSessionFinalized() {
-        assertEquals("v1.6.6", DiagnosticsLogger.ENGINE_VERSION)
+        assertEquals("v1.6.7", DiagnosticsLogger.ENGINE_VERSION)
         try {
             DiagnosticsLogger.resetSessionLifecycleForTests()
             assertEquals(0, DiagnosticsLogger.reconnectAttempts)
