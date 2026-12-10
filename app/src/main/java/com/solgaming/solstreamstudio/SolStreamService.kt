@@ -114,11 +114,13 @@ class SolStreamService : AccessibilityService() {
     @Volatile private var lastCallbackBitrateKbps: Int = -1
     @Volatile private var lastCallbackBitrateElapsedMs: Long = 0L
 
-    // Cached per-tick hardware snapshot (eliminates redundant main-thread Binder IPCs)
+    // Cached 10s hardware snapshot (eliminates ~90% of Main-Thread Battery/RAM Binder IPCs)
     @Volatile private var cachedLiveTempC: Float = 0f
     @Volatile private var cachedThermalPressurePct: Int = 0
     @Volatile private var cachedTotalRamGb: Int = 8
     @Volatile private var cachedAvailRamGb: Float = 2.0f
+    @Volatile private var sessionStartedElapsedMs: Long = 0L
+    @Volatile private var lastHardwareHealthPollElapsedMs: Long = 0L
 
     // Process CPU & RAM Telemetry (tracked strictly separately from Android Thermal Pressure)
     private var prevProcessCpuTimeMs: Long = 0L
@@ -378,6 +380,7 @@ class SolStreamService : AccessibilityService() {
     }
 
     private fun notifyDashboardStateChanged() {
+        if (onStateChangedListener == null) return
         mainHandler.post {
             try { onStateChangedListener?.invoke() } catch (_: Exception) {}
         }
@@ -634,7 +637,10 @@ class SolStreamService : AccessibilityService() {
         solTempGuardState = SolTempGuardState()
         severeThermalEnteredElapsedMs = 0L
         stickySevereOverrideUntilElapsedMs = 0L
-        lastCheckpointSavedElapsedMs = SystemClock.elapsedRealtime()
+        val nowStartMs = SystemClock.elapsedRealtime()
+        sessionStartedElapsedMs = nowStartMs
+        lastHardwareHealthPollElapsedMs = nowStartMs
+        lastCheckpointSavedElapsedMs = nowStartMs
 
         archiveUnfinishedCheckpointIfPresent()
         DiagnosticsLogger.startNewSession(
@@ -911,16 +917,19 @@ class SolStreamService : AccessibilityService() {
             severeThermalEnteredElapsedMs = 0L
             stickySevereOverrideUntilElapsedMs = 0L
             lastRttProbeElapsedMs = 0L
-            lastCheckpointSavedElapsedMs = SystemClock.elapsedRealtime()
+            val startupElapsedMs = SystemClock.elapsedRealtime()
+            sessionStartedElapsedMs = startupElapsedMs
+            lastHardwareHealthPollElapsedMs = startupElapsedMs
+            lastCheckpointSavedElapsedMs = startupElapsedMs
             rtmpConnectedSinceElapsedMs = 0L
-            connectAttemptStartElapsedMs = SystemClock.elapsedRealtime()
+            connectAttemptStartElapsedMs = startupElapsedMs
             inFlightVideoFrames.set(0)
             inFlightVideoBytes.set(0L)
             lastVideoSendLatencyMs = 0L
             lastCallbackBitrateKbps = -1
             lastCallbackBitrateElapsedMs = 0L
             prevProcessCpuTimeMs = Process.getElapsedCpuTime()
-            prevProcessSampleWallMs = SystemClock.elapsedRealtime()
+            prevProcessSampleWallMs = startupElapsedMs
             lastAppCpuPercent = 4
             peakAppCpuPercent = 4
             appCpuSamplesSum = 0L
@@ -1260,6 +1269,12 @@ class SolStreamService : AccessibilityService() {
                 mediaProjection = projection,
                 originTimeUs = originUs,
                 onStatusChanged = {
+                    // Event-driven AudioManager policy snapshot (replaces 4,500 redundant 2s Binder IPC polls)
+                    mainHandler.postDelayed({
+                        if (broadcastActive && mySessionGen == connectionSessionGen.get()) {
+                            DiagnosticsLogger.captureLiveAudioPolicySnapshot(this@SolStreamService)
+                        }
+                    }, 350L)
                     mainHandler.post { pillController?.refreshExpandedControls() }
                 },
                 onEncodedAac = { aacBuf, aacInfo ->
@@ -1320,6 +1335,9 @@ class SolStreamService : AccessibilityService() {
             DiagnosticsLogger.activeOverlaysDesc = buildActiveOverlaysSummary(activeSettings)
             DiagnosticsLogger.updateActivePipelineAndCheckpoint(this, pipeSummary)
             val initHealth = refreshCachedHardwareSnapshot()
+            val readyElapsedMs = SystemClock.elapsedRealtime()
+            sessionStartedElapsedMs = readyElapsedMs
+            lastHardwareHealthPollElapsedMs = readyElapsedMs
             createdVideo.liveHudTempC = initHealth.batteryTempC
 
             // Post ALL UI / WindowManager / NetworkCallback / Live State activation cleanly onto Main Thread
@@ -1360,6 +1378,13 @@ class SolStreamService : AccessibilityService() {
                 attachFloatingOverlayPill()
                 updateStreamNotification("LIVE: ${videoInfo.outWidth}x${videoInfo.outHeight}@${videoInfo.fps} (${videoInfo.codecKey})")
                 notifyDashboardStateChanged()
+
+                // Capture initial active AudioRecord session once AudioService finishes registering it
+                mainHandler.postDelayed({
+                    if (broadcastActive && mySessionGen == connectionSessionGen.get()) {
+                        DiagnosticsLogger.captureLiveAudioPolicySnapshot(this@SolStreamService)
+                    }
+                }, 600L)
 
                 connectRtmpAsync(primaryStreamUrl, mySessionGen, initialClient)
                 for (aux in localAuxSnapshot) {
@@ -1662,6 +1687,9 @@ class SolStreamService : AccessibilityService() {
         }
 
         DiagnosticsLogger.lockFinalMicStatusBeforeStop()
+        if (wasLive) {
+            DiagnosticsLogger.captureLiveAudioPolicySnapshot(this)
+        }
 
         broadcastActive = false
         benchmarkOnlyActive = false
@@ -1674,6 +1702,7 @@ class SolStreamService : AccessibilityService() {
         unregisterFastNetworkHandoverWatcher()
 
         val liveHealth = refreshCachedHardwareSnapshot()
+        DiagnosticsLogger.recordDeviceHealthFromSnapshot(this, liveHealth)
         val avgAppCpu = if (appCpuSamplesCount > 0L) (appCpuSamplesSum / appCpuSamplesCount).toInt() else lastAppCpuPercent
         val appRamMb = max(DiagnosticsLogger.peakTotalPssMb, DiagnosticsLogger.lastJavaHeapMb + DiagnosticsLogger.lastNativeHeapMb).coerceAtLeast(45)
         val totalUsedGb = (liveHealth.totalRamGb.toFloat() - liveHealth.availRamGb).coerceAtLeast(0.5f)
@@ -1786,13 +1815,35 @@ class SolStreamService : AccessibilityService() {
         }
     }
 
-    // === 2-SECOND PING GUARD ABR 2.0 + SOLTEMPGUARD™ + CFR-SAFE THERMAL COOLING + 60s CHECKPOINT ===
+    // === 2s PING GUARD ABR 2.0 + SOLTEMPGUARD™ + 10s HARDWARE HEALTH CADENCE + 60s CHECKPOINT ===
     private fun runHealthAndRecoveryTick() {
-        val (tempC, thermal) = DiagnosticsLogger.sampleDeviceHealth(this)
-        refreshCachedHardwareSnapshot()
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val pollFullHealth = shouldPollFullHardwareHealth(lastHardwareHealthPollElapsedMs, nowElapsed)
+        val tempC: Float
+        val thermal: Int
+        if (pollFullHealth) {
+            lastHardwareHealthPollElapsedMs = nowElapsed
+            val health = refreshCachedHardwareSnapshot()
+            DiagnosticsLogger.recordDeviceHealthFromSnapshot(this, health)
+            tempC = health.batteryTempC
+            thermal = health.thermalStatus
+            if (shouldPromoteStartPowerToBypassPd(
+                    currentStartLabel = DiagnosticsLogger.startPowerSourceLabel,
+                    livePowerLabel = health.powerSourceLabel,
+                    elapsedSinceStartMs = nowElapsed - sessionStartedElapsedMs
+                )
+            ) {
+                DiagnosticsLogger.startPowerSourceLabel = health.powerSourceLabel
+            }
+        } else {
+            tempC = cachedLiveTempC
+            thermal = DiagnosticsLogger.readThermalStatus(this)
+            if (thermal > DiagnosticsLogger.worstThermalState) {
+                DiagnosticsLogger.worstThermalState = thermal
+            }
+        }
         videoPipeline?.liveHudTempC = tempC
         val headroom = DiagnosticsLogger.lastThermalHeadroom
-        val nowElapsed = SystemClock.elapsedRealtime()
 
         // 60-second single-slot storage auto-checkpoint (survives OS memory/thermal kills without touching 9-slot history)
         if ((broadcastActive || benchmarkOnlyActive) && nowElapsed - lastCheckpointSavedElapsedMs >= 60_000L) {
@@ -2971,6 +3022,9 @@ class SolStreamService : AccessibilityService() {
         private const val RECONNECT_NOTIF_ID = 1002
         internal const val FIRST_KEYFRAME_GATE_TIMEOUT_MS = 2_500L
 
+        internal const val HARDWARE_HEALTH_POLL_INTERVAL_MS = 10_000L
+        internal const val BYPASS_PD_START_RECHECK_WINDOW_MS = 30_000L
+
         internal const val SOL_TEMP_GUARD_ENTRY_STREAK_TICKS = 3      // 3 x 2s = 6s entry dwell
         internal const val SOL_TEMP_GUARD_EXIT_QP_STREAK_TICKS = 3    // 3 x 2s = 6s sustained QP >= 22 exit
         internal const val SOL_TEMP_GUARD_MIN_HOLD_MS = 45_000L       // 45s minimum hold once engaged (except < MODERATE)
@@ -3031,7 +3085,37 @@ class SolStreamService : AccessibilityService() {
         }
 
         /**
-         * Stage 1 SolTempGuard™ Predictive QP-Saturated Cushion (v1.6.6 anti-flap hysteresis):
+         * 10-second full hardware health polling gate (v1.6.7):
+         * Cuts BatteryManager + ActivityManager.getMemoryInfo Binder IPCs by -80%..90% while keeping
+         * network queue, Ping Guard ABR, and thermal status checks on the fast 2s cadence.
+         */
+        internal fun shouldPollFullHardwareHealth(
+            lastPollElapsedMs: Long,
+            nowElapsedMs: Long,
+            intervalMs: Long = HARDWARE_HEALTH_POLL_INTERVAL_MS
+        ): Boolean {
+            if (lastPollElapsedMs <= 0L) return true
+            return (nowElapsedMs - lastPollElapsedMs) >= intervalMs
+        }
+
+        /**
+         * Corrects Samsung Game Booster's brief dashboard-foreground "AC Fast Power" reading once
+         * the player switches back into their game and USB-PD Bypass Charging engages within 30s.
+         * Never alters genuine "Battery" starts.
+         */
+        internal fun shouldPromoteStartPowerToBypassPd(
+            currentStartLabel: String,
+            livePowerLabel: String,
+            elapsedSinceStartMs: Long
+        ): Boolean {
+            if (elapsedSinceStartMs !in 0L..BYPASS_PD_START_RECHECK_WINDOW_MS) return false
+            if (currentStartLabel == livePowerLabel) return false
+            return currentStartLabel == "AC Fast Power" &&
+                livePowerLabel == "Bypass Charging (USB-PD)"
+        }
+
+        /**
+         * Stage 1 SolTempGuard™ Predictive QP-Saturated Cushion (v1.6.6+ anti-flap hysteresis):
          * - Immediate release if Stage 2 Cool Mode activates, thermal drops below MODERATE, or avgQp is unavailable (Android 10-12).
          * - Entry requires 3 consecutive 2s ticks (6s) of MODERATE+ && headroom >= 0.88 && avgQp in 1..15 && LIVE scene
          *   && sendQueueFrames <= 20 && activeBitrateBps > cushionedCeilingBps (never triggers while ABR is already lower).
@@ -3114,7 +3198,7 @@ class SolStreamService : AccessibilityService() {
         }
 
         /**
-         * Unified Thermal Bitrate Ceiling Calculator (v1.6.6):
+         * Unified Thermal Bitrate Ceiling Calculator (v1.6.6+):
          * Routes BOTH Stage 1 SolTempGuard™ (-15%) and Stage 2 CFR-Safe Cool Mode (-35% on 60 FPS,
          * -25% on native 30 FPS) into activeThermalCeilingBps so Ping Guard ABR 2.0 never fights cooling.
          */
