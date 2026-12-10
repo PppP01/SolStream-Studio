@@ -23,17 +23,18 @@ import kotlin.math.pow
 import kotlin.math.sqrt
 
 /**
- * Self-contained OpenGL ES 3.0 (Fast-FP16 + highp Color Math) & ES 2.0 SolClarity™ Ultra 2.1 shader bank.
+ * Self-contained OpenGL ES 3.0 (Fast-FP16 Masks + highp Color/UV Math) & ES 2.0 SolClarity™ Ultra 2.1 shader bank.
  *
  * Zero-LUT, 0-byte VRAM single-pass broadcast pipeline (HEVC, H.264 & AV1 • 360p–4K • 16:9 & 9:16 • SDR & 10-Bit HDR10):
  * 1. Scale-Aware Spatial Clarity Engine (-80% vertex varying traffic vs v1.6.4):
- *    - Downscaling (scaleRatio < 0.95): 5-Tap Adaptive Crisp-RGSS (upgraded BICUBIC 0.16..0.38 & LANCZOS 0.22..0.48)
+ *    - Downscaling (scaleRatio < 0.95): 5-Tap Adaptive Crisp-RGSS (BICUBIC 0.16..0.38 & LANCZOS 0.22..0.48)
  *      delivers razor HUD/edge clarity even with Luma-CAS OFF while suppressing 1px grass/fence shimmer.
  *    - Upscaling (scaleRatio >= 0.95): Precomputed uTexSize clamped 5-tap TMU Bicubic or Lanczos.
  *    - Blur passes: Single-pass 5-Tap Rotated Kawase Blur (-44.4% blur reads, 0 B extra VRAM).
  * 2. Phase-Locked Luminance-Only AMD FidelityFX CAS (Luma-CAS, Y-only, full ±1.0 texel cardinal taps),
- *    2.2px Local 3D Clarity (medium-scale luminance relief inside Sol Cinema / RRR Blockbuster with noise dead-zone,
- *    HUD halo guard & automatic Bilinear/Cool-Mode bypass), and Zero-Extra-Tap Adaptive Dark-Corner Boost.
+ *    2-Tap Symmetric 2.2px Local 3D Clarity (-50% clarity texture bandwidth vs v1.6.6; zero phase shift across
+ *    1080p/2K/4K at 30/60 FPS; noise dead-zone, HUD halo guard & automatic Bilinear/Cool-Mode bypass), and
+ *    Zero-Extra-Tap Adaptive Dark-Corner Boost (blends inner spatial + outer clarity averages).
  * 3. Highp Broadcast Grades with v1.6.2-DNA HDR-ACES Dynamic Range Compression (+23%..+27% indoor shadow lift,
  *    highlight headroom at 0.709 / 0.811, exact 1.000 white, 70% luma / 30% per-channel blend for zero yellow-to-pink shift),
  *    Subtractive Film Color Density & OLED Black Toe Anchor:
@@ -149,7 +150,7 @@ internal object GlShaderBank {
     private fun mix(a: Float, b: Float, t: Float): Float = a + (b - a) * t
 
     /**
-     * Exact 1:1 CPU mirror of v1.6.6 HDR-ACES tone curve:
+     * Exact 1:1 CPU mirror of v1.6.6+ HDR-ACES tone curve:
      * - Deep OLED black toe (0.05 -> 0.039)
      * - v1.6.2-DNA indoor shadow & midtone lift (0.15 -> 0.185, 0.20 -> 0.254, 0.30 -> 0.375, 0.50 -> 0.563)
      * - True HDR highlight headroom (0.70 -> 0.709, 0.85 -> 0.811)
@@ -167,7 +168,7 @@ internal object GlShaderBank {
 
     /**
      * Exact 1:1 CPU mirror of 2.2px Local 3D Clarity (medium-scale luminance relief):
-     * - 0.000 on flat walls (|diff| <= 0.015) and dark shadow noise (centerL <= 0.06)
+     * - 0.000 on flat walls (|diff| <= 0.015), linear ramps, and dark shadow noise (centerL <= 0.06)
      * - 0.000 on sharp 1px white HUD text & crosshairs (|diff| >= 0.45)
      * - Gentle ±0.045 max 3D pop on medium-scale gun barrels, walls & player outlines
      */
@@ -177,7 +178,15 @@ internal object GlShaderBank {
         val noiseGate = smoothstep(0.015f, 0.055f, absDiff)
         val shadowGate = smoothstep(0.06f, 0.18f, centerL)
         val hudGuard = 1.0f - smoothstep(0.22f, 0.45f, absDiff)
-        return (0.22f * diff * noiseGate * shadowGate * hudGuard).coerceIn(-0.045f, 0.045f)
+        return (0.22f * diff * (noiseGate * shadowGate * hudGuard)).coerceIn(-0.045f, 0.045f)
+    }
+
+    /**
+     * Exact 1:1 CPU mirror of v1.6.7 2-Tap Symmetric 2.2px Local 3D Clarity (±vec2(2.2, 2.2) * uTexelStep).
+     * Cancels identically to 0.000 on linear sky/lighting ramps while halving clarity texture bandwidth.
+     */
+    fun computeLocalClarity2TapDeltaCpu(centerL: Float, tapPlusL: Float, tapMinusL: Float): Float {
+        return computeLocalClarityDeltaCpu(centerL, 0.5f * (tapPlusL + tapMinusL))
     }
 
     fun computeCrispRgssLumaCpu(
@@ -342,7 +351,7 @@ internal object GlShaderBank {
     }
 
     /**
-     * Unchoked Grade-Aware AMOLED Vivid 2.0 (v1.6.6):
+     * Unchoked Grade-Aware AMOLED Vivid 2.0:
      * - Standalone (hasCinemaGrade == false): Full flagship Samsung OLED black toe + highlight pop + vivid chroma.
      * - Stacked on Sol Cinema / Esports (hasCinemaGrade == true): Skips duplicate tone S-curve and unlocks rich
      *   +20%..+34% perceptual OLED vibrance with smooth highlight roll-off only above 0.86 luma.
@@ -384,10 +393,11 @@ internal object GlShaderBank {
         val skinGuard = 1.0f - (if (hasCinemaGrade) 0.35f else 0.30f) * isSkin
         val hiRoll = 1.0f - 0.30f * smoothstep(0.86f, 1.00f, tonedL)
         val gradeScale = if (hasCinemaGrade && isBlockbuster) 0.75f else 1.0f
+        val vividWeight = gradeScale * skinGuard * hiRoll
         val satBoost = if (hasCinemaGrade) {
-            1.0f + (0.20f + 0.14f * (1.0f - curSat)) * gradeScale * skinGuard * hiRoll
+            1.0f + (0.20f + 0.14f * (1.0f - curSat)) * vividWeight
         } else {
-            1.0f + (0.24f + 0.18f * (1.0f - curSat)) * skinGuard * hiRoll
+            1.0f + (0.24f + 0.18f * (1.0f - curSat)) * vividWeight
         }
         return floatArrayOf(
             (tonedL + (tr - tonedL) * satBoost).coerceIn(0.0f, 1.0f),
@@ -643,25 +653,25 @@ internal object GlShaderBank {
                 hasDarkAvg = 1.0;
             }
 
-            // 2.2px Local 3D Clarity (runs pre-grade inside Sol Cinema & RRR Blockbuster so flat walls stay exact 0.000;
-            // auto-bypassed on Bilinear / Lite tier / CFR-Safe Cool Mode; reuses its 4 taps for Adaptive Dark-Corner Boost).
+            // v1.6.7 2-Tap Symmetric 2.2px Local 3D Clarity (-50% clarity texture reads across 1080p/2K/4K @ 30/60 FPS):
+            // Runs pre-grade inside Sol Cinema & RRR Blockbuster so flat walls & ramps stay exact 0.000;
+            // auto-bypassed on Bilinear / Lite tier / CFR-Safe Cool Mode; blends with spatial taps for Shadow Boost.
             if (uGradeMode > 0.5 && uGradeMode < 2.5 && uSpatialMode > 0.5) {
                 highp vec2 cStep = uTexelStep * 2.2;
                 highp vec3 c1 = TEX_FETCH(sTexture, sampleUv + cStep).rgb;
                 highp vec3 c2 = TEX_FETCH(sTexture, sampleUv - cStep).rgb;
-                highp vec3 c3 = TEX_FETCH(sTexture, sampleUv + vec2(cStep.x, -cStep.y)).rgb;
-                highp vec3 c4 = TEX_FETCH(sTexture, sampleUv + vec2(-cStep.x, cStep.y)).rgb;
-                highp vec3 clarityAvg = 0.25 * (c1 + c2 + c3 + c4);
+                highp vec3 clarityAvg = 0.5 * (c1 + c2);
                 highp float centerL = dot(col, kLuma);
                 highp float avgL = dot(clarityAvg, kLuma);
                 highp float diff = centerL - avgL;
                 highp float absDiff = abs(diff);
-                highp float noiseGate = smoothstep(0.015, 0.055, absDiff);
-                highp float shadowGate = smoothstep(0.06, 0.18, centerL);
-                highp float hudGuard = 1.0 - smoothstep(0.22, 0.45, absDiff);
-                highp float dL = clamp(0.22 * diff * noiseGate * shadowGate * hudGuard, -0.045, 0.045);
+                mediump float noiseGate = smoothstep(0.015, 0.055, absDiff);
+                mediump float shadowGate = smoothstep(0.06, 0.18, centerL);
+                mediump float hudGuard = 1.0 - smoothstep(0.22, 0.45, absDiff);
+                mediump float clarityMask = noiseGate * shadowGate * hudGuard;
+                highp float dL = clamp(0.22 * diff * clarityMask, -0.045, 0.045);
                 col = clamp(col + vec3(dL), 0.0, 1.0);
-                darkAvg = clarityAvg;
+                darkAvg = (hasDarkAvg > 0.5) ? (0.5 * (darkAvg + clarityAvg)) : clarityAvg;
                 hasDarkAvg = 1.0;
             }
 
@@ -678,7 +688,7 @@ internal object GlShaderBank {
                     avg = 0.25 * (n + s + e + w);
                 }
                 highp float ambLuma = dot(0.5 * (col + avg), kLuma);
-                highp float darkMask = 1.0 - smoothstep(0.08, 0.44, ambLuma);
+                mediump float darkMask = 1.0 - smoothstep(0.08, 0.44, ambLuma);
                 col = clamp(col + (0.24 * darkMask) * col * (1.0 - col) * (1.0 - col), 0.0, 1.0);
             }
 
@@ -704,16 +714,17 @@ internal object GlShaderBank {
                 highp float curSat = max(toned.r, max(toned.g, toned.b)) - min(toned.r, min(toned.g, toned.b));
                 highp float rgDiff = max(toned.r - toned.g, 0.0);
                 highp float gbDiff = max(toned.g - toned.b, 0.0);
-                highp float isSkin = smoothstep(0.02, 0.14, rgDiff) *
+                mediump float isSkin = smoothstep(0.02, 0.14, rgDiff) *
                     smoothstep(0.02, 0.12, gbDiff) *
                     (1.0 - smoothstep(0.32, 0.55, rgDiff)) *
                     (1.0 - smoothstep(0.24, 0.42, gbDiff));
-                highp float skinGuard = 1.0 - ((uGradeMode > 0.5) ? 0.35 : 0.30) * isSkin;
-                highp float hiRoll = 1.0 - 0.30 * smoothstep(0.86, 1.00, tonedL);
-                highp float gradeScale = (uGradeMode > 1.5 && uGradeMode < 2.5) ? 0.75 : 1.0;
+                mediump float skinGuard = 1.0 - ((uGradeMode > 0.5) ? 0.35 : 0.30) * isSkin;
+                mediump float hiRoll = 1.0 - 0.30 * smoothstep(0.86, 1.00, tonedL);
+                mediump float gradeScale = (uGradeMode > 1.5 && uGradeMode < 2.5) ? 0.75 : 1.0;
+                mediump float vividWeight = gradeScale * skinGuard * hiRoll;
                 highp float satBoost = (uGradeMode > 0.5)
-                    ? (1.0 + (0.20 + 0.14 * (1.0 - curSat)) * gradeScale * skinGuard * hiRoll)
-                    : (1.0 + (0.24 + 0.18 * (1.0 - curSat)) * skinGuard * hiRoll);
+                    ? (1.0 + (0.20 + 0.14 * (1.0 - curSat)) * vividWeight)
+                    : (1.0 + (0.24 + 0.18 * (1.0 - curSat)) * vividWeight);
                 col = clamp(vec3(tonedL) + (toned - vec3(tonedL)) * satBoost, 0.0, 1.0);
             }
 
@@ -765,7 +776,7 @@ internal object GlShaderBank {
                 neighborAvg = rgss;
                 hasNeighborAvg = 1.0;
 
-                highp float tRatio = smoothstep(0.45, 0.95, r);
+                mediump float tRatio = smoothstep(0.45, 0.95, r);
                 highp vec3 baseCol = mix(rgss, c, mix(0.35, 0.70, tRatio));
 
                 highp vec3 kLuma = vec3(0.2126, 0.7152, 0.0722);
@@ -777,19 +788,19 @@ internal object GlShaderBank {
                 highp float rgssL = 0.25 * (t1L + t2L + t3L + t4L);
                 highp float baseL = dot(baseCol, kLuma);
 
-                highp float wNegBase = (uSpatialMode < 1.5) ? mix(0.16, 0.38, tRatio) : mix(0.22, 0.48, tRatio);
-                highp float wNeg = wNegBase * (1.0 - 0.35 * clamp(uSharpen, 0.0, 1.0));
+                mediump float wNegBase = (uSpatialMode < 1.5) ? mix(0.16, 0.38, tRatio) : mix(0.22, 0.48, tRatio);
+                mediump float wNeg = wNegBase * (1.0 - 0.35 * clamp(uSharpen, 0.0, 1.0));
 
                 highp float mn4 = min(min(t1L, t2L), min(t3L, t4L));
                 highp float mx4 = max(max(t1L, t2L), max(t3L, t4L));
-                highp float spikeAllow = mix(0.15, 0.65, tRatio);
+                mediump float spikeAllow = mix(0.15, 0.65, tRatio);
                 highp float loBound = mix(mn4, min(mn4, cL), spikeAllow);
                 highp float hiBound = mix(mx4, max(mx4, cL), spikeAllow);
                 highp float crispL = clamp(cL + wNeg * (cL - rgssL), loBound, hiBound);
                 return clamp(baseCol + vec3(crispL - baseL), 0.0, 1.0);
             }
 
-            // Crisp 5-tap upscalers (precomputed uTexSize eliminates ~221M vec2 divisions/sec at 1440p60)
+            // Crisp 5-tap upscalers (precomputed uTexSize eliminates ~221M vec2 divisions/sec at 1440p60 & ~498M/sec at 4K60)
             highp vec2 coord = uv * uTexSize - 0.5;
             highp vec2 f = fract(coord);
             highp vec2 sf = f * f * (3.0 - 2.0 * f);
