@@ -92,7 +92,7 @@ data class BenchmarkSnapshot(
 
 object DiagnosticsLogger {
 
-    const val ENGINE_VERSION = "v1.6.6"
+    const val ENGINE_VERSION = "v1.6.7"
     const val RECONNECT_FRESH_WINDOW_MS = 180_000L // 3 minutes (60s checkpoint + OS restart headroom)
 
     // Standard AOSP ApplicationExitInfo reason codes (kept as pure constants for Android 10 & JVM unit test safety)
@@ -141,7 +141,7 @@ object DiagnosticsLogger {
     @Volatile private var lastAiClutchRealtimeMs: Long = 0L
     @Volatile private var finalMicStatusSnapshot: String = ""
 
-    // Cached sysfs SoC thermal zone indices (avoids repeating 26 SELinux-blocked stat() syscalls every 2s on Main Thread)
+    // Cached sysfs SoC thermal zone indices (avoids repeating 26 SELinux-blocked stat() syscalls on Main Thread)
     @Volatile private var cachedSocThermalZones: IntArray = IntArray(0)
     @Volatile private var socThermalZonesProbed: Boolean = false
     @Volatile private var lastSocTempPollRealtimeMs: Long = 0L
@@ -407,6 +407,14 @@ object DiagnosticsLogger {
         sessionEndMs = 0L
         isSessionFinalized = false
         activeOverlaysDesc = "None"
+        startTempC = 0f
+        peakTempC = 0f
+        worstThermalState = 0
+        lastThermalHeadroom = -1f
+        startPowerSourceLabel = "Battery"
+        lastPowerSourceLabel = "Battery"
+        peakTotalPssMb = 0
+        lastActiveAudioPolicySnapshot = ""
         droppedVideoFrames = 0
         droppedAudioFrames = 0
         reconnectAttempts = 0
@@ -791,8 +799,15 @@ object DiagnosticsLogger {
         }
     }
 
-    fun sampleDeviceHealth(context: Context): Pair<Float, Int> {
-        val health = CodecCapabilityProbe.readLiveHardwareHealth(context)
+    /**
+     * Records thermal, power, battery, and memory telemetry from an already-fetched [LiveHardwareHealth]
+     * snapshot (v1.6.7). Eliminates duplicate Main-Thread hardware scans and redundant 2s AudioManager
+     * Binder IPCs (audio policy snapshots are captured strictly on audio lifecycle events & checkpoints).
+     */
+    fun recordDeviceHealthFromSnapshot(
+        context: Context,
+        health: LiveHardwareHealth
+    ): Pair<Float, Int> {
         val t = health.batteryTempC
         val s = health.thermalStatus
         if (t > peakTempC) peakTempC = t
@@ -807,7 +822,6 @@ object DiagnosticsLogger {
         val battPct = readBatteryPercentage(context)
         if (battPct in 1..100) lastBatteryPercent = battPct
         if (SolStreamService.isBroadcastLive) {
-            captureLiveAudioPolicySnapshot(context)
             val currentMic = micStatusLabel.trim()
             if (currentMic.isNotBlank() && !currentMic.contains("STOPPED", ignoreCase = true)) {
                 finalMicStatusSnapshot = currentMic
@@ -815,6 +829,11 @@ object DiagnosticsLogger {
         }
         sampleMemoryFootprint(forcePssWalk = false)
         return t to s
+    }
+
+    fun sampleDeviceHealth(context: Context): Pair<Float, Int> {
+        val health = CodecCapabilityProbe.readLiveHardwareHealth(context)
+        return recordDeviceHealthFromSnapshot(context, health)
     }
 
     private fun sampleMemoryFootprint(forcePssWalk: Boolean = false) {
