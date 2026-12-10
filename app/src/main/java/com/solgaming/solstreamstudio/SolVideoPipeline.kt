@@ -142,7 +142,7 @@ class SolVideoPipeline(private val context: Context) {
     @Volatile var keyboardBlurActive: Boolean = false
 
     /**
-     * CFR-Safe Thermal Cool Mode (v1.6.5):
+     * CFR-Safe Thermal Cool Mode (v1.6.5+):
      * Keeps output strictly locked at constant 60.00 FPS CFR (zero YouTube mobile flicker!) while
      * dropping capture & texture pulls to 30 Hz (bit-identical zero-motion HEVC SKIP blocks on odd frames)
      * and switching scaler consistently to 1-tap BILINEAR with Sharpen OFF.
@@ -165,7 +165,7 @@ class SolVideoPipeline(private val context: Context) {
         private set
     @Volatile var lastSentVideoPtsUs: Long = -1L
         private set
-    @Volatile var activeGlEngineSummary: String = "OpenGL ES 3.0 SolClarity™ Ultra 2.0"
+    @Volatile var activeGlEngineSummary: String = "OpenGL ES 3.0 SolClarity™ Ultra 2.1"
         private set
 
     @Volatile var onFatalPipelineError: ((String) -> Unit)? = null
@@ -1556,7 +1556,7 @@ class SolVideoPipeline(private val context: Context) {
                 virtualDisplay = createdVd
             }
 
-            val summary = "OpenGL ES $glClientVer.0 SolClarity™ Ultra 2.0" + (if (actual10BitEgl) " (10-Bit HLG10)" else "")
+            val summary = "OpenGL ES $glClientVer.0 SolClarity™ Ultra 2.1" + (if (actual10BitEgl) " (10-Bit HLG10)" else "")
             activeGlEngineSummary = summary
             initNotified = true
             onEglInitialized(
@@ -1840,6 +1840,7 @@ class SolVideoPipeline(private val context: Context) {
                     loadedPngTuberGender = ""
                 }
 
+                // Release ~8.3 MB BRB / Starting Soon scene texture immediately when returning to LIVE
                 if (sceneNow != "LIVE") {
                     val wantKey = "$sceneNow:$isVerticalPrimary:${liveBannerText.trim()}"
                     if (sceneTexId == 0 || loadedSceneSlotKey != wantKey) {
@@ -1859,6 +1860,10 @@ class SolVideoPipeline(private val context: Context) {
                         bmp.recycle()
                         loadedSceneSlotKey = wantKey
                     }
+                } else if (sceneTexId != 0 || loadedSceneSlotKey.isNotEmpty()) {
+                    GlShaderBank.deleteTexture2d(sceneTexId)
+                    sceneTexId = 0
+                    loadedSceneSlotKey = ""
                 }
 
                 if (liveOverlayImageEnabled) {
@@ -2583,7 +2588,7 @@ class SolVideoPipeline(private val context: Context) {
             }
         }
 
-        // 1. Game Frame + 5-Tap Adaptive Crisp-RGSS / Bicubic / Lanczos + Luma-CAS + Cinema + AMOLED Vivid 2.0 + HLG10
+        // 1. Game Frame + 5-Tap Adaptive Crisp-RGSS / Bicubic / Lanczos + Luma-CAS + 2-Tap 2.2px Clarity + Cinema + AMOLED Vivid 2.0 + HLG10
         val mainScaleRatio = computeFramingMatrixAndScaleRatio(
             mvp = mvpMatrix,
             srcW = srcW,
@@ -3145,7 +3150,9 @@ class SolVideoPipeline(private val context: Context) {
         onEncodedVideo: (ByteBuffer, MediaCodec.BufferInfo) -> Unit
     ) {
         val bufferInfo = MediaCodec.BufferInfo()
-        val packetPool = Array(6) { ByteBuffer.allocateDirect(786_432) }
+        val maxDimPx = if (isPrimaryStream) max(primaryOutW, primaryOutH) else 1920
+        val initialSlotBytes = resolveInitialPacketPoolSlotBytes(maxDimPx)
+        val packetPool = Array(6) { ByteBuffer.allocateDirect(initialSlotBytes) }
         val infoPool = Array(6) { MediaCodec.BufferInfo() }
         var poolIdx = 0
 
@@ -3530,14 +3537,23 @@ class SolVideoPipeline(private val context: Context) {
         private val HDR10_LOUPE_BORDER_RGB = GlShaderBank.applySdrGraphicsToHdr10HlgCpu(0.0f, 0.72f, 0.90f)
 
         /**
-         * CFR-Safe Output Cadence (v1.6.5):
+         * Adaptive Native DirectByteBuffer pool slot size (v1.6.7):
+         * Uses 256 KB slots for <=1080p streams (saving ~3.1 MB native RAM per encoder; auto-grows if a
+         * giant keyframe ever exceeds capacity) and 768 KB slots for 2K/4K streams.
+         */
+        internal fun resolveInitialPacketPoolSlotBytes(maxDimPx: Int): Int {
+            return if (maxDimPx <= 1920) 262_144 else 786_432
+        }
+
+        /**
+         * CFR-Safe Output Cadence (v1.6.5+):
          * Always preserves constant targetFps output across LIVE, Cool Mode, BRB, and STARTING_SOON
          * so YouTube's mobile HLS/DASH player never enters VFR flicker loops.
          */
         internal fun resolveCfrOutputFps(targetFps: Int): Int = if (targetFps <= 30) 30 else 60
 
         /**
-         * CFR-Safe Capture Cadence (v1.6.5):
+         * CFR-Safe Capture Cadence (v1.6.5+):
          * Drops capture sampling to 30 Hz during Cool Mode or static BRB/STARTING_SOON scenes
          * while output remains strictly locked at 60.00 FPS CFR (zero-motion HEVC SKIP frames).
          */
@@ -3555,7 +3571,7 @@ class SolVideoPipeline(private val context: Context) {
         }
 
         /**
-         * Pure framing scale helper used to drive both the OpenGL MVP matrix and SolClarity™ Ultra 2.0's
+         * Pure framing scale helper used to drive both the OpenGL MVP matrix and SolClarity™ Ultra 2.1's
          * exact visible pixel ratio (scaleRatio < 0.95 -> Crisp-RGSS, >= 0.95 -> Bicubic/Lanczos).
          */
         internal fun computeFramingNdcScale(
@@ -3695,7 +3711,7 @@ class SolVideoPipeline(private val context: Context) {
         }
 
         /**
-         * 3-Tier SolShorts™ Capture Cooler (v1.6.5, gated strictly to <=1080p vertical outputs):
+         * 3-Tier SolShorts™ Capture Cooler (v1.6.5+, gated strictly to <=1080p vertical outputs):
          * - FILL or SMART >= 175% -> 1920 long side (1920x886, -33% BW vs 2340x1080; zero upscaling on extreme zoom).
          * - SMART 135%..160% OR active Tactical Loupes -> 1760 long side (1760x812, -43.5% BW, -16% cooler vs 1920x886;
          *   at SMART 150% gives 1620 / 1760 = 0.920 zero upscaling paired with Crisp-RGSS!).
@@ -3971,14 +3987,34 @@ class SolVideoPipeline(private val context: Context) {
                 if (startLong >= 2560 && (report.supports1440p30 || report.supports1440p60)) {
                     add(Triple(2560, 1440, 30))
                 }
-                if (report.supports1080p60 && startFps >= 60) add(Triple(1920, 1080, 60))
-                if (report.supports1080p30 || report.supports1080p60) add(Triple(1920, 1080, 30))
-                if (report.supports720p60 && startFps >= 60) add(Triple(1280, 720, 60))
-                if (report.supports720p30 || report.supports720p60) add(Triple(1280, 720, 30))
-                if (report.supports480p60 && startFps >= 60) add(Triple(854, 480, 60))
-                if (report.supports480p30 || report.supports480p) add(Triple(854, 480, 30))
-                if (report.supports360p60 && startFps >= 60) add(Triple(640, 360, 60))
-                if (report.supports360p30 || report.supports360p) add(Triple(640, 360, 30))
+                if (startLong >= 1920 && report.supports1080p60 && startFps >= 60) {
+                    add(Triple(1920, 1080, 60))
+                }
+                if (startLong >= 1920 && (report.supports1080p30 || report.supports1080p60)) {
+                    add(Triple(1920, 1080, 30))
+                }
+                if (startLong >= 1280 && report.supports720p60 && startFps >= 60) {
+                    add(Triple(1280, 720, 60))
+                }
+                if (startLong >= 1280 && (report.supports720p30 || report.supports720p60)) {
+                    add(Triple(1280, 720, 30))
+                }
+                if (startLong >= 800 && report.supports480p60 && startFps >= 60) {
+                    add(Triple(854, 480, 60))
+                }
+                if (startLong >= 800 && (report.supports480p30 || report.supports480p)) {
+                    add(Triple(854, 480, 30))
+                }
+                if (report.supports360p60 && startFps >= 60) {
+                    add(Triple(640, 360, 60))
+                }
+                if (report.supports360p30 || report.supports360p) {
+                    add(Triple(640, 360, 30))
+                }
+                // Last-resort safety net ONLY if a sub-720p request fails on an encoder enforcing >=720p
+                if (startLong < 1280 && (report.supports720p30 || report.supports720p60)) {
+                    add(Triple(1280, 720, 30))
+                }
             }
             return allTiers.distinct()
         }
