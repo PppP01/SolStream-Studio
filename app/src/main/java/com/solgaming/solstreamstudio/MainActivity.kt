@@ -11,6 +11,7 @@ package com.solgaming.solstreamstudio
 import android.Manifest
 import android.app.Activity
 import android.content.ClipboardManager
+import android.content.ComponentCallbacks2
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -151,7 +152,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnNetTest: Button
     private lateinit var tvNetTestResult: TextView
 
-    // Card 3: SolClarity™ Ultra 2.0 Video Engine, Segmented Pills, Compact Live Status Line, Visuals & Pro Overlays
+    // Card 3: SolClarity™ Ultra 2.1 Video Engine, Segmented Pills, Compact Live Status Line, Visuals & Pro Overlays
     private val resPillButtons = mutableMapOf<Int, Button>()
     private val codecPillButtons = mutableMapOf<String, Button>()
     private val fpsPillButtons = mutableMapOf<Int, Button>()
@@ -250,6 +251,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnBenchmarkApp: Button
 
     private val dashboardStopResetRunnable = Runnable {
+        lastDashboardStopTapMs = 0L
         if (!isFinishing && !isDestroyed && SolStreamService.isBroadcastLive && ::btnGoLive.isInitialized) {
             btnGoLive.text = "⏹ STOP LIVE STREAM"
         }
@@ -368,8 +370,6 @@ class MainActivity : AppCompatActivity() {
         micOptions = CodecCapabilityProbe.listAvailableMicInputs(this)
 
         setContentView(buildDashboardUi())
-
-        SolStreamService.onStateChangedListener = serviceStateListener
         refreshAllUi()
 
         CodecCapabilityProbe.scanDeviceAsync(this, forceRefresh = false) { verifiedScan ->
@@ -389,6 +389,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        // Attach live listener strictly while Activity is visible (eliminates ~4,500 hidden redraws per marathon)
+        SolStreamService.onStateChangedListener = serviceStateListener
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         applyResponsiveContainerPadding()
@@ -406,16 +412,40 @@ class MainActivity : AppCompatActivity() {
     override fun onPause() {
         uiHandler.removeCallbacks(idleTelemetryRefreshRunnable)
         try {
-            saveVaultInputs(showToast = false)
+            saveVaultInputs(showToast = false, refreshUi = false)
         } catch (_: Exception) {
         }
         super.onPause()
     }
 
     override fun onStop() {
+        uiHandler.removeCallbacks(idleTelemetryRefreshRunnable)
+        uiHandler.removeCallbacks(dashboardStopResetRunnable)
+        lastDashboardStopTapMs = 0L
+        if (SolStreamService.onStateChangedListener === serviceStateListener) {
+            SolStreamService.onStateChangedListener = null
+        }
         // Android 17 Background Audio Hardening: stop offline 10s Mic Test AudioTrack/AudioRecord in background
         SolDualAudioEngine.stopOfflineMicTestIfActive()
         super.onStop()
+    }
+
+    /**
+     * Android 15–17 Modern Memory Trim Hook (TRIM_MEMORY_UI_HIDDEN / TRIM_MEMORY_BACKGROUND):
+     * Drops transient dashboard caches and detaches hidden UI callbacks when switching into games
+     * so SolStream stays well inside Android 17's tighter background MemoryLimiter budget.
+     */
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (shouldTrimHiddenDashboardUi(level)) {
+            uiHandler.removeCallbacks(idleTelemetryRefreshRunnable)
+            uiHandler.removeCallbacks(dashboardStopResetRunnable)
+            lastDashboardStopTapMs = 0L
+            if (SolStreamService.onStateChangedListener === serviceStateListener) {
+                SolStreamService.onStateChangedListener = null
+            }
+            micOptions = emptyList()
+        }
     }
 
     override fun onDestroy() {
@@ -1043,10 +1073,10 @@ class MainActivity : AppCompatActivity() {
         cardStream.addView(tvNetTestResult)
         container.addView(cardStream)
 
-        // === CARD 3: SOLCLARITY™ ULTRA 2.0 VIDEO ENGINE, DIRECT-TAP PILLS, SOLSHORTS™ & PRO OVERLAYS ===
+        // === CARD 3: SOLCLARITY™ ULTRA 2.1 VIDEO ENGINE, DIRECT-TAP PILLS, SOLSHORTS™ & PRO OVERLAYS ===
         val cardVideo = sectionCard(
             heading = "3. Video Engine (360p–4K60 • 0.5–100M)",
-            engineBadge = "SOLCLARITY™ 2.0",
+            engineBadge = "SOLCLARITY™ 2.1",
             badgeHex = "#2979FF"
         )
         cardVideo.addView(
@@ -1190,7 +1220,7 @@ class MainActivity : AppCompatActivity() {
         cardVideo.addView(buttonRow(btnRateControl, btnAbr))
         cardVideo.addView(buttonRow(btnUpscaler, btnSmartZoom))
 
-        cardVideo.addView(labelText("Stackable Single-Pass SolClarity™ Ultra 2.0 Filters (0% CPU • SDR & HDR10):"))
+        cardVideo.addView(labelText("Stackable Single-Pass SolClarity™ Ultra 2.1 Filters (0% CPU • SDR & HDR10):"))
         btnFilmic = actionButton("", "#101929") { cycleCinemaGrade() }
         btnAmoledVivid = actionButton("", "#101929") { toggleAmoledVivid() }
         btnShadowBoost = actionButton("", "#101929") {
@@ -1588,7 +1618,7 @@ class MainActivity : AppCompatActivity() {
 
         // === FOOTER ===
         val footer = TextView(this).apply {
-            text = "ॐ नमः शिवाय\nMade by Sol (@Sol_CODM) • SolApex™ HyperStream v$appVersionName (SolClarity™ Ultra 2.0 • SolLuxe™ 3.0 Pure • SolRelay Omega • SolCodec)"
+            text = "ॐ नमः शिवाय\nMade by Sol (@Sol_CODM) • SolApex™ HyperStream v$appVersionName (SolClarity™ Ultra 2.1 • SolLuxe™ 3.0 Pure • SolRelay Omega • SolCodec)"
             setTextColor(Color.parseColor("#64748B"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             gravity = Gravity.CENTER
@@ -1905,7 +1935,6 @@ class MainActivity : AppCompatActivity() {
             btnProtectAction.background = roundedDrawable("#F59E0B", "#FDE68A")
         }
 
-        val idleHealth = CodecCapabilityProbe.readLiveHardwareHealth(this)
         tvLiveBanner.text = when {
             SolStreamService.needsProjectionReapproval ->
                 "STATUS: Screen capture paused by Android (lock/system). Tap orange button below to re-approve!"
@@ -1914,7 +1943,7 @@ class MainActivity : AppCompatActivity() {
             SolStreamService.isBenchmarkRunning ->
                 "STATUS: Passive Benchmark Recording Thermal & RAM for $benchmarkTargetAppName..."
             else ->
-                "STATUS: ${idleHealth.toIdleStatusBanner()}"
+                "STATUS: ${CodecCapabilityProbe.readLiveHardwareHealth(this).toIdleStatusBanner()}"
         }
         btnReapproveCapture.visibility = if (SolStreamService.needsProjectionReapproval) View.VISIBLE else View.GONE
 
@@ -2400,9 +2429,16 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (isLive) {
-            btnGoLive.text = "⏹ STOP LIVE STREAM"
+            val stopConfirmActive = lastDashboardStopTapMs > 0L &&
+                (SystemClock.uptimeMillis() - lastDashboardStopTapMs) < 2500L
+            btnGoLive.text = if (stopConfirmActive) {
+                "⚠️ TAP AGAIN WITHIN 2.5s TO STOP LIVE STREAM"
+            } else {
+                "⏹ STOP LIVE STREAM"
+            }
             btnGoLive.background = roundedDrawable("#B71C1C", "#FF1744")
         } else {
+            lastDashboardStopTapMs = 0L
             btnGoLive.text = "GO LIVE — START STREAM"
             btnGoLive.background = roundedDrawable("#00695C", "#00E5FF")
         }
@@ -2473,7 +2509,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // === SOLCLARITY™ ULTRA 2.0 CINEMA GRADE, VIVID 2.0 & 5-STEP KELVIN HANDLERS ===
+    // === SOLCLARITY™ ULTRA 2.1 CINEMA GRADE, VIVID 2.0 & 5-STEP KELVIN HANDLERS ===
     private fun cycleCinemaGrade() {
         val order = KeystoreVault.CINEMA_GRADE_ORDER
         val cur = KeystoreVault.sanitizeCinemaGradeMode(settings.cinemaGradeMode)
@@ -3081,7 +3117,8 @@ class MainActivity : AppCompatActivity() {
     // === VAULT & KEY VISIBILITY ACTIONS ===
     private fun saveVaultInputs(
         showToast: Boolean,
-        autoEnableShortsIfNewlyAdded: Boolean = true
+        autoEnableShortsIfNewlyAdded: Boolean = true,
+        refreshUi: Boolean = true
     ): Boolean {
         if (!::etRtmpsUrl.isInitialized ||
             !::etStreamKey.isInitialized ||
@@ -3161,7 +3198,9 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        refreshAllUi()
+        if (refreshUi) {
+            refreshAllUi()
+        }
 
         if (!allSavedOk) {
             if (showToast) {
@@ -3526,9 +3565,14 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if (SolStreamService.isBenchmarkRunning) {
-            startService(Intent(this, SolStreamService::class.java).apply {
-                action = SolStreamService.ACTION_STOP_STREAM
-            })
+            val liveSvc = SolStreamService.instance
+            if (liveSvc != null) {
+                liveSvc.stopLiveBroadcast("Stopped benchmark from dashboard")
+            } else {
+                startService(Intent(this, SolStreamService::class.java).apply {
+                    action = SolStreamService.ACTION_STOP_STREAM
+                })
+            }
             return
         }
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -3787,6 +3831,10 @@ class MainActivity : AppCompatActivity() {
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
 
     companion object {
+        internal fun shouldTrimHiddenDashboardUi(trimLevel: Int): Boolean {
+            return trimLevel >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
+        }
+
         internal fun formatCinemaGradeButtonLabel(mode: String): String {
             return when (KeystoreVault.sanitizeCinemaGradeMode(mode)) {
                 "SOL_CINEMA" -> "Cinema: Sol Cinema"
