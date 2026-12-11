@@ -53,8 +53,8 @@ android {
         applicationId = "com.solgaming.solstreamstudio"
         minSdk = 29
         targetSdk = 36
-        versionCode = 22
-        versionName = "1.6.7"
+        versionCode = 23
+        versionName = "1.6.8"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
