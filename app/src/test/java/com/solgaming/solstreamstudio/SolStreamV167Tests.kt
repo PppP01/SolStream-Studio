@@ -34,6 +34,14 @@ class SolStreamV167Tests {
 
         val darkEdge = GlShaderBank.computeLocalClarity2TapDeltaCpu(0.30f, 0.44f, 0.44f)
         assertTrue("2-tap dark 3D edge ($darkEdge) must deepen gently in [-0.035..-0.025]", darkEdge in -0.035f..-0.025f)
+
+        // 4. v1.6.8 65/35 Hybrid 360° Clarity: exact 0.000 on ramps/HUD/dark noise + recovers 45° ridge blind spot
+        assertEquals(0.0f, GlShaderBank.computeLocalClarityHybridDeltaCpu(0.50f, 0.35f, 0.65f, 0.50f), 1e-6f)
+        assertEquals(0.0f, GlShaderBank.computeLocalClarityHybridDeltaCpu(0.04f, 0.14f, 0.14f, 0.14f), 1e-6f)
+        assertEquals(0.0f, GlShaderBank.computeLocalClarityHybridDeltaCpu(0.95f, 0.25f, 0.25f, 0.25f), 1e-6f)
+        assertEquals(0.0f, GlShaderBank.computeLocalClarity2TapDeltaCpu(0.45f, 0.45f, 0.45f), 1e-6f)
+        val diagRidgeHybrid = GlShaderBank.computeLocalClarityHybridDeltaCpu(0.45f, 0.45f, 0.45f, 0.325f)
+        assertTrue("Hybrid 360° Clarity must lift 45° diagonal ridge ($diagRidgeHybrid) in [0.006..0.010]", diagRidgeHybrid in 0.006f..0.010f)
     }
 
     @Test
@@ -91,6 +99,9 @@ class SolStreamV167Tests {
 
     @Test
     fun streamServiceV167_10sHardwareHealthCadenceAnd30sBypassPdStartPromotion() {
+        // 0. v1.6.8 90-second SolTempGuard™ minimum hold matches Stage 2 Cool Mode
+        assertEquals(90_000L, SolStreamService.SOL_TEMP_GUARD_MIN_HOLD_MS)
+
         // 1. 10-second full hardware health poll gate
         assertTrue(SolStreamService.shouldPollFullHardwareHealth(0L, 2_000L))
         assertFalse(SolStreamService.shouldPollFullHardwareHealth(10_000L, 12_000L))
@@ -147,7 +158,7 @@ class SolStreamV167Tests {
 
     @Test
     fun diagnosticsLoggerV167_versionAndAndroid17MemoryLimiterExitVerdicts() {
-        assertEquals("v1.6.7", DiagnosticsLogger.ENGINE_VERSION)
+        assertEquals("v1.6.8", DiagnosticsLogger.ENGINE_VERSION)
         assertEquals(105.0f, DiagnosticsLogger.parseThermalZoneTempC(1050L), 0.01f)
 
         val memLimitSummary = DiagnosticsLogger.formatApplicationExitSummary(
