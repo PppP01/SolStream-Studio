@@ -130,7 +130,7 @@ class SolStreamService : AccessibilityService() {
     private var appCpuSamplesSum: Long = 0L
     private var appCpuSamplesCount: Long = 0L
 
-    // Thermal stages: Stage 1 SolTempGuard™ (-15% QP-saturated with 6s dwell & 45s hold) + Stage 2 CFR-Safe Cool Mode (-35% + 30 Hz capture)
+    // Thermal stages: Stage 1 SolTempGuard™ (-15% QP-saturated with 6s dwell & 90s hold) + Stage 2 CFR-Safe Cool Mode (-35% + 30 Hz capture)
     private var userManuallyOverrodeSharp = false
     private var manualCoolModeEnabled = false
     private var autoThermalCoolModeActive = false
@@ -641,6 +641,12 @@ class SolStreamService : AccessibilityService() {
         sessionStartedElapsedMs = nowStartMs
         lastHardwareHealthPollElapsedMs = nowStartMs
         lastCheckpointSavedElapsedMs = nowStartMs
+        prevProcessCpuTimeMs = Process.getElapsedCpuTime()
+        prevProcessSampleWallMs = nowStartMs
+        lastAppCpuPercent = 4
+        peakAppCpuPercent = 4
+        appCpuSamplesSum = 0L
+        appCpuSamplesCount = 0L
 
         archiveUnfinishedCheckpointIfPresent()
         DiagnosticsLogger.startNewSession(
@@ -810,23 +816,30 @@ class SolStreamService : AccessibilityService() {
         if (!logTag.isNullOrBlank() && !logMsg.isNullOrBlank()) {
             DiagnosticsLogger.log(logTag, logMsg)
         }
-        if (sessionGen == connectionSessionGen.get()) {
-            broadcastStarting.set(false)
-        }
-        for (aux in auxToStop) {
-            try { aux.stop() } catch (_: Exception) {}
-        }
-        try { compToStop?.stop() } catch (_: Exception) {}
-        try { aEngine?.stopStreamingAudio() } catch (_: Exception) {}
-        try { vPipeline?.stopPipeline() } catch (_: Exception) {}
-        try { projection.stop() } catch (_: Exception) {}
-        if (mediaProjection === projection) {
-            mediaProjection = null
-        }
-        val wl = wifiLock
-        if (sessionGen == connectionSessionGen.get() && wl != null) {
-            wifiLock = null
-            try { if (wl.isHeld) wl.release() } catch (_: Exception) {}
+        try {
+            if (sessionGen == connectionSessionGen.get()) {
+                rtmpClient = null
+            }
+            for (aux in auxToStop) {
+                try { aux.stop() } catch (_: Exception) {}
+            }
+            try { compToStop?.stop() } catch (_: Exception) {}
+            try { aEngine?.stopStreamingAudio() } catch (_: Exception) {}
+            try { vPipeline?.stopPipeline() } catch (_: Exception) {}
+            try { projection.stop() } catch (_: Exception) {}
+            if (mediaProjection === projection) {
+                mediaProjection = null
+            }
+            val wl = wifiLock
+            if (sessionGen == connectionSessionGen.get() && wl != null) {
+                wifiLock = null
+                try { if (wl.isHeld) wl.release() } catch (_: Exception) {}
+            }
+        } finally {
+            // Release startup lock ONLY after audio, video, projection & Wi-Fi lock teardown completes
+            if (sessionGen == connectionSessionGen.get()) {
+                broadcastStarting.set(false)
+            }
         }
 
         mainHandler.post {
@@ -1951,7 +1964,7 @@ class SolStreamService : AccessibilityService() {
                 }
 
                 // 3-Stage Thermal Governor:
-                // Stage 1: SolTempGuard™ (MODERATE + headroom >= 0.88 + Avg QP in 1..15 for 6s -> -15% ceiling, 45s hold, sustained QP >= 22 exit)
+                // Stage 1: SolTempGuard™ (MODERATE + headroom >= 0.88 + Avg QP in 1..15 for 6s -> -15% ceiling, 90s hold, sustained QP >= 22 exit)
                 // Stage 2: CFR-Safe Cool Mode (SEVERE -> locked 60 FPS CFR + 30 Hz capture + 1-tap BILINEAR + -35% ceiling)
                 // Stage 3: CRITICAL -> pause secondary companion first
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -2066,7 +2079,7 @@ class SolStreamService : AccessibilityService() {
                         }
                     }
 
-                    // Stage 1: SolTempGuard™ Predictive QP-Saturated Cushion (6s dwell, 45s min hold, sustained QP >= 22 exit, ABR/queue-safe)
+                    // Stage 1: SolTempGuard™ Predictive QP-Saturated Cushion (6s dwell, 90s min hold, sustained QP >= 22 exit, ABR/queue-safe)
                     val anyStage2CoolActive = autoThermalCoolModeActive || autoThermalNative30BitrateTrimActive || manualCoolModeEnabled
                     val tempGuardCushionBps = computeThermalBitrateCeilingBps(
                         maxConfiguredBps = maxConfiguredBitrateBps,
@@ -3027,7 +3040,7 @@ class SolStreamService : AccessibilityService() {
 
         internal const val SOL_TEMP_GUARD_ENTRY_STREAK_TICKS = 3      // 3 x 2s = 6s entry dwell
         internal const val SOL_TEMP_GUARD_EXIT_QP_STREAK_TICKS = 3    // 3 x 2s = 6s sustained QP >= 22 exit
-        internal const val SOL_TEMP_GUARD_MIN_HOLD_MS = 45_000L       // 45s minimum hold once engaged (except < MODERATE)
+        internal const val SOL_TEMP_GUARD_MIN_HOLD_MS = 90_000L       // 90s minimum hold once engaged (except < MODERATE)
         internal const val SOL_TEMP_GUARD_MAX_ENTRY_QUEUE_FRAMES = 20 // never engage during Wi-Fi queue buildup
 
         internal data class SolTempGuardState(
@@ -3085,7 +3098,7 @@ class SolStreamService : AccessibilityService() {
         }
 
         /**
-         * 10-second full hardware health polling gate (v1.6.7):
+         * 10-second full hardware health polling gate (v1.6.7+):
          * Cuts BatteryManager + ActivityManager.getMemoryInfo Binder IPCs by -80%..90% while keeping
          * network queue, Ping Guard ABR, and thermal status checks on the fast 2s cadence.
          */
@@ -3115,11 +3128,11 @@ class SolStreamService : AccessibilityService() {
         }
 
         /**
-         * Stage 1 SolTempGuard™ Predictive QP-Saturated Cushion (v1.6.6+ anti-flap hysteresis):
+         * Stage 1 SolTempGuard™ Predictive QP-Saturated Cushion (v1.6.8 anti-flap hysteresis):
          * - Immediate release if Stage 2 Cool Mode activates, thermal drops below MODERATE, or avgQp is unavailable (Android 10-12).
          * - Entry requires 3 consecutive 2s ticks (6s) of MODERATE+ && headroom >= 0.88 && avgQp in 1..15 && LIVE scene
          *   && sendQueueFrames <= 20 && activeBitrateBps > cushionedCeilingBps (never triggers while ABR is already lower).
-         * - Once engaged, holds for at least 45s (except immediate < MODERATE cool release), then exits only if
+         * - Once engaged, holds for at least 90s (except immediate < MODERATE cool release), then exits only if
          *   headroom < 0.82 or avgQp >= 22 persists for 3 consecutive 2s ticks (6s).
          */
         internal fun evaluateSolTempGuardTransition(
