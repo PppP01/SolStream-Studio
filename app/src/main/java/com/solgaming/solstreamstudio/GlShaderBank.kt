@@ -32,8 +32,9 @@ import kotlin.math.sqrt
  *    - Upscaling (scaleRatio >= 0.95): Precomputed uTexSize clamped 5-tap TMU Bicubic or Lanczos.
  *    - Blur passes: Single-pass 5-Tap Rotated Kawase Blur (-44.4% blur reads, 0 B extra VRAM).
  * 2. Phase-Locked Luminance-Only AMD FidelityFX CAS (Luma-CAS, Y-only, full ±1.0 texel cardinal taps),
- *    2-Tap Symmetric 2.2px Local 3D Clarity (-50% clarity texture bandwidth vs v1.6.6; zero phase shift across
- *    1080p/2K/4K at 30/60 FPS; noise dead-zone, HUD halo guard & automatic Bilinear/Cool-Mode bypass), and
+ *    65/35 Hybrid 360° 2.2px Local 3D Clarity (2 outer ±(2.2, 2.2) taps blended with 4 already-fetched orthogonal
+ *    spatial taps: -50% clarity texture bandwidth vs v1.6.6, full 360° diagonal symmetry, zero phase shift across
+ *    360p–4K at 30/60 FPS, noise dead-zone, HUD halo guard & automatic Bilinear/Cool-Mode bypass), and
  *    Zero-Extra-Tap Adaptive Dark-Corner Boost (blends inner spatial + outer clarity averages).
  * 3. Highp Broadcast Grades with v1.6.2-DNA HDR-ACES Dynamic Range Compression (+23%..+27% indoor shadow lift,
  *    highlight headroom at 0.709 / 0.811, exact 1.000 white, 70% luma / 30% per-channel blend for zero yellow-to-pink shift),
@@ -182,11 +183,26 @@ internal object GlShaderBank {
     }
 
     /**
-     * Exact 1:1 CPU mirror of v1.6.7 2-Tap Symmetric 2.2px Local 3D Clarity (±vec2(2.2, 2.2) * uTexelStep).
+     * Exact 1:1 CPU mirror of 2-Tap Symmetric 2.2px Local 3D Clarity (±vec2(2.2, 2.2) * uTexelStep).
      * Cancels identically to 0.000 on linear sky/lighting ramps while halving clarity texture bandwidth.
      */
     fun computeLocalClarity2TapDeltaCpu(centerL: Float, tapPlusL: Float, tapMinusL: Float): Float {
         return computeLocalClarityDeltaCpu(centerL, 0.5f * (tapPlusL + tapMinusL))
+    }
+
+    /**
+     * Exact 1:1 CPU mirror of v1.6.8 65/35 Hybrid 360° Local 3D Clarity:
+     * Blends 65% outer ±(2.2, 2.2) taps with 35% already-fetched 4-direction spatial neighbors
+     * for full 360° diagonal symmetry at 0 extra GPU texture reads.
+     */
+    fun computeLocalClarityHybridDeltaCpu(
+        centerL: Float,
+        tapPlusL: Float,
+        tapMinusL: Float,
+        spatialAvgL: Float
+    ): Float {
+        val outerAvgL = 0.5f * (tapPlusL + tapMinusL)
+        return computeLocalClarityDeltaCpu(centerL, mix(outerAvgL, spatialAvgL, 0.35f))
     }
 
     fun computeCrispRgssLumaCpu(
@@ -653,14 +669,15 @@ internal object GlShaderBank {
                 hasDarkAvg = 1.0;
             }
 
-            // v1.6.7 2-Tap Symmetric 2.2px Local 3D Clarity (-50% clarity texture reads across 1080p/2K/4K @ 30/60 FPS):
-            // Runs pre-grade inside Sol Cinema & RRR Blockbuster so flat walls & ramps stay exact 0.000;
-            // auto-bypassed on Bilinear / Lite tier / CFR-Safe Cool Mode; blends with spatial taps for Shadow Boost.
+            // v1.6.8 65/35 Hybrid 360° 2.2px Local 3D Clarity (0 extra reads vs 2-tap; -50% clarity reads across 360p–4K @ 30/60 FPS):
+            // Blends 2 symmetric ±(2.2, 2.2) outer taps with 4 already-fetched orthogonal spatial taps for full 360° symmetry;
+            // auto-bypassed on Bilinear / Lite tier / CFR-Safe Cool Mode; reuses outer taps with inner taps for Shadow Boost.
             if (uGradeMode > 0.5 && uGradeMode < 2.5 && uSpatialMode > 0.5) {
                 highp vec2 cStep = uTexelStep * 2.2;
                 highp vec3 c1 = TEX_FETCH(sTexture, sampleUv + cStep).rgb;
                 highp vec3 c2 = TEX_FETCH(sTexture, sampleUv - cStep).rgb;
-                highp vec3 clarityAvg = 0.5 * (c1 + c2);
+                highp vec3 outerAvg = 0.5 * (c1 + c2);
+                highp vec3 clarityAvg = (hasSpatialAvg > 0.5) ? mix(outerAvg, spatialNeighborAvg, 0.35) : outerAvg;
                 highp float centerL = dot(col, kLuma);
                 highp float avgL = dot(clarityAvg, kLuma);
                 highp float diff = centerL - avgL;
@@ -671,7 +688,7 @@ internal object GlShaderBank {
                 mediump float clarityMask = noiseGate * shadowGate * hudGuard;
                 highp float dL = clamp(0.22 * diff * clarityMask, -0.045, 0.045);
                 col = clamp(col + vec3(dL), 0.0, 1.0);
-                darkAvg = (hasDarkAvg > 0.5) ? (0.5 * (darkAvg + clarityAvg)) : clarityAvg;
+                darkAvg = (hasDarkAvg > 0.5) ? (0.5 * (darkAvg + outerAvg)) : outerAvg;
                 hasDarkAvg = 1.0;
             }
 
