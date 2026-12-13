@@ -53,6 +53,8 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.solgaming.solstreamstudio.recorder.SolHudAndQrRenderer
+import com.solgaming.solstreamstudio.squad.SolSquadDialog
+import com.solgaming.solstreamstudio.squad.SolSquadPrefs
 import com.solgaming.solstreamstudio.ui.DashboardDialogs
 import java.nio.charset.StandardCharsets
 import java.util.Locale
@@ -100,7 +102,8 @@ class MainActivity : AppCompatActivity() {
     private var lastInsetRight = 0
     private var lastInsetBottom = 0
 
-    // Fixed Header, Glanceable Live Chips, Protect Long Streams Banner & 3-Tile Hero Bar
+    // Fixed Header, Squad Button, Glanceable Live Chips, Protect Long Streams Banner & 3-Tile Hero Bar
+    private lateinit var btnSquadTop: TextView
     private lateinit var tvHeaderSubtitle: TextView
     private lateinit var tvChipAudio: TextView
     private lateinit var tvChipVideo: TextView
@@ -260,7 +263,10 @@ class MainActivity : AppCompatActivity() {
     private val idleTelemetryRefreshRunnable = object : Runnable {
         override fun run() {
             if (!isFinishing && !isDestroyed) {
-                if (!SolStreamService.isBroadcastLive && !SolStreamService.isBenchmarkRunning) {
+                if (!SolStreamService.isBroadcastLive &&
+                    !SolStreamService.isBenchmarkRunning &&
+                    !SolStreamService.isSquadVoiceOnly
+                ) {
                     val idleHealth = CodecCapabilityProbe.readLiveHardwareHealth(this@MainActivity)
                     tvLiveBanner.text = "STATUS: ${idleHealth.toIdleStatusBanner()}"
                 }
@@ -406,7 +412,7 @@ class MainActivity : AppCompatActivity() {
         micOptions = CodecCapabilityProbe.listAvailableMicInputs(this)
         refreshAllUi()
         uiHandler.removeCallbacks(idleTelemetryRefreshRunnable)
-        uiHandler.post(idleTelemetryRefreshRunnable)
+        uiHandler.postDelayed(idleTelemetryRefreshRunnable, 4000L)
     }
 
     override fun onPause() {
@@ -547,7 +553,7 @@ class MainActivity : AppCompatActivity() {
             insets
         }
 
-        // === FIXED OBSIDIAN-GLASS STUDIO HEADER WITH SOLAR ECLIPSE 'S' ICON ===
+        // === FIXED OBSIDIAN-GLASS STUDIO HEADER WITH SOLAR ECLIPSE 'S' ICON & SQUAD HOOK ===
         val titleRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -564,36 +570,59 @@ class MainActivity : AppCompatActivity() {
 
         val titleCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(6)
+            }
         }
         val title = TextView(this).apply {
             text = "SolStream Studio"
             setTextColor(Color.parseColor("#F8FAFC"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18.0f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17.5f)
             typeface = Typeface.DEFAULT_BOLD
             letterSpacing = 0.01f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
         }
         val subtitleTag = TextView(this).apply {
             text = "SolApex™ HyperStream • v$appVersionName"
             setTextColor(Color.parseColor("#38BDF8"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.2f)
             typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
         }
         titleCol.addView(title)
         titleCol.addView(subtitleTag)
 
+        btnSquadTop = TextView(this).apply {
+            text = "🎧 Squad"
+            setTextColor(Color.parseColor("#E0F2FE"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = roundedDrawable("#111C2F", "#38BDF8")
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(6) }
+            setOnClickListener {
+                SolSquadDialog.show(this@MainActivity) { refreshAllUi() }
+            }
+        }
+
         val btnGuideTop = TextView(this).apply {
             text = "📖 Guide"
             setTextColor(Color.parseColor("#E0F2FE"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f)
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(11), dp(6), dp(11), dp(6))
+            setPadding(dp(10), dp(6), dp(10), dp(6))
             background = roundedDrawable("#0E2A47", "#00E5FF")
             setOnClickListener { openGlossaryGuide() }
         }
 
         titleRow.addView(logoIconView)
         titleRow.addView(titleCol)
+        titleRow.addView(btnSquadTop)
         titleRow.addView(btnGuideTop)
 
         // 3 Glanceable Studio Chips (Audio Engine • Video Target • Long-Stream Protection)
@@ -1880,6 +1909,33 @@ class MainActivity : AppCompatActivity() {
         val battUnrestricted = pm.isIgnoringBatteryOptimizations(packageName)
         val accEnabled = isAccessibilityServiceEnabled()
         val isLive = SolStreamService.isBroadcastLive
+        val isSquadActive = SolStreamService.isSquadActive
+        val isSquadVoiceOnly = SolStreamService.isSquadVoiceOnly
+        val squadCfg = SolSquadPrefs.load(this)
+
+        // Header Squad Voice Room button state
+        when {
+            isSquadActive && SolStreamService.isSquadFriendsMuted -> {
+                btnSquadTop.text = "🔇 Sq:MUTE"
+                btnSquadTop.setTextColor(Color.parseColor("#FFE4E6"))
+                btnSquadTop.background = roundedDrawable("#3B0D18", "#FF1744")
+            }
+            isSquadActive -> {
+                btnSquadTop.text = "🎧 Sq:${SolStreamService.squadRemoteCount}"
+                btnSquadTop.setTextColor(Color.parseColor("#A7F3D0"))
+                btnSquadTop.background = roundedDrawable("#0A2B22", "#10B981")
+            }
+            squadCfg.isConfigured -> {
+                btnSquadTop.text = "🎧 Squad"
+                btnSquadTop.setTextColor(Color.parseColor("#E0F2FE"))
+                btnSquadTop.background = roundedDrawable("#0D3652", "#00E5FF")
+            }
+            else -> {
+                btnSquadTop.text = "🎧 Squad"
+                btnSquadTop.setTextColor(Color.parseColor("#CBD5E1"))
+                btnSquadTop.background = roundedDrawable("#111C2F", "#38BDF8")
+            }
+        }
 
         val longDim = max(settings.width, settings.height)
         val shortDim = min(settings.width, settings.height)
@@ -1938,8 +1994,14 @@ class MainActivity : AppCompatActivity() {
         tvLiveBanner.text = when {
             SolStreamService.needsProjectionReapproval ->
                 "STATUS: Screen capture paused by Android (lock/system). Tap orange button below to re-approve!"
+            isLive && isSquadActive -> {
+                val sqTag = if (SolStreamService.isSquadFriendsMuted) "Squad MUTED" else "Squad: ${SolStreamService.squadRemoteCount} connected"
+                "STATUS: ${SolStreamService.currentLiveStateLabel} • 🎧 $sqTag"
+            }
             isLive ->
                 "STATUS: ${SolStreamService.currentLiveStateLabel} • Live controls & Floating Pill sync in 0 ms"
+            isSquadVoiceOnly ->
+                "STATUS: 🎧 ${SolStreamService.currentLiveStateLabel} (${SolStreamService.squadRemoteCount} friends) • Tap 🎧 Squad above to manage or leave"
             SolStreamService.isBenchmarkRunning ->
                 "STATUS: Passive Benchmark Recording Thermal & RAM for $benchmarkTargetAppName..."
             else ->
@@ -2409,9 +2471,14 @@ class MainActivity : AppCompatActivity() {
             "Scene Auto-Mute Mic: ${onOff(settings.brbMuteMicToo)} | Low-Lat Wi-Fi Lock: ${onOff(settings.wifiLowLatencyLock)}"
         styleToggleBtn(btnExtraSafeguards, isOn = settings.brbMuteMicToo || settings.wifiLowLatencyLock)
 
-        btnRecordMicTest.isEnabled = !isLive
-        btnPlayMicTest.isEnabled = !isLive
-        btnRecordMicTest.text = if (isLive) "10s Test Locked (Live)" else "Record 10s Test"
+        val micBusyByService = isLive || isSquadVoiceOnly
+        btnRecordMicTest.isEnabled = !micBusyByService
+        btnPlayMicTest.isEnabled = !micBusyByService
+        btnRecordMicTest.text = when {
+            isLive -> "10s Test Locked (Live)"
+            isSquadVoiceOnly -> "10s Test Locked (Squad)"
+            else -> "Record 10s Test"
+        }
 
         // Card 5: Go Live / Reports (with 60s Checkpoint Indicator) / Saved Clips
         val hasRecoveredCheckpoint = !isLive && DiagnosticsLogger.hasUnfinishedLiveCheckpoint(this)
@@ -2439,7 +2506,11 @@ class MainActivity : AppCompatActivity() {
             btnGoLive.background = roundedDrawable("#B71C1C", "#FF1744")
         } else {
             lastDashboardStopTapMs = 0L
-            btnGoLive.text = "GO LIVE — START STREAM"
+            btnGoLive.text = if (isSquadVoiceOnly) {
+                "GO LIVE — START STREAM (KEEP SQUAD)"
+            } else {
+                "GO LIVE — START STREAM"
+            }
             btnGoLive.background = roundedDrawable("#00695C", "#00E5FF")
         }
 
@@ -2474,15 +2545,15 @@ class MainActivity : AppCompatActivity() {
         val (enforced, _) = KeystoreVault.enforcePlatformLimits(newSettings)
         settings = enforced
         KeystoreVault.saveSettings(this, settings)
-        if (SolStreamService.isBroadcastLive) {
+        if (SolStreamService.isBroadcastLive || SolStreamService.isSquadVoiceOnly) {
             SolStreamService.instance?.applyDashboardSettingsLive(settings)
-            if (requiresRestartIfLive) {
+            if (SolStreamService.isBroadcastLive && requiresRestartIfLive) {
                 Toast.makeText(
                     this,
                     "Saved for next stream! (Encoder Codec/Res/FPS/HDR/AAC/Capture Cooler apply on next Go Live.)",
                     Toast.LENGTH_SHORT
                 ).show()
-            } else if (userToggledSharp && settings.gpuSharpen) {
+            } else if (SolStreamService.isBroadcastLive && userToggledSharp && settings.gpuSharpen) {
                 Toast.makeText(
                     this,
                     "Luma-CAS Sharpen ON live — turn OFF anytime to reduce phone heat.",
@@ -3193,7 +3264,7 @@ class MainActivity : AppCompatActivity() {
         if (settingsChanged) {
             settings = KeystoreVault.enforcePlatformLimits(updatedSettings).first
             KeystoreVault.saveSettings(this, settings)
-            if (SolStreamService.isBroadcastLive) {
+            if (SolStreamService.isBroadcastLive || SolStreamService.isSquadVoiceOnly) {
                 SolStreamService.instance?.applyDashboardSettingsLive(settings)
             }
         }
@@ -3299,7 +3370,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openPlayStoreUpdatePage() {
-        val (marketUrl, webUrl) = DashboardDialogs.buildPlayStoreListingUrls(packageName)
+        val listingPkg = packageName.removeSuffix(".squad").removeSuffix(".debug")
+        val (marketUrl, webUrl) = DashboardDialogs.buildPlayStoreListingUrls(listingPkg)
         try {
             startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(marketUrl)))
         } catch (_: Exception) {
@@ -3347,7 +3419,7 @@ class MainActivity : AppCompatActivity() {
             if (!isAccessibilityServiceEnabled()) {
                 Toast.makeText(
                     this,
-                    "Installed apps -> SolStream Studio -> switch ON to enable the floating broadcast dock.",
+                    "Installed apps -> SolStream Squad -> switch ON to enable the floating broadcast dock.",
                     Toast.LENGTH_LONG
                 ).show()
             }
@@ -3517,8 +3589,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun runTenSecMicCalibration() {
-        if (SolStreamService.isBroadcastLive || CodecCapabilityProbe.isBroadcastStartingOrLive) {
-            Toast.makeText(this, "Mic is already live on stream!", Toast.LENGTH_SHORT).show()
+        if (SolStreamService.isBroadcastLive ||
+            SolStreamService.isSquadVoiceOnly ||
+            CodecCapabilityProbe.isBroadcastStartingOrLive
+        ) {
+            Toast.makeText(this, "Mic is already active in a live broadcast or Squad room!", Toast.LENGTH_SHORT).show()
             return
         }
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -3544,8 +3619,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun playMicTestSample() {
-        if (SolStreamService.isBroadcastLive) {
-            Toast.makeText(this, "Stop live stream before playing test sample.", Toast.LENGTH_SHORT).show()
+        if (SolStreamService.isBroadcastLive || SolStreamService.isSquadVoiceOnly) {
+            Toast.makeText(this, "Stop live stream or leave Squad room before playing test sample.", Toast.LENGTH_SHORT).show()
             return
         }
         if (!micTestBusy.compareAndSet(false, true)) {
