@@ -49,6 +49,11 @@ object SolSquadDialog {
         val isActive = SolStreamService.isSquadActive
         val isVoiceOnly = SolStreamService.isSquadVoiceOnly
         val isBroadcastLive = SolStreamService.isBroadcastLive
+        val liveEngineStatus = SolStreamService.squadStatusText
+        val hasEngineError = isActive && (
+            liveEngineStatus.contains("Error", ignoreCase = true) ||
+                liveEngineStatus.contains("Failed", ignoreCase = true)
+            )
 
         val root = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -56,25 +61,27 @@ object SolSquadDialog {
             setPadding(dp(activity, 14), dp(activity, 12), dp(activity, 14), dp(activity, 10))
         }
 
-        // 1. Live Status Pill Banner
+        // 1. Live Status Pill Banner (surfaces Agora errors directly in red)
         val statusAccent = when {
+            hasEngineError -> "#FF1744"
             isActive -> "#10B981"
             loaded.isConfigured -> "#00E5FF"
             else -> "#F59E0B"
         }
         val modeNote = when {
-            isActive && isBroadcastLive -> "Mode: Host + Live Stream (HD A2DP Stereo)"
-            isActive && isVoiceOnly -> "Mode: Android Voice-Only (Zero Screen Capture)"
-            isActive -> "Mode: Active"
+            hasEngineError -> liveEngineStatus
+            isActive && isBroadcastLive -> "$liveEngineStatus • Host + Live Stream (HD A2DP)"
+            isActive && isVoiceOnly -> "$liveEngineStatus • Android Voice-Only"
+            isActive -> liveEngineStatus
             else -> "Status: Idle (0 MB RAM • 0% CPU when OFF)"
         }
         val statusBanner = TextView(activity).apply {
             text = "${SolSquadPrefs.buildMaskedStatusLabel(loaded, isActive, SolStreamService.squadRemoteCount)}\n$modeNote"
-            setTextColor(Color.parseColor("#F8FAFC"))
+            setTextColor(Color.parseColor(if (hasEngineError) "#FECDD3" else "#F8FAFC"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             typeface = Typeface.DEFAULT_BOLD
             setPadding(dp(activity, 12), dp(activity, 10), dp(activity, 12), dp(activity, 10))
-            background = roundedDrawable(activity, "#0B1324", statusAccent)
+            background = roundedDrawable(activity, if (hasEngineError) "#2B0D14" else "#0B1324", statusAccent)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -82,11 +89,11 @@ object SolSquadDialog {
         }
         root.addView(statusBanner)
 
-        // 2. Editable Agora Testing Mode App ID (Zero-Bloat Backup Slot)
-        root.addView(makeLabel(activity, "AGORA TESTING MODE APP ID (NEVER SHOW ON STREAM)"))
+        // 2. Editable Agora App ID
+        root.addView(makeLabel(activity, "AGORA APP ID (NEVER SHOW ON STREAM)"))
         val etAppId = EditText(activity).apply {
             setText(loaded.appId)
-            hint = "Paste 32-char free Agora App ID (Testing Mode)"
+            hint = "Paste 32-char Agora App ID"
             setTextColor(Color.parseColor("#F8FAFC"))
             setHintTextColor(Color.parseColor("#64748B"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
@@ -101,6 +108,26 @@ object SolSquadDialog {
             ).apply { bottomMargin = dp(activity, 8) }
         }
         root.addView(etAppId)
+
+        // 2b. Editable Agora Primary Certificate (Required for Secure Mode; leave blank for Testing Mode)
+        root.addView(makeLabel(activity, "AGORA PRIMARY CERTIFICATE (SECURE MODE — AUTO 007 TOKEN)"))
+        val etCert = EditText(activity).apply {
+            setText(loaded.appCertificate)
+            hint = "Paste 32-char Primary Certificate (or leave blank for Testing Mode)"
+            setTextColor(Color.parseColor("#F8FAFC"))
+            setHintTextColor(Color.parseColor("#64748B"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.MONOSPACE
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            isSingleLine = true
+            setPadding(dp(activity, 10), dp(activity, 9), dp(activity, 10), dp(activity, 9))
+            background = roundedDrawable(activity, "#0E172A", "#2E4361")
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(activity, 8) }
+        }
+        root.addView(etCert)
 
         // 3. Squad Room Code + 1-Tap Random Code Generator
         root.addView(makeLabel(activity, "SECRET ROOM CODE (SHARE PRIVATELY WITH SQUAD)"))
@@ -184,6 +211,7 @@ object SolSquadDialog {
         fun readAndSaveForm(): SquadVoiceConfig {
             val cfg = SquadVoiceConfig(
                 appId = etAppId.text?.toString().orEmpty(),
+                appCertificate = etCert.text?.toString().orEmpty(),
                 roomName = etRoom.text?.toString().orEmpty(),
                 friendsMixPercent = selectedMixPct,
                 autoJoinWithStream = cbAutoJoin.isChecked,
@@ -276,7 +304,7 @@ object SolSquadDialog {
             }
         }
 
-        // 7. Copy Private PC Browser Link (uses URL # fragment so App ID is never sent to GitHub servers)
+        // 7. Copy Private PC Browser Link (uses URL # fragment so credentials are never sent to GitHub servers)
         root.addView(
             makeFullBtn(activity, "💻 Copy Private PC Web Link (Edge / Chrome)", "#13284A", "#38BDF8") {
                 val cfg = readAndSaveForm()
@@ -286,7 +314,12 @@ object SolSquadDialog {
                 }
                 val encRoom = URLEncoder.encode(cfg.roomName, "UTF-8")
                 val encAppId = URLEncoder.encode(cfg.appId, "UTF-8")
-                val privateUrl = "$PC_WEB_SQUAD_BASE_URL#room=$encRoom&appId=$encAppId"
+                val certPart = if (cfg.hasCertificate) {
+                    "&cert=${URLEncoder.encode(cfg.appCertificate, "UTF-8")}"
+                } else {
+                    ""
+                }
+                val privateUrl = "$PC_WEB_SQUAD_BASE_URL#room=$encRoom&appId=$encAppId$certPart"
                 DashboardDialogs.copyPlainTextToClipboard(activity, "SolStream Squad Private Link", privateUrl)
                 Toast.makeText(
                     activity,
@@ -297,7 +330,7 @@ object SolSquadDialog {
         )
 
         val tipTv = TextView(activity).apply {
-            text = "• Free Quota: 10,000 mins/mo per Agora account (~41 hrs for 4 players, ~83 hrs for 2). Swap App ID anytime if a teammate has another free account.\n" +
+            text = "• Free Quota: 10,000 mins/mo per Agora account (~41 hrs for 4 players, ~83 hrs for 2). Keep App ID & Primary Certificate private.\n" +
                 "• Bluetooth earphones stay in 48 kHz HD Stereo; Voice-Only friends on phone speaker get automatic Hardware AEC (keep speaker volume at 60–75%)."
             setTextColor(Color.parseColor("#94A3B8"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.2f)
