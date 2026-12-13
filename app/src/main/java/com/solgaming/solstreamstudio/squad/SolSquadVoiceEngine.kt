@@ -37,6 +37,7 @@ import kotlin.math.sqrt
  *
  * Key audio invariants:
  * - Zero overhead when OFF: [RtcEngine] is never created until [joinRoom] is called.
+ * - Supports both Testing Mode (App ID only) and Secure Mode (on-device 007 AccessToken2 using Primary Certificate).
  * - Preserves Bluetooth HD A2DP stereo: uses External Audio Source + External Audio Sink with
  *   `publishMicrophoneTrack = false` and `enableAudioRecordingOrPlayout = false` so Agora never
  *   opens the mic or switches Android into tinny HFP call mode.
@@ -76,6 +77,8 @@ class SolSquadVoiceEngine(private val context: Context) {
     @Volatile private var customAudioTrackId: Int = -1
     @Volatile private var playbackTrack: AudioTrack? = null
     @Volatile private var playbackUsesVoiceComm: Boolean = false
+    @Volatile private var activeAppId: String = ""
+    @Volatile private var activeAppCertificate: String = ""
 
     private val remoteUids = ConcurrentHashMap.newKeySet<Int>()
 
@@ -129,6 +132,32 @@ class SolSquadVoiceEngine(private val context: Context) {
         lastRemoteRms = 0.0f
     }
 
+    private fun renewActiveTokenIfPossible(triggerReason: String) {
+        val appId = activeAppId
+        val cert = activeAppCertificate
+        val room = activeRoomName
+        if (!isActive || appId.isEmpty() || cert.isEmpty() || room.isEmpty()) return
+
+        val freshToken = try {
+            SolAgoraTokenBuilder.buildRtcPublisherToken(appId, cert, room, uid = 0L)
+        } catch (_: Throwable) {
+            null
+        } ?: return
+
+        synchronized(nativeCallLock) {
+            val eng = rtcEngine ?: return
+            try {
+                val ret = eng.renewToken(freshToken)
+                DiagnosticsLogger.log(
+                    "SQUAD_VOICE",
+                    "Auto-renewed Squad 007 security token ($triggerReason).",
+                    "ret=$ret"
+                )
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
     private val eventHandler = object : IRtcEngineEventHandler() {
         override fun onJoinChannelSuccess(channel: String?, uid: Int, elapsed: Int) {
             isJoined = true
@@ -161,6 +190,14 @@ class SolSquadVoiceEngine(private val context: Context) {
             onStateChanged?.invoke()
         }
 
+        override fun onTokenPrivilegeWillExpire(token: String?) {
+            renewActiveTokenIfPossible("privilege expiring")
+        }
+
+        override fun onRequestToken() {
+            renewActiveTokenIfPossible("token requested")
+        }
+
         override fun onConnectionLost() {
             statusText = "Squad Reconnecting..."
             DiagnosticsLogger.log("SQUAD_VOICE", "Squad voice room connection lost; auto-reconnecting...")
@@ -173,18 +210,26 @@ class SolSquadVoiceEngine(private val context: Context) {
             } else if (state == Constants.CONNECTION_STATE_RECONNECTING) {
                 statusText = "Squad Reconnecting..."
             } else if (state == Constants.CONNECTION_STATE_FAILED) {
-                statusText = "Squad Failed (Check App ID)"
+                statusText = "Squad Failed (reason=$reason — Check App ID / Certificate)"
                 DiagnosticsLogger.log("SQUAD_ERR", "Squad voice connection failed (reason=$reason).")
             }
             onStateChanged?.invoke()
         }
 
         override fun onError(err: Int) {
-            if (err == Constants.ERR_INVALID_APP_ID || err == Constants.ERR_INVALID_TOKEN) {
-                statusText = "Squad Error ($err — Check Testing Mode App ID)"
+            if (err == Constants.ERR_INVALID_APP_ID ||
+                err == Constants.ERR_INVALID_TOKEN ||
+                err == Constants.ERR_TOKEN_EXPIRED
+            ) {
+                val hint = if (activeAppCertificate.isEmpty()) {
+                    "Paste Primary Certificate in Squad dialog"
+                } else {
+                    "Verify App ID & Primary Certificate match"
+                }
+                statusText = "Squad Error ($err — $hint)"
                 DiagnosticsLogger.log(
                     "SQUAD_ERR",
-                    "Agora rejected App ID or token (err=$err). Ensure project is in Testing Mode (App ID only)."
+                    "Agora rejected App ID or token (err=$err). $hint."
                 )
                 onStateChanged?.invoke()
             }
@@ -202,11 +247,9 @@ class SolSquadVoiceEngine(private val context: Context) {
     }
 
     /**
-     * Joins an Agora Testing-Mode voice room using external 48 kHz mono PCM source & sink.
-     *
-     * @param config Validated user-provided [SquadVoiceConfig].
-     * @param useVoiceCommPlayback True ONLY for Voice-Only speakerphone mode (no headphones),
-     *   enabling Android hardware AEC reference; false keeps Bluetooth in crisp 48 kHz A2DP stereo.
+     * Joins an Agora voice room using external 48 kHz mono PCM source & sink.
+     * Automatically generates a fresh 24-hour AccessToken2 ("007") on-device when [SquadVoiceConfig.appCertificate]
+     * is provided; falls back to App ID-only Testing Mode when blank.
      */
     fun joinRoom(
         config: SquadVoiceConfig,
@@ -214,6 +257,7 @@ class SolSquadVoiceEngine(private val context: Context) {
     ): Boolean {
         val cleanCfg = config.copy(
             appId = SolSquadPrefs.sanitizeAppId(config.appId),
+            appCertificate = SolSquadPrefs.sanitizeCertificate(config.appCertificate),
             roomName = SolSquadPrefs.sanitizeRoomName(config.roomName),
             friendsMixPercent = config.friendsMixPercent.coerceIn(0, 200)
         )
@@ -230,9 +274,27 @@ class SolSquadVoiceEngine(private val context: Context) {
             }
 
             friendsGainLinear = cleanCfg.friendsMixPercent / 100.0f
+            activeAppId = cleanCfg.appId
+            activeAppCertificate = cleanCfg.appCertificate
             activeRoomName = cleanCfg.roomName
             remoteUids.clear()
             resetIncomingDspState()
+
+            val generatedToken: String? = if (cleanCfg.hasCertificate) {
+                try {
+                    SolAgoraTokenBuilder.buildRtcPublisherToken(
+                        appId = cleanCfg.appId,
+                        appCertificate = cleanCfg.appCertificate,
+                        channelName = cleanCfg.roomName,
+                        uid = 0L
+                    )
+                } catch (t: Throwable) {
+                    DiagnosticsLogger.log("SQUAD_ERR", "Token generation failed (${t.javaClass.simpleName}).")
+                    null
+                }
+            } else {
+                null
+            }
 
             val appCtx = context.applicationContext ?: context
             var createdEngine: RtcEngine? = null
@@ -286,7 +348,7 @@ class SolSquadVoiceEngine(private val context: Context) {
                     enableAudioRecordingOrPlayout = false
                 }
 
-                val joinRet = eng.joinChannel(null, cleanCfg.roomName, 0, joinOpts)
+                val joinRet = eng.joinChannel(generatedToken, cleanCfg.roomName, 0, joinOpts)
                 if (joinRet != 0) {
                     throw IllegalStateException("joinChannel failed ($joinRet)")
                 }
@@ -299,9 +361,10 @@ class SolSquadVoiceEngine(private val context: Context) {
                 isJoined = false
                 statusText = "Squad Connecting: ${cleanCfg.roomName}..."
                 val routeTag = if (useVoiceCommPlayback) "Speakerphone AEC" else "HD Media A2DP (Zero-Echo)"
+                val authTag = if (generatedToken != null) "007 Token" else "AppID-Only"
                 DiagnosticsLogger.log(
                     "SQUAD_VOICE",
-                    "Connecting to Squad voice room '${cleanCfg.roomName}' ($routeTag)..."
+                    "Connecting to Squad voice room '${cleanCfg.roomName}' ($routeTag • $authTag)..."
                 )
                 onStateChanged?.invoke()
                 return true
@@ -445,8 +508,6 @@ class SolSquadVoiceEngine(private val context: Context) {
      * 2. Runs 80 Hz rumble HPF, smoothed Friends Mix % / Mute, and -2.0 dBFS scream safety limiter.
      * 3. Writes processed audio non-blockingly to the local earphone/speaker AudioTrack.
      * 4. Populates [outProcessedMono480] so [SolDualAudioEngine] mixes friends cleanly into YouTube AAC.
-     *
-     * Returns true when active and frame data was pulled; false when Squad is idle/not yet joined.
      */
     fun pullAndPlayRemoteFrame(outProcessedMono480: FloatArray): Boolean {
         if (!isActive || !isJoined) {
@@ -559,6 +620,8 @@ class SolSquadVoiceEngine(private val context: Context) {
             lastRemoteRms = 0.0f
             roomLabel = activeRoomName
             activeRoomName = ""
+            activeAppId = ""
+            activeAppCertificate = ""
             remoteUids.clear()
 
             synchronized(nativeCallLock) {
