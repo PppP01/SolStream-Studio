@@ -30,6 +30,7 @@ import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import com.solgaming.solstreamstudio.squad.SolSquadPrefs
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
@@ -163,7 +164,10 @@ internal class SolFloatingPillController(
     private var btnQuickScene: TextView? = null
     private var btnQuickMarkClip: TextView? = null
 
-    // Tab 0 (Audio) live buttons
+    // Tab 0 (Audio + Private-Squad Room controls when active) live buttons
+    private var squadPillSection: LinearLayout? = null
+    private var btnOvSquadMute: TextView? = null
+    private var btnOvSquadMixLabel: TextView? = null
     private var btnOvGender: TextView? = null
     private var btnOvVoiceType: TextView? = null
     private var btnOvNsMode: TextView? = null
@@ -182,7 +186,7 @@ internal class SolFloatingPillController(
     private var btnOvDucking: TextView? = null
     private var btnOvMicRoute: TextView? = null
 
-    // Tab 1 (Video, SolClarity™ Ultra 2.0, SolShorts™ Studio & Pro Overlays) live buttons
+    // Tab 1 (Video, SolClarity™ Ultra 2.1, SolShorts™ Studio & Pro Overlays) live buttons
     private var btnOvSceneSelect: TextView? = null
     private var btnOvUpscaler: TextView? = null
     private var btnOvFraming: TextView? = null
@@ -461,11 +465,29 @@ internal class SolFloatingPillController(
             orientation = LinearLayout.VERTICAL
         }
 
-        // === TAB 0: 🎙️ AUDIO STUDIO + SOUNDSTAGE ===
+        // === TAB 0: 🎙️ AUDIO STUDIO + SQUAD VOICE ROOM + SOUNDSTAGE ===
         val audioPane = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.VISIBLE
         }
+
+        // Compact Squad Voice Room controls (auto-hidden when Squad Room is OFF)
+        val sqSection = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+        sqSection.addView(makePillSectionMicroHeader("SQUAD VOICE ROOM (LIVE)"))
+        btnOvSquadMute = makePillMiniBtn("Squad:ON", "#00E5FF") {
+            SolStreamService.instance?.toggleSquadFriendsMuteLive()
+            refreshExpandedControls()
+        }
+        val btnSqDown = makePillMiniBtn("Frd −10%", "#38BDF8") { stepSquadFriendsMix(-10) }
+        btnOvSquadMixLabel = makePillMiniBtn("🎧 Frd:100%", "#00E5FF") { stepSquadFriendsMix(10) }
+        val btnSqUp = makePillMiniBtn("Frd +10%", "#38BDF8") { stepSquadFriendsMix(10) }
+        sqSection.addView(makeAlignedGridRow(btnOvSquadMute!!, btnSqDown, btnOvSquadMixLabel!!, btnSqUp))
+        squadPillSection = sqSection
+        audioPane.addView(sqSection)
+
         audioPane.addView(makePillSectionMicroHeader("SOLLUXE™ 3.0 PURE VOICE & DENOISER"))
         btnOvGender = makePillMiniBtn("Voice:NEUTRAL", "#00E5FF") { actions.onCycleVoiceGender() }
         btnOvVoiceType = makePillMiniBtn("Type:SOL_LUXE", "#00E5FF") { actions.onCycleVoicePreset() }
@@ -504,7 +526,7 @@ internal class SolFloatingPillController(
         btnOvMicRoute = makePillMiniBtn("Mic:Phone Studio", "#38BDF8") { actions.onCycleMicHardware() }
         audioPane.addView(makeAlignedGridRow(btnOvBlastTamer!!, btnOvDucking!!, btnOvMicRoute!!))
 
-        // === TAB 1: 🎬 VIDEO, SOLCLARITY™ ULTRA 2.0, SOLSHORTS™ STUDIO, PRO OVERLAYS & DUAL PRIVACY BLUR ===
+        // === TAB 1: 🎬 VIDEO, SOLCLARITY™ ULTRA 2.1, SOLSHORTS™ STUDIO, PRO OVERLAYS & DUAL PRIVACY BLUR ===
         val videoPane = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
@@ -537,7 +559,7 @@ internal class SolFloatingPillController(
         shortsStudioSection = shortsSection
         videoPane.addView(shortsSection)
 
-        videoPane.addView(makePillSectionMicroHeader("SOLCLARITY™ ULTRA 2.0 FILTERS"))
+        videoPane.addView(makePillSectionMicroHeader("SOLCLARITY™ ULTRA 2.1 FILTERS"))
         btnOvFilmic = makePillMiniBtn("Grade:OFF", "#94A3B8") { actions.onToggleCinematicFilmic() }
         btnOvVivid = makePillMiniBtn("Vivid:OFF", "#94A3B8") { actions.onToggleAmoledVivid() }
         btnOvShadowBoost = makePillMiniBtn("Shadow+:OFF", "#94A3B8") { actions.onToggleShadowBoost() }
@@ -675,6 +697,13 @@ internal class SolFloatingPillController(
                     }
                     true
                 }
+                MotionEvent.ACTION_CANCEL -> {
+                    if (dragging) {
+                        saveOverlayPositionPrefs(lp.x, lp.y)
+                    }
+                    scheduleGhostFade()
+                    true
+                }
                 else -> false
             }
         }
@@ -695,6 +724,13 @@ internal class SolFloatingPillController(
         } catch (e: Exception) {
             DiagnosticsLogger.log("OVERLAY_ERR", "Could not attach floating pill (${e.javaClass.simpleName}).")
         }
+    }
+
+    private fun stepSquadFriendsMix(deltaPct: Int) {
+        val curPct = SolSquadPrefs.load(context).friendsMixPercent
+        val nextPct = (curPct + deltaPct).coerceIn(0, 200)
+        SolStreamService.instance?.updateSquadFriendsMixLive(nextPct)
+        refreshExpandedControls()
     }
 
     private fun notifyImeVisibilityIfChanged(visible: Boolean) {
@@ -787,6 +823,7 @@ internal class SolFloatingPillController(
         tabBtnAudio = null; tabBtnVideo = null; tabBtnNet = null
         tabPaneAudio = null; tabPaneVideo = null; tabPaneNet = null
         btnQuickMicMute = null; btnQuickGameMute = null; btnQuickScene = null; btnQuickMarkClip = null
+        squadPillSection = null; btnOvSquadMute = null; btnOvSquadMixLabel = null
         btnOvGender = null; btnOvVoiceType = null; btnOvNsMode = null; btnOvNsLevel = null
         btnOvHpf = null; btnOvEq = null; btnOvDeEss = null; btnOvVelvet = null; btnOvAgc = null
         btnOvMicGainLabel = null; btnOvGameGainLabel = null; btnOvCinemaWide = null
@@ -825,6 +862,11 @@ internal class SolFloatingPillController(
 
         val mbps = snap.encodedBitrateBps / 1_000_000.0
         val micShort = if (snap.micMuted) "Mic:MUTE" else "Mic:ON"
+        val squadTag = if (SolStreamService.isSquadActive) {
+            if (SolStreamService.isSquadFriendsMuted) " | Sq:MUTE" else " | Sq:${SolStreamService.squadRemoteCount}"
+        } else {
+            ""
+        }
         val sceneTag = if (snap.sceneMode != "LIVE") " [${snap.sceneMode}]" else ""
 
         val dotColor = when {
@@ -839,7 +881,7 @@ internal class SolFloatingPillController(
         } else {
             "RECONN"
         }
-        val summaryLine = "$timeStr | $netState | ${snap.encodedFps}fps | $micShort | $tempStr$sceneTag"
+        val summaryLine = "$timeStr | $netState | ${snap.encodedFps}fps | $micShort$squadTag | $tempStr$sceneTag"
         statusTv.text = summaryLine
         actions.onLiveStateLabelChanged("LIVE ($summaryLine)")
 
@@ -882,6 +924,22 @@ internal class SolFloatingPillController(
             isSelector = true
         )
 
+        // Tab 0 (Squad Voice Room strip — strictly hidden when Squad is OFF)
+        val squadLive = SolStreamService.isSquadActive
+        squadPillSection?.visibility = if (squadLive) View.VISIBLE else View.GONE
+        if (squadLive) {
+            val sqMuted = SolStreamService.isSquadFriendsMuted
+            val sqCount = SolStreamService.squadRemoteCount
+            val sqMixPct = SolSquadPrefs.load(context).friendsMixPercent
+            stylePillControlBtn(
+                btnOvSquadMute,
+                label = if (sqMuted) "Squad:MUTE" else "Squad:ON ($sqCount)",
+                isOn = !sqMuted,
+                isDanger = sqMuted
+            )
+            stylePillControlBtn(btnOvSquadMixLabel, "🎧 Frd:${sqMixPct}%", isOn = sqMixPct > 0 && !sqMuted)
+        }
+
         // Tab 0 (Audio)
         stylePillControlBtn(btnOvGender, "Voice:${s.voiceGenderProfile}", isOn = false, isSelector = true)
         stylePillControlBtn(btnOvVoiceType, "Type:${s.voicePreset}", isOn = (s.voicePreset != "RAW"), isSelector = true)
@@ -921,7 +979,7 @@ internal class SolFloatingPillController(
         )
         stylePillControlBtn(btnOvMicRoute, "Mic:${snap.shortMicPillLabel}", isOn = false, isSelector = true)
 
-        // Tab 1 (Video, SolClarity™ Ultra 2.0, SolShorts™ Studio & Phase 1 Pro Overlays)
+        // Tab 1 (Video, SolClarity™ Ultra 2.1, SolShorts™ Studio & Phase 1 Pro Overlays)
         stylePillControlBtn(btnOvUpscaler, "Scale:${s.upscalerMode}", isOn = s.upscalerMode != "BILINEAR", isSelector = true)
         stylePillControlBtn(btnOvFraming, "Frame:${s.framingMode}", isOn = s.framingMode != "FIT", isSelector = true)
         stylePillControlBtn(btnOvZoom, "Zoom:${s.smartZoomPercent}%", isOn = s.framingMode == "SMART" && s.smartZoomPercent > 100, isSelector = true)
