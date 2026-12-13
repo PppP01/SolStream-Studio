@@ -22,3 +22,7 @@
     public static int d(...);
     public static int i(...);
 }
+
+# 5. Keep Agora Audio-Only Voice SDK JNI classes (private-squad branch)
+-keep class io.agora.** { *; }
+-dontwarn io.agora.**
