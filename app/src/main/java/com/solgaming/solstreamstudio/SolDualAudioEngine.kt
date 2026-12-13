@@ -35,6 +35,8 @@ import android.os.Looper
 import android.os.PerformanceHintManager
 import android.os.Process
 import android.os.SystemClock
+import com.solgaming.solstreamstudio.squad.SolSquadPrefs
+import com.solgaming.solstreamstudio.squad.SolSquadVoiceEngine
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -184,6 +186,11 @@ internal class LinearMonoResampler48k(val sourceRateHz: Int) {
 class SolDualAudioEngine(private val context: Context) {
 
     @Volatile var isRunning = false
+        private set
+
+    // Optional private-squad voice room hook (zero overhead when null)
+    @Volatile var squadVoiceEngine: SolSquadVoiceEngine? = null
+    @Volatile var voiceOnlyMode: Boolean = false
         private set
 
     // Live-adjustable mixer & game soundstage states (Up to 250% Game & Mic Boost)
@@ -336,10 +343,19 @@ class SolDualAudioEngine(private val context: Context) {
         }
     }
 
+    private fun resolveEffectiveSpeakerAecPref(settingsSpeakerAec: Boolean): Boolean {
+        return if (voiceOnlyMode) {
+            settingsSpeakerAec || SolSquadPrefs.load(context).voiceOnlySpeakerAec
+        } else {
+            settingsSpeakerAec
+        }
+    }
+
     fun updateLiveSettings(s: StreamSettings) {
         val routedOverride = micSession?.record?.routedDevice
-        val detectedMode = detectHardwareAcousticMode(context, s.micDeviceId, s.speakerAecEnabled, routedOverride)
-        val newEffectiveAec = computeEffectiveSpeakerAec(context, s.speakerAecEnabled, s.micDeviceId, routedOverride)
+        val speakerAecPref = resolveEffectiveSpeakerAecPref(s.speakerAecEnabled)
+        val detectedMode = detectHardwareAcousticMode(context, s.micDeviceId, speakerAecPref, routedOverride)
+        val newEffectiveAec = computeEffectiveSpeakerAec(context, speakerAecPref, s.micDeviceId, routedOverride)
 
         micDsp.applyHardwareAcousticMode(detectedMode)
         activeAcousticModeLabel = detectedMode.title
@@ -358,15 +374,16 @@ class SolDualAudioEngine(private val context: Context) {
         if (s.micDeviceId != activeMicDeviceId ||
             s.micAudioSource != activeMicAudioSource ||
             wantHwNs != activeHwNsEnabled ||
-            s.speakerAecEnabled != activeSpeakerAecEnabled ||
+            speakerAecPref != activeSpeakerAecEnabled ||
             newEffectiveAec != effectiveSpeakerAecActive
         ) {
             activeMicDeviceId = s.micDeviceId
             activeMicAudioSource = s.micAudioSource
             activeHwNsEnabled = wantHwNs
-            activeSpeakerAecEnabled = s.speakerAecEnabled
+            activeSpeakerAecEnabled = speakerAecPref
             effectiveSpeakerAecActive = newEffectiveAec
             pendingMicRouteRefresh = true
+            squadVoiceEngine?.refreshPlaybackRoute(voiceOnlyMode && newEffectiveAec)
         }
     }
 
@@ -375,12 +392,14 @@ class SolDualAudioEngine(private val context: Context) {
         mediaProjection: MediaProjection?,
         originTimeUs: Long,
         onStatusChanged: (() -> Unit)? = null,
-        onEncodedAac: (ByteBuffer, MediaCodec.BufferInfo) -> Unit
+        onEncodedAac: (ByteBuffer, MediaCodec.BufferInfo) -> Unit = { _, _ -> },
+        voiceOnly: Boolean = false
     ): Boolean {
         if (isRunning) return false
         stopOfflineMicTestIfActive()
         fatalErrorReported.set(false)
         fastBtEscapeReverifyRequested = false
+        voiceOnlyMode = voiceOnly
 
         lastLoggedMicSessionId = -1
         lastLoggedMicRoute = ""
@@ -391,7 +410,7 @@ class SolDualAudioEngine(private val context: Context) {
         activeMicDeviceId = safeSettings.micDeviceId
         activeMicAudioSource = safeSettings.micAudioSource
         activeHwNsEnabled = safeSettings.noiseSuppressMode.equals("HW_NS", ignoreCase = true) && safeSettings.rnnoiseLevel > 0
-        activeSpeakerAecEnabled = safeSettings.speakerAecEnabled
+        activeSpeakerAecEnabled = resolveEffectiveSpeakerAecPref(safeSettings.speakerAecEnabled)
         effectiveSpeakerAecActive = computeEffectiveSpeakerAec(context, activeSpeakerAecEnabled, activeMicDeviceId)
         updateLiveSettings(safeSettings)
         pendingMicRouteRefresh = false
@@ -406,6 +425,7 @@ class SolDualAudioEngine(private val context: Context) {
             effectiveSpeakerAec = effectiveSpeakerAecActive
         )
         if (openedMic == null) {
+            voiceOnlyMode = false
             micStatusText = "MIC ERROR"
             DiagnosticsLogger.micStatusLabel = micStatusText
             DiagnosticsLogger.log("AUDIO_ERR", "Could not initialize microphone AudioRecord (tried 48k float, 48k/44.1k/16k PCM16).")
@@ -429,7 +449,7 @@ class SolDualAudioEngine(private val context: Context) {
         activeAcousticModeLabel = initialHwMode.title
         micDsp.applySettings(safeSettings)
 
-        if (mediaProjection != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        if (!voiceOnly && mediaProjection != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val builtGame = buildGameAudioRecord(mediaProjection)
             gameRecord = builtGame?.first
             gameRecordIsPcm16 = builtGame?.second ?: false
@@ -440,12 +460,18 @@ class SolDualAudioEngine(private val context: Context) {
             gameAudioActive = false
         }
 
-        val targetAacBps = (safeSettings.audioBitrateKbps.coerceIn(64, 320)) * 1000
-        val configuredAac = createAndConfigureAacEncoder(targetAacBps)
-        if (configuredAac == null) {
-            releaseMicSafely()
-            releaseGameSafely()
-            return false
+        val configuredAac: MediaCodec? = if (!voiceOnly) {
+            val targetAacBps = (safeSettings.audioBitrateKbps.coerceIn(64, 320)) * 1000
+            val aac = createAndConfigureAacEncoder(targetAacBps)
+            if (aac == null) {
+                voiceOnlyMode = false
+                releaseMicSafely()
+                releaseGameSafely()
+                return false
+            }
+            aac
+        } else {
+            null
         }
         aacCodec = configuredAac
 
@@ -453,17 +479,22 @@ class SolDualAudioEngine(private val context: Context) {
         activeWorkerBarrier = sessionBarrier
         isRunning = true
         registerDynamicAudioRouteWatcher()
+        squadVoiceEngine?.refreshPlaybackRoute(voiceOnlyMode && effectiveSpeakerAecActive)
 
-        sessionBarrier.registerWorker()
-        drainThread = Thread({
-            runAacDrainLoop(configuredAac, sessionBarrier, onEncodedAac)
-        }, "SolAacDrain").apply { start() }
+        if (configuredAac != null) {
+            sessionBarrier.registerWorker()
+            drainThread = Thread({
+                runAacDrainLoop(configuredAac, sessionBarrier, onEncodedAac)
+            }, "SolAacDrain").apply { start() }
+        } else {
+            drainThread = null
+        }
 
         sessionBarrier.registerWorker()
         mixerThread = Thread({
             runRealtimeFloatMixLoop(
                 codec = configuredAac,
-                mediaProjection = mediaProjection,
+                mediaProjection = if (voiceOnly) null else mediaProjection,
                 originTimeUs = originTimeUs,
                 sessionBarrier = sessionBarrier,
                 onStatusChanged = onStatusChanged
@@ -475,8 +506,7 @@ class SolDualAudioEngine(private val context: Context) {
 
     /**
      * Watches for hot-plugged Wired/USB-C/Bluetooth headsets AND output headphones so both
-     * HardwareAcousticMode AND effectiveSpeakerAec refresh immediately without leaving hardware
-     * AEC active on headphones.
+     * HardwareAcousticMode, effectiveSpeakerAec, and Squad Voice playback route refresh immediately.
      */
     private fun registerDynamicAudioRouteWatcher() {
         try {
@@ -497,6 +527,7 @@ class SolDualAudioEngine(private val context: Context) {
                     if ((hasExternalMic && activeMicDeviceId == -1) || newEffectiveAec != effectiveSpeakerAecActive) {
                         effectiveSpeakerAecActive = newEffectiveAec
                         pendingMicRouteRefresh = true
+                        squadVoiceEngine?.refreshPlaybackRoute(voiceOnlyMode && newEffectiveAec)
                     }
                 }
 
@@ -511,6 +542,7 @@ class SolDualAudioEngine(private val context: Context) {
                     if (removedSource || newEffectiveAec != effectiveSpeakerAecActive) {
                         effectiveSpeakerAecActive = newEffectiveAec
                         pendingMicRouteRefresh = true
+                        squadVoiceEngine?.refreshPlaybackRoute(voiceOnlyMode && newEffectiveAec)
                     }
                 }
             }
@@ -592,6 +624,7 @@ class SolDualAudioEngine(private val context: Context) {
         // Snapshot the true active mic status BEFORE tearing down audio so Session Reports never say "MIC STOPPED"
         DiagnosticsLogger.lockFinalMicStatusBeforeStop()
         isRunning = false
+        voiceOnlyMode = false
         pendingMicRouteRefresh = false
         fastBtEscapeReverifyRequested = false
         unregisterDynamicAudioRouteWatcher()
@@ -720,9 +753,9 @@ class SolDualAudioEngine(private val context: Context) {
         return null
     }
 
-    // === DRIFT-LOCKED STEREO GAME CIRCULAR BUFFER + 6-STAGE SOLLUXE™ 3.0 PURE FLOAT MIXER ===
+    // === DRIFT-LOCKED STEREO GAME CIRCULAR BUFFER + 6-STAGE SOLLUXE™ 3.0 PURE FLOAT MIXER + SQUAD HOOK ===
     private fun runRealtimeFloatMixLoop(
-        codec: MediaCodec,
+        codec: MediaCodec?,
         mediaProjection: MediaProjection?,
         originTimeUs: Long,
         sessionBarrier: AudioWorkerBarrier,
@@ -752,6 +785,7 @@ class SolDualAudioEngine(private val context: Context) {
         }
 
         val micMonoBuf = FloatArray(MONO_SAMPLES_PER_10MS)
+        val squadFrameBuf = FloatArray(MONO_SAMPLES_PER_10MS)
         val gamePullBuf = FloatArray(STEREO_SAMPLES_PER_10MS * 2)
         val gamePullShortBuf = ShortArray(STEREO_SAMPLES_PER_10MS * 2)
         val gameFrameBuf = FloatArray(STEREO_SAMPLES_PER_10MS)
@@ -877,6 +911,7 @@ class SolDualAudioEngine(private val context: Context) {
                         )
                         micDsp.applyHardwareAcousticMode(refreshedMode)
                         activeAcousticModeLabel = refreshedMode.title
+                        squadVoiceEngine?.refreshPlaybackRoute(voiceOnlyMode && effectiveSpeakerAecActive)
                         verifyActiveMicConfiguration(reopened, forceLog = true)
                     } else {
                         micStatusText = "MIC RETRYING"
@@ -906,10 +941,7 @@ class SolDualAudioEngine(private val context: Context) {
                     micMonoBuf.fill(0f)
                 }
 
-                // Smart Mic Recovery Guard:
-                // Distinguishes real read failures & OS-silenced sessions from legitimate digital silence
-                // (never restarts a healthy quiet mic when Android reports isClientSilenced == false)
-                // and enforces a 15-second cooldown between recovery attempts.
+                // Smart Mic Recovery Guard
                 if (!micHoldSilent && isRunning) {
                     if (micRead <= 0) {
                         consecutiveReadErrors++
@@ -960,15 +992,49 @@ class SolDualAudioEngine(private val context: Context) {
                     }
                 }
 
-                // Feed speaker-bleed reference ONLY when SPEAKER_AEC is genuinely active (never on earphones!)
-                micDsp.speakerBleedLevel = if (effectiveSpeakerAecActive && !gameStreamMuted) {
-                    (rawGameBlastEnv * 1.4f).coerceIn(0f, 1f)
+                val activeSquad = squadVoiceEngine
+
+                // Feed speaker-bleed reference ONLY when SPEAKER_AEC is genuinely active (never on earphones!):
+                // combines game speaker energy + incoming Squad speakerphone energy for double-talk-safe ducking.
+                val squadBleedRef = if (activeSquad != null && activeSquad.isActive) {
+                    activeSquad.lastRemoteRms * 1.8f
+                } else {
+                    0.0f
+                }
+                micDsp.speakerBleedLevel = if (effectiveSpeakerAecActive) {
+                    val gameBleedRef = if (!gameStreamMuted && !voiceOnlyMode) rawGameBlastEnv * 1.4f else 0.0f
+                    max(gameBleedRef, squadBleedRef).coerceIn(0f, 1f)
                 } else {
                     0f
                 }
 
                 // 2. Run 6-Stage 32-bit Float / 64-bit Double SolLuxe™ 3.0 Pure Voice DSP + C 48kHz RNNoise on Mic ONLY
                 micDsp.processMonoFrameInPlace(micMonoBuf, MONO_SAMPLES_PER_10MS)
+
+                // 2b. Private-Squad Hook: push cleaned mic to friends & pull friends' mixed voices (zero overhead if null)
+                val hasSquadAudio = if (activeSquad != null && activeSquad.isActive) {
+                    activeSquad.pushLocalMicFrame(micMonoBuf)
+                    activeSquad.pullAndPlayRemoteFrame(squadFrameBuf)
+                } else {
+                    false
+                }
+
+                // Voice-Only Mode (Android Friends): zero game capture & zero AAC encoding (~65-85 MB total PSS)
+                if (codec == null) {
+                    totalFramesMixed++
+                    val checkIntervalFrames = if (fastBtEscapeReverifyRequested) 50L else 300L
+                    if ((totalFramesMixed % checkIntervalFrames) == 0L && !micHoldSilent && isRunning) {
+                        fastBtEscapeReverifyRequested = false
+                        verifyActiveMicConfiguration(micSession, forceLog = false)
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && adpfSession != null) {
+                        try {
+                            adpfSession.reportActualWorkDuration(System.nanoTime() - workStartNs)
+                        } catch (_: Throwable) {
+                        }
+                    }
+                    continue
+                }
 
                 // 3. Apply Bluetooth / Facecam Mic Sync Delay Ring Buffer (0 - 200 ms) with clean zeroing on change
                 val delayFrames = (micSyncDelayMs / 10).coerceIn(0, maxDelayFrames - 1)
@@ -1099,8 +1165,9 @@ class SolDualAudioEngine(private val context: Context) {
                     }
                 }
 
-                // 5. VAD Auto-Ducking, Phase-Safe Theater Sub-Punch, Dual-Band Footstep Focus & 250% Game Gain
-                val speechNow = micDsp.vadSpeechActive
+                // 5. Squad-Aware VAD Auto-Ducking, Phase-Safe Theater Sub-Punch, Dual-Band Footstep Focus & 250% Game Gain
+                val squadSpeakingNow = hasSquadAudio && (activeSquad?.remoteSpeechActive == true)
+                val speechNow = micDsp.vadSpeechActive || squadSpeakingNow
                 val targetDuck = if (speechNow && vadDuckingAmount > 0.01f) {
                     (1.0f - vadDuckingAmount).coerceIn(0.20f, 1.0f)
                 } else {
@@ -1142,9 +1209,10 @@ class SolDualAudioEngine(private val context: Context) {
 
                 mixedOutByteBuf.clear()
 
-                // 6. Mix Stereo Game + Processed Mic -> 64-Sample Look-Ahead 4x Cubic Peak Limiter (-1.16 dBTP)
+                // 6. Mix Stereo Game + Processed Mic + Squad Friends -> 64-Sample Look-Ahead 4x Cubic Peak Limiter (-1.16 dBTP)
                 for (sIdx in 0 until MONO_SAMPLES_PER_10MS) {
                     val m = delayedMono[sIdx]
+                    val sq = if (hasSquadAudio) squadFrameBuf[sIdx] else 0.0f
                     val rawGL = gameFrameBuf[sIdx * 2]
                     val rawGR = gameFrameBuf[sIdx * 2 + 1]
 
@@ -1200,8 +1268,8 @@ class SolDualAudioEngine(private val context: Context) {
                         gR *= gameBlastGain
                     }
 
-                    val rawInL = gL + m
-                    val rawInR = gR + m
+                    val rawInL = gL + m + sq
+                    val rawInR = gR + m + sq
                     val inL = if (rawInL.isFinite()) rawInL else 0.0f
                     val inR = if (rawInR.isFinite()) rawInR else 0.0f
 
@@ -1424,6 +1492,7 @@ class SolDualAudioEngine(private val context: Context) {
                 )
                 micDsp.applyHardwareAcousticMode(recoveredMode)
                 activeAcousticModeLabel = recoveredMode.title
+                squadVoiceEngine?.refreshPlaybackRoute(voiceOnlyMode && effectiveSpeakerAecActive)
                 verifyActiveMicConfiguration(reopened, forceLog = true)
                 DiagnosticsLogger.log(
                     "MIC_RECOVER",
@@ -1492,6 +1561,7 @@ class SolDualAudioEngine(private val context: Context) {
                 if (newEffectiveAec != effectiveSpeakerAecActive) {
                     effectiveSpeakerAecActive = newEffectiveAec
                     pendingMicRouteRefresh = true
+                    squadVoiceEngine?.refreshPlaybackRoute(voiceOnlyMode && newEffectiveAec)
                 }
             }
 
@@ -1505,8 +1575,6 @@ class SolDualAudioEngine(private val context: Context) {
                     val halRate = actualFmt.sampleRate
                     val clientRate = clientFmt.sampleRate
 
-                    // Keep AudioRecord continuously open when an OEM HAL shares the mic at 16 kHz mid-match
-                    // (zero reopen clicks; SolLuxe™ 3.0 Pure Hybrid VAD handles 16 kHz HAL locks cleanly).
                     val isBuiltInOrWired = routedDev == null || (
                         routedDev.type != AudioDeviceInfo.TYPE_BLUETOOTH_SCO &&
                             routedDev.type != AudioDeviceInfo.TYPE_BLE_HEADSET
@@ -2025,6 +2093,8 @@ class SolDualAudioEngine(private val context: Context) {
 
                 for (src in sourcePriority) {
                     var rec: AudioRecord? = null
+                    var attachedNs: NoiseSuppressor? = null
+                    var attachedAec: AcousticEchoCanceler? = null
                     try {
                         val format = AudioFormat.Builder()
                             .setEncoding(profile.encoding)
@@ -2071,7 +2141,6 @@ class SolDualAudioEngine(private val context: Context) {
                             }
 
                             // Explicitly enable or force-disable hardware NoiseSuppressor
-                            var attachedNs: NoiseSuppressor? = null
                             try {
                                 if (NoiseSuppressor.isAvailable()) {
                                     val ns = NoiseSuppressor.create(created.audioSessionId)
@@ -2089,7 +2158,6 @@ class SolDualAudioEngine(private val context: Context) {
                             }
 
                             // Headphone-Aware AEC Enforcement + AcousticEchoCanceler.getEnabled() verification
-                            var attachedAec: AcousticEchoCanceler? = null
                             var actualHwAecEnabled = false
                             try {
                                 if (AcousticEchoCanceler.isAvailable()) {
@@ -2136,6 +2204,8 @@ class SolDualAudioEngine(private val context: Context) {
                             created.release()
                         }
                     } catch (_: Exception) {
+                        try { attachedNs?.release() } catch (_: Exception) {}
+                        try { attachedAec?.release() } catch (_: Exception) {}
                         try { rec?.release() } catch (_: Exception) {}
                     }
                 }
