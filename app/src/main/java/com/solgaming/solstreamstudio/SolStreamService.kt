@@ -43,6 +43,9 @@ import androidx.core.content.ContextCompat
 import com.pedro.common.ConnectChecker
 import com.pedro.common.VideoCodec
 import com.pedro.rtmp.rtmp.RtmpClient
+import com.solgaming.solstreamstudio.squad.SolSquadPrefs
+import com.solgaming.solstreamstudio.squad.SolSquadVoiceEngine
+import com.solgaming.solstreamstudio.squad.SquadVoiceConfig
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.ByteBuffer
@@ -81,6 +84,10 @@ class SolStreamService : AccessibilityService() {
 
     @Volatile private var videoPipeline: SolVideoPipeline? = null
     @Volatile private var audioEngine: SolDualAudioEngine? = null
+    @Volatile private var squadVoiceEngine: SolSquadVoiceEngine? = null
+    @Volatile private var squadVoiceOnlyActive: Boolean = false
+    private val squadVoiceOnlyStarting = AtomicBoolean(false)
+
     @Volatile private var mediaProjection: MediaProjection? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -287,7 +294,7 @@ class SolStreamService : AccessibilityService() {
         activeSettings = KeystoreVault.loadSettings(this)
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         ensureNotificationChannel()
-        if (!broadcastActive && !benchmarkOnlyActive) {
+        if (!broadcastActive && !benchmarkOnlyActive && !squadVoiceOnlyActive) {
             try {
                 (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(NOTIF_ID)
             } catch (_: Exception) {
@@ -330,10 +337,19 @@ class SolStreamService : AccessibilityService() {
                 }
             }
             ACTION_START_BENCHMARK -> startPassiveCompetitorBenchmark()
-            ACTION_STOP_STREAM -> stopLiveBroadcast("Stopped by user")
+            ACTION_STOP_STREAM -> {
+                if (squadVoiceOnlyActive && !broadcastActive) {
+                    leaveSquadRoom(stopVoiceOnlyIfIdle = true)
+                } else {
+                    stopLiveBroadcast("Stopped by user")
+                }
+            }
             ACTION_TOGGLE_MIC_MUTE -> toggleMicMuteLive()
             ACTION_TOGGLE_BRB -> cycleSceneLive()
             ACTION_MARK_CLIP -> saveClipMarkerLive("Notification ★ Clip")
+            ACTION_START_SQUAD_VOICE_ONLY -> startSquadVoiceOnlyInternal(SolSquadPrefs.load(this))
+            ACTION_STOP_SQUAD_VOICE_ONLY -> leaveSquadRoom(stopVoiceOnlyIfIdle = true)
+            ACTION_TOGGLE_SQUAD_FRIENDS_MUTE -> toggleSquadFriendsMuteLive()
         }
         return START_NOT_STICKY
     }
@@ -347,15 +363,19 @@ class SolStreamService : AccessibilityService() {
             "FGS_TIMEOUT",
             "Android OS signaled foreground service time limit (type=$fgsType); stopping stream safely."
         )
+        if (squadVoiceOnlyActive && !broadcastActive) {
+            leaveSquadRoom(stopVoiceOnlyIfIdle = true)
+        }
         stopLiveBroadcast("Android OS Foreground Service Timeout")
         stopSelf(startId)
     }
 
     private fun satisfyForegroundContractAndStopIfIdle(logMsg: String) {
         broadcastStarting.set(false)
+        squadVoiceOnlyStarting.set(false)
         CodecCapabilityProbe.isBroadcastStartingOrLive = false
         DiagnosticsLogger.log("START_ABORT", logMsg)
-        if (!broadcastActive && !benchmarkOnlyActive) {
+        if (!broadcastActive && !benchmarkOnlyActive && !squadVoiceOnlyActive) {
             try {
                 startForeground(NOTIF_ID, buildStreamNotification("SolStream Studio Ready"))
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -370,6 +390,7 @@ class SolStreamService : AccessibilityService() {
         cancelPendingReconnectTimer()
         cancelReconnectNotification()
         pillController?.dismissKillRecoveryBanner()
+        leaveSquadRoom(stopVoiceOnlyIfIdle = true)
         stopLiveBroadcast("Service destroyed")
         mainHandler.removeCallbacksAndMessages(null)
         try { rttProbeExecutor.shutdownNow() } catch (_: Exception) {}
@@ -384,6 +405,319 @@ class SolStreamService : AccessibilityService() {
         mainHandler.post {
             try { onStateChangedListener?.invoke() } catch (_: Exception) {}
         }
+    }
+
+    // === PRIVATE-SQUAD VOICE ROOM ENGINE CONTROLS (HOST LIVE + ANDROID VOICE-ONLY MODE) ===
+
+    private fun createConfiguredSquadEngine(): SolSquadVoiceEngine {
+        return SolSquadVoiceEngine(applicationContext).apply {
+            onStateChanged = {
+                mainHandler.post {
+                    if (squadVoiceOnlyActive && !broadcastActive) {
+                        updateVoiceOnlyNotification()
+                    }
+                    pillController?.refreshExpandedControls()
+                    pillController?.updateTelemetry()
+                    notifyDashboardStateChanged()
+                }
+            }
+        }
+    }
+
+    /**
+     * Joins a Squad voice room during an active live broadcast (attaches directly to live [audioEngine]).
+     * Never opens a second mic or switches Bluetooth out of HD A2DP stereo.
+     */
+    fun joinSquadRoomLive(config: SquadVoiceConfig): Boolean {
+        val clean = SolSquadPrefs.save(this, config)
+        if (!clean.isConfigured) {
+            Toast.makeText(this, "Enter your Agora Testing Mode App ID and Room Code first.", Toast.LENGTH_LONG).show()
+            return false
+        }
+        val aEng = audioEngine
+        if (!broadcastActive || aEng == null) {
+            startSquadVoiceOnlyInternal(clean)
+            return true
+        }
+        val prev = squadVoiceEngine
+        if (prev != null && prev.isActive) {
+            aEng.squadVoiceEngine = null
+            prev.leaveRoom()
+        }
+        val eng = createConfiguredSquadEngine()
+        val ok = eng.joinRoom(clean, useVoiceCommPlayback = false)
+        if (ok) {
+            squadVoiceEngine = eng
+            aEng.squadVoiceEngine = eng
+            notifyDashboardStateChanged()
+            pillController?.refreshExpandedControls()
+            Toast.makeText(this, "🎧 Joined Squad Room '${clean.roomName}'!", Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(this, "Could not join Squad Room (${eng.statusText}).", Toast.LENGTH_LONG).show()
+        }
+        return ok
+    }
+
+    /**
+     * Lightweight Voice-Only Mode for Android friends (or lobby chat before going live):
+     * Uses FOREGROUND_SERVICE_TYPE_MICROPHONE only (zero screen capture, zero Accessibility required,
+     * zero RTMP upload), cleans mic via SolLuxe™ 3.0 Pure + Native C RNNoise, and automatically enables
+     * Android Hardware AEC + speakerphone routing when no earphones are plugged in.
+     */
+    private fun startSquadVoiceOnlyInternal(config: SquadVoiceConfig) {
+        val clean = SolSquadPrefs.save(this, config)
+        if (broadcastActive) {
+            joinSquadRoomLive(clean)
+            return
+        }
+        if (benchmarkOnlyActive) {
+            satisfyForegroundContractAndStopIfIdle("Squad Voice-Only aborted: Competitor Benchmark is active.")
+            Toast.makeText(this, "Stop Benchmark mode first before joining Squad Voice-Only.", Toast.LENGTH_LONG).show()
+            return
+        }
+        if (squadVoiceOnlyActive || !squadVoiceOnlyStarting.compareAndSet(false, true)) {
+            return
+        }
+        if (!clean.isConfigured) {
+            satisfyForegroundContractAndStopIfIdle("Squad Voice-Only aborted: App ID or Room Name missing.")
+            Toast.makeText(this, "Paste your free Agora Testing Mode App ID and Room Code first.", Toast.LENGTH_LONG).show()
+            return
+        }
+        val hasMicPerm = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasMicPerm) {
+            satisfyForegroundContractAndStopIfIdle("Squad Voice-Only aborted: Microphone permission missing.")
+            Toast.makeText(this, "Grant Microphone permission in Card 1 first.", Toast.LENGTH_LONG).show()
+            return
+        }
+
+        // Promote Foreground Service synchronously on Main Thread (microphone type only)
+        val notif = buildVoiceOnlyNotification("Connecting to Squad room '${clean.roomName}'...")
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            } else {
+                startForeground(NOTIF_ID, notif)
+            }
+        } catch (e: Exception) {
+            squadVoiceOnlyStarting.set(false)
+            DiagnosticsLogger.log("SQUAD_ERR", "Voice-Only foreground promotion failed (${e.javaClass.simpleName}).")
+            Toast.makeText(this, "Could not start Squad Voice service (${e.javaClass.simpleName}).", Toast.LENGTH_LONG).show()
+            notifyDashboardStateChanged()
+            return
+        }
+
+        val pendingLatch = activeTeardownLatch
+        Thread({
+            var createdAudio: SolDualAudioEngine? = null
+            var createdSquad: SolSquadVoiceEngine? = null
+            try {
+                if (pendingLatch != null && pendingLatch.count > 0L) {
+                    try { pendingLatch.await(4000L, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) {}
+                }
+                activeSettings = KeystoreVault.loadSettings(this@SolStreamService)
+                val useSpeakerAec = clean.voiceOnlySpeakerAec && !SolDualAudioEngine.hasHeadphonesConnected(this@SolStreamService)
+
+                val sq = createConfiguredSquadEngine()
+                createdSquad = sq
+                if (!sq.joinRoom(clean, useVoiceCommPlayback = useSpeakerAec)) {
+                    throw IllegalStateException(sq.statusText)
+                }
+
+                val aEng = SolDualAudioEngine(this@SolStreamService).apply {
+                    squadVoiceEngine = sq
+                    onFatalAudioError = { errMsg ->
+                        mainHandler.post {
+                            if (squadVoiceOnlyActive && !broadcastActive) {
+                                Toast.makeText(this@SolStreamService, "Squad mic error: $errMsg", Toast.LENGTH_LONG).show()
+                                leaveSquadRoom(stopVoiceOnlyIfIdle = true)
+                            }
+                        }
+                    }
+                }
+                createdAudio = aEng
+
+                val ok = aEng.startStreamingAudio(
+                    settings = activeSettings,
+                    mediaProjection = null,
+                    originTimeUs = System.nanoTime() / 1000L,
+                    onStatusChanged = { mainHandler.post { notifyDashboardStateChanged() } },
+                    voiceOnly = true
+                )
+                if (!ok) {
+                    throw IllegalStateException("Microphone initialization failed")
+                }
+
+                mainHandler.post {
+                    audioEngine = aEng
+                    squadVoiceEngine = sq
+                    squadVoiceOnlyActive = true
+                    currentLiveStateLabel = "SQUAD VOICE-ONLY (${clean.roomName})"
+                    updateVoiceOnlyNotification()
+                    notifyDashboardStateChanged()
+                    val modeHint = if (useSpeakerAec) "Speakerphone AEC" else "HD Stereo Earphones"
+                    Toast.makeText(
+                        this@SolStreamService,
+                        "🎧 Joined '${clean.roomName}' in Voice-Only Mode ($modeHint)!",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            } catch (t: Throwable) {
+                try { createdAudio?.squadVoiceEngine = null } catch (_: Exception) {}
+                try { createdAudio?.stopStreamingAudio() } catch (_: Exception) {}
+                try { createdSquad?.leaveRoom() } catch (_: Exception) {}
+                DiagnosticsLogger.log("SQUAD_ERR", "Voice-Only startup failed (${t.message ?: t.javaClass.simpleName}).")
+                mainHandler.post {
+                    if (!broadcastActive && !benchmarkOnlyActive && !squadVoiceOnlyActive) {
+                        try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
+                        Toast.makeText(
+                            this@SolStreamService,
+                            "Could not join Squad Voice: ${t.message ?: t.javaClass.simpleName}",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        notifyDashboardStateChanged()
+                    }
+                }
+            } finally {
+                squadVoiceOnlyStarting.set(false)
+            }
+        }, "SolSquadVoiceOnlyStart").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    fun leaveSquadRoom(stopVoiceOnlyIfIdle: Boolean = true) {
+        val aEng = audioEngine
+        val sq = squadVoiceEngine
+        aEng?.squadVoiceEngine = null
+        squadVoiceEngine = null
+        sq?.leaveRoom()
+
+        if (stopVoiceOnlyIfIdle && squadVoiceOnlyActive && !broadcastActive) {
+            squadVoiceOnlyActive = false
+            val voiceAudioToStop = audioEngine
+            audioEngine = null
+            currentLiveStateLabel = "IDLE (Ready)"
+
+            val latch = CountDownLatch(1)
+            activeTeardownLatch = latch
+            Thread({
+                try {
+                    voiceAudioToStop?.stopStreamingAudio()
+                } catch (_: Exception) {
+                } finally {
+                    latch.countDown()
+                }
+            }, "SolSquadVoiceOnlyStop").apply {
+                isDaemon = true
+                start()
+            }
+
+            try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
+            if (!isAccessibilityEnabled(this)) {
+                try { stopSelf() } catch (_: Exception) {}
+            }
+        }
+        mainHandler.post {
+            pillController?.refreshExpandedControls()
+            pillController?.updateTelemetry()
+            notifyDashboardStateChanged()
+        }
+    }
+
+    fun toggleSquadFriendsMuteLive() {
+        val sq = squadVoiceEngine ?: return
+        if (!sq.isActive) return
+        val muted = sq.toggleFriendsMute()
+        if (squadVoiceOnlyActive && !broadcastActive) {
+            updateVoiceOnlyNotification()
+        }
+        mainHandler.post {
+            pillController?.refreshExpandedControls()
+            notifyDashboardStateChanged()
+            Toast.makeText(
+                this,
+                if (muted) "🔇 Squad Friends Muted" else "🎧 Squad Friends Unmuted",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    fun updateSquadFriendsMixLive(percent: Int) {
+        val clamped = percent.coerceIn(0, 200)
+        val cur = SolSquadPrefs.load(this)
+        SolSquadPrefs.save(this, cur.copy(friendsMixPercent = clamped))
+        squadVoiceEngine?.updateFriendsMixPercent(clamped)
+        mainHandler.post {
+            pillController?.refreshExpandedControls()
+            notifyDashboardStateChanged()
+        }
+    }
+
+    private fun updateVoiceOnlyNotification() {
+        if (!squadVoiceOnlyActive || broadcastActive) return
+        val sq = squadVoiceEngine
+        val room = sq?.activeRoomName?.ifBlank { SolSquadPrefs.load(this).roomName } ?: "Squad"
+        val micMuted = audioEngine?.micDsp?.streamMicMuted == true
+        val friendsMuted = sq?.friendsMuted == true
+        val remoteCount = sq?.remoteParticipantCount ?: 0
+        val statusBits = buildList {
+            add("Room: $room ($remoteCount friend${if (remoteCount == 1) "" else "s"})")
+            if (micMuted) add("Mic Muted")
+            if (friendsMuted) add("Friends Muted")
+        }.joinToString(" • ")
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(NOTIF_ID, buildVoiceOnlyNotification(statusBits))
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun buildVoiceOnlyNotification(contentText: String): Notification {
+        val openAppIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val openPending = PendingIntent.getActivity(
+            this, 10, openAppIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val muteMicPending = PendingIntent.getService(
+            this, 31,
+            Intent(this, SolStreamService::class.java).apply { action = ACTION_TOGGLE_MIC_MUTE },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val muteFriendsPending = PendingIntent.getService(
+            this, 32,
+            Intent(this, SolStreamService::class.java).apply { action = ACTION_TOGGLE_SQUAD_FRIENDS_MUTE },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val leavePending = PendingIntent.getService(
+            this, 33,
+            Intent(this, SolStreamService::class.java).apply { action = ACTION_STOP_SQUAD_VOICE_ONLY },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, CHANNEL_ID)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+        }
+
+        return builder
+            .setSmallIcon(R.drawable.ic_stat_stream)
+            .setContentTitle("SolStream Squad • Voice-Only")
+            .setContentText(contentText)
+            .setContentIntent(openPending)
+            .setOngoing(true)
+            .addAction(Notification.Action.Builder(null, "Mute Mic", muteMicPending).build())
+            .addAction(Notification.Action.Builder(null, "Mute Squad", muteFriendsPending).build())
+            .addAction(Notification.Action.Builder(null, "Leave Room", leavePending).build())
+            .build()
     }
 
     /**
@@ -409,7 +743,7 @@ class SolStreamService : AccessibilityService() {
     // === OVER-GAME OS-KILL & SINGLE-APP CAPTURE RECOVERY PROMPT + BAL-SAFE NOTIFICATION ===
 
     private fun maybeShowKillRecoveryPrompt() {
-        if (broadcastActive || benchmarkOnlyActive || broadcastStarting.get()) return
+        if (broadcastActive || benchmarkOnlyActive || broadcastStarting.get() || squadVoiceOnlyActive) return
         if (!DiagnosticsLogger.hasFreshUnfinishedLiveCheckpoint(this)) return
 
         val recoveredReport = DiagnosticsLogger.getRecoveredLiveCheckpointReport(this).orEmpty()
@@ -595,6 +929,9 @@ class SolStreamService : AccessibilityService() {
 
     private fun startPassiveCompetitorBenchmark() {
         if (broadcastActive || benchmarkOnlyActive || broadcastStarting.get()) return
+        if (squadVoiceOnlyActive) {
+            leaveSquadRoom(stopVoiceOnlyIfIdle = true)
+        }
         cancelReconnectNotification()
         pillController?.dismissKillRecoveryBanner()
 
@@ -741,6 +1078,17 @@ class SolStreamService : AccessibilityService() {
             if (!broadcastStarting.compareAndSet(false, true)) return
         }
 
+        // Seamless Lobby Voice-Only -> Live Broadcast handoff: keep Agora connected while handing mic to live engine
+        val voiceOnlyAudioToStop: SolDualAudioEngine? = if (squadVoiceOnlyActive) {
+            squadVoiceOnlyActive = false
+            val prev = audioEngine
+            audioEngine = null
+            prev?.squadVoiceEngine = null
+            prev
+        } else {
+            null
+        }
+
         CodecCapabilityProbe.isBroadcastStartingOrLive = true
         val mySessionGen = connectionSessionGen.incrementAndGet()
 
@@ -761,6 +1109,7 @@ class SolStreamService : AccessibilityService() {
                 startForeground(NOTIF_ID, notif)
             }
         } catch (e: Exception) {
+            voiceOnlyAudioToStop?.let { a -> Thread({ try { a.stopStreamingAudio() } catch (_: Exception) {} }).start() }
             broadcastStarting.set(false)
             CodecCapabilityProbe.isBroadcastStartingOrLive = false
             DiagnosticsLogger.log("FGS_ERR", "Foreground service promotion failed (${e.javaClass.simpleName}).")
@@ -778,6 +1127,7 @@ class SolStreamService : AccessibilityService() {
             null
         }
         if (projection == null) {
+            voiceOnlyAudioToStop?.let { a -> Thread({ try { a.stopStreamingAudio() } catch (_: Exception) {} }).start() }
             broadcastStarting.set(false)
             CodecCapabilityProbe.isBroadcastStartingOrLive = false
             DiagnosticsLogger.log("PROJ_ERR", "MediaProjection returned null.")
@@ -791,6 +1141,9 @@ class SolStreamService : AccessibilityService() {
         // 3. Hand off teardown wait + hardware scan + MediaCodec + EGL + AudioRecord init to background worker
         val pendingLatch = activeTeardownLatch
         Thread({
+            if (voiceOnlyAudioToStop != null) {
+                try { voiceOnlyAudioToStop.stopStreamingAudio() } catch (_: Exception) {}
+            }
             runBroadcastStartupOnWorker(mySessionGen, projection, pendingLatch)
         }, "SolBroadcastStartWorker").apply {
             isDaemon = true
@@ -820,6 +1173,7 @@ class SolStreamService : AccessibilityService() {
             if (sessionGen == connectionSessionGen.get()) {
                 rtmpClient = null
             }
+            aEngine?.squadVoiceEngine = null
             for (aux in auxToStop) {
                 try { aux.stop() } catch (_: Exception) {}
             }
@@ -845,6 +1199,11 @@ class SolStreamService : AccessibilityService() {
         mainHandler.post {
             if (sessionGen == connectionSessionGen.get() && !broadcastActive && !benchmarkOnlyActive) {
                 CodecCapabilityProbe.isBroadcastStartingOrLive = false
+                if (squadVoiceEngine?.isActive == true) {
+                    val sq = squadVoiceEngine
+                    squadVoiceEngine = null
+                    sq?.leaveRoom()
+                }
                 try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
                 if (!userToastMsg.isNullOrBlank()) {
                     Toast.makeText(this@SolStreamService, userToastMsg, Toast.LENGTH_LONG).show()
@@ -1335,6 +1694,22 @@ class SolStreamService : AccessibilityService() {
                 return
             }
 
+            // Re-attach existing Squad session (from Lobby Voice-Only) OR auto-join if enabled
+            val existingSquad = squadVoiceEngine
+            if (existingSquad != null && existingSquad.isActive) {
+                existingSquad.refreshPlaybackRoute(useVoiceCommPlayback = false)
+                createdAudio.squadVoiceEngine = existingSquad
+            } else {
+                val squadCfg = SolSquadPrefs.load(this)
+                if (squadCfg.isConfigured && squadCfg.autoJoinWithStream) {
+                    val autoSquad = createConfiguredSquadEngine()
+                    if (autoSquad.joinRoom(squadCfg, useVoiceCommPlayback = false)) {
+                        squadVoiceEngine = autoSquad
+                        createdAudio.squadVoiceEngine = autoSquad
+                    }
+                }
+            }
+
             val hdrTag = if (videoInfo.isHdr10) " • 10-Bit HDR10" else ""
             val dualTag = when {
                 videoInfo.companionActive && splitEncodeSimulcastActive -> " + Split-Encode 1080p H.264"
@@ -1706,6 +2081,7 @@ class SolStreamService : AccessibilityService() {
 
         broadcastActive = false
         benchmarkOnlyActive = false
+        squadVoiceOnlyActive = false
         CodecCapabilityProbe.isBroadcastStartingOrLive = false
         rtmpConnected = false
         awaitingFirstKeyframeOnPrimary = false
@@ -1756,8 +2132,12 @@ class SolStreamService : AccessibilityService() {
         companionTarget = null
         splitEncodeSimulcastActive = false
 
+        val squadToClose = squadVoiceEngine
+        squadVoiceEngine = null
+
         val audioToClose = audioEngine
         audioEngine = null
+        audioToClose?.squadVoiceEngine = null
 
         val videoToClose = videoPipeline
         videoPipeline = null
@@ -1769,6 +2149,7 @@ class SolStreamService : AccessibilityService() {
         wifiLock = null
 
         videoToClose?.prepareForImmediateStop()
+        squadToClose?.leaveRoom()
 
         for (aux in auxListToClose) {
             try { aux.stop() } catch (_: Exception) {}
@@ -2024,7 +2405,15 @@ class SolStreamService : AccessibilityService() {
                                         autoThermalCoolModeActive = true
                                         severeThermalEnteredElapsedMs = nowElapsed
                                         vPipe.thermalThrottle30Fps = true
-                                        val propMbps = String.format(Locale.US, "%.1f", (maxConfiguredBitrateBps * 0.65) / 1_000_000.0)
+                                        val coolTargetBps = computeThermalBitrateCeilingBps(
+                                            maxConfiguredBps = maxConfiguredBitrateBps,
+                                            minAbrFloorBps = minAdaptiveBitrateBps,
+                                            native30FloorBps = computeNative30FpsSafeThermalFloorBps(),
+                                            activeNegotiatedFps = activeNegotiatedFps,
+                                            coolModeActive = true,
+                                            tempGuardActive = false
+                                        )
+                                        val propMbps = String.format(Locale.US, "%.1f", coolTargetBps / 1_000_000.0)
                                         DiagnosticsLogger.log(
                                             "THERMAL",
                                             "Phone reached Severe warmth; engaged CFR-Safe Cool Mode (locked 60 FPS CFR • 30 Hz capture • $propMbps Mbps, zero flicker)."
@@ -2366,7 +2755,11 @@ class SolStreamService : AccessibilityService() {
         micWasMutedBeforeSceneSwitch = newMuted
         pillController?.refreshExpandedControls()
         pillController?.updateTelemetry()
-        updateStreamNotification(if (newMuted) "LIVE (Stream Mic Muted)" else "LIVE Broadcast Active")
+        if (squadVoiceOnlyActive && !broadcastActive) {
+            updateVoiceOnlyNotification()
+        } else if (broadcastActive) {
+            updateStreamNotification(if (newMuted) "LIVE (Stream Mic Muted)" else "LIVE Broadcast Active")
+        }
         notifyDashboardStateChanged()
     }
 
@@ -2702,31 +3095,45 @@ class SolStreamService : AccessibilityService() {
         pillController?.refreshExpandedControls()
     }
 
+    /**
+     * Steps the configured target bitrate along [MASTER_BITRATE_LADDER_KBPS] while honoring
+     * any active Cool Mode or SolTempGuard™ thermal ceiling (zero 2s spikes, zero double-cuts,
+     * and automatic restoration to the stepped target once Cool Mode completes).
+     */
     private fun stepLiveBitrate(dir: Int) {
         val destMaxKbps = KeystoreVault.maxVideoBitrateKbpsForDestination(activeSettings)
         val stepsKbps = MASTER_BITRATE_LADDER_KBPS.filter { it <= destMaxKbps }
         if (stepsKbps.isEmpty()) return
-        val curKbps = activeBitrateBps / 1000
-        val closestIdx = stepsKbps.indices.minByOrNull { abs(stepsKbps[it] - curKbps) } ?: 0
+
+        val curTargetKbps = (maxConfiguredBitrateBps / 1000).coerceAtLeast(500)
+        val closestIdx = stepsKbps.indices.minByOrNull { abs(stepsKbps[it] - curTargetKbps) } ?: 0
         val nextIdx = (closestIdx + dir).coerceIn(0, stepsKbps.lastIndex)
         val nextKbps = stepsKbps[nextIdx]
+        val nextTargetBps = nextKbps * 1000
+
+        maxConfiguredBitrateBps = nextTargetBps
+        minAdaptiveBitrateBps = computeDynamicAbrFloorBps(maxConfiguredBitrateBps)
+        val anyCoolNow = autoThermalCoolModeActive || autoThermalNative30BitrateTrimActive || manualCoolModeEnabled
+        val newCeiling = computeThermalBitrateCeilingBps(
+            maxConfiguredBps = maxConfiguredBitrateBps,
+            minAbrFloorBps = minAdaptiveBitrateBps,
+            native30FloorBps = computeNative30FpsSafeThermalFloorBps(),
+            activeNegotiatedFps = activeNegotiatedFps,
+            coolModeActive = anyCoolNow,
+            tempGuardActive = solTempGuardActive
+        )
+        activeThermalCeilingBps = newCeiling
+        lastAppliedThermalCeilingBps = newCeiling
+        val desiredLiveBps = min(nextTargetBps, newCeiling)
 
         val vPipe = videoPipeline
-        if (vPipe != null) {
-            if (vPipe.activeSceneMode == "LIVE") {
-                vPipe.setBitrateOnFly(nextKbps * 1000)
-                activeBitrateBps = vPipe.currentBitrateBps
-            } else {
-                activeBitrateBps = nextKbps * 1000
-            }
+        if (vPipe != null && vPipe.activeSceneMode == "LIVE") {
+            vPipe.setBitrateOnFly(desiredLiveBps)
+            activeBitrateBps = vPipe.currentBitrateBps
         } else {
-            activeBitrateBps = nextKbps * 1000
+            activeBitrateBps = desiredLiveBps
         }
-        maxConfiguredBitrateBps = activeBitrateBps
-        activeThermalCeilingBps = activeBitrateBps
-        lastAppliedThermalCeilingBps = activeBitrateBps
-        minAdaptiveBitrateBps = computeDynamicAbrFloorBps(maxConfiguredBitrateBps)
-        saveAndPushSettings(activeSettings.copy(targetBitrateKbps = activeBitrateBps / 1000))
+        saveAndPushSettings(activeSettings.copy(targetBitrateKbps = nextKbps))
     }
 
     private fun toggleAbrLive() =
@@ -3025,6 +3432,9 @@ class SolStreamService : AccessibilityService() {
         const val ACTION_TOGGLE_MIC_MUTE = "com.solgaming.solstreamstudio.ACTION_TOGGLE_MIC_MUTE"
         const val ACTION_TOGGLE_BRB = "com.solgaming.solstreamstudio.ACTION_TOGGLE_BRB"
         const val ACTION_MARK_CLIP = "com.solgaming.solstreamstudio.ACTION_MARK_CLIP"
+        const val ACTION_START_SQUAD_VOICE_ONLY = "com.solgaming.solstreamstudio.ACTION_START_SQUAD_VOICE_ONLY"
+        const val ACTION_STOP_SQUAD_VOICE_ONLY = "com.solgaming.solstreamstudio.ACTION_STOP_SQUAD_VOICE_ONLY"
+        const val ACTION_TOGGLE_SQUAD_FRIENDS_MUTE = "com.solgaming.solstreamstudio.ACTION_TOGGLE_SQUAD_FRIENDS_MUTE"
 
         const val EXTRA_RESULT_CODE = "extra_result_code"
         const val EXTRA_RESULT_DATA = "extra_result_data"
@@ -3085,6 +3495,21 @@ class SolStreamService : AccessibilityService() {
 
         val isBenchmarkRunning: Boolean
             get() = instance?.benchmarkOnlyActive == true
+
+        val isSquadActive: Boolean
+            get() = instance?.squadVoiceEngine?.isActive == true
+
+        val isSquadVoiceOnly: Boolean
+            get() = instance?.squadVoiceOnlyActive == true
+
+        val isSquadFriendsMuted: Boolean
+            get() = instance?.squadVoiceEngine?.friendsMuted == true
+
+        val squadRemoteCount: Int
+            get() = instance?.squadVoiceEngine?.remoteParticipantCount ?: 0
+
+        val squadStatusText: String
+            get() = instance?.squadVoiceEngine?.statusText ?: "Squad OFF"
 
         fun cancelReconnectPromptIfVisible(context: Context) {
             try {
