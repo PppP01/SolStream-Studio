@@ -148,7 +148,6 @@ Java_com_solgaming_solstreamstudio_SolNativeRnnoise_nativeProcessFrame480(
 
     SolDenoiserCtx *ctx = (SolDenoiserCtx *)(intptr_t)handle;
     float wet = sol_clampf((float)wetStrength, 0.0f, 1.0f);
-    float dry = 1.0f - wet;
 
     /* Zero-allocation stack buffer transfer (avoids JVM array pinning or heap copies every 10 ms) */
     jfloat samples[SOL_FRAME_LEN];
@@ -180,14 +179,27 @@ Java_com_solgaming_solstreamstudio_SolNativeRnnoise_nativeProcessFrame480(
      * Xiph RNNoise's 960-sample Vorbis window introduces an exact 480-sample (10 ms)
      * overlap-add delay. Blending against dryDelayLine[i] preserves 100% phase coherence
      * so partial wet settings never introduce metallic comb-filtering.
+     *
+     * SolLuxe 3.2 Adaptive Anti-Chop Floor (strictly for Lv3 Max 100%, wet > 0.95f):
+     * Keeps -34 dB (2% phase-aligned dry) during room silence so fan noise stays dead quiet,
+     * and smoothly lifts to -26 dB (5% phase-aligned dry) on speech/consonant tails so soft
+     * words never chop out abruptly. Natural 88% & Gentle 65% remain 100% exact.
      */
+    float effectiveWet = wet;
+    if (wet > 0.95f) {
+        float speechActivity = sol_clampf((vadProb - 0.10f) / 0.30f, 0.0f, 1.0f);
+        float antiChopDry = 0.02f + 0.03f * speechActivity;
+        effectiveWet = 1.0f - antiChopDry;
+    }
+    float effectiveDry = 1.0f - effectiveWet;
+
     for (int i = 0; i < SOL_FRAME_LEN; i++) {
         float currentRaw = samples[i];
         float alignedDry = ctx->dryDelayLine[i];
         ctx->dryDelayLine[i] = currentRaw;
 
         float denoised = sol_clampf(scaledOut[i] * invInt16Scale, -1.0f, 1.0f);
-        float outVal = (wet >= 0.999f) ? denoised : (wet * denoised + dry * alignedDry);
+        float outVal = effectiveWet * denoised + effectiveDry * alignedDry;
         samples[i] = sol_clampf(outVal, -1.0f, 1.0f);
     }
 #else
@@ -218,33 +230,38 @@ Java_com_solgaming_solstreamstudio_SolNativeRnnoise_nativeProcessFrame480(
     vadProb = sol_clampf((snr - 1.8f) / 4.5f, 0.0f, 1.0f);
     if (zcr > 0.45f) vadProb *= 0.5f;
 
-    /* 3-Band Ephraim-Malah MMSE-inspired Wiener gain estimation */
-    float baseClean = sol_clampf((snr - 1.15f) / 3.8f, 0.0f, 1.0f);
-    float targetLow = sol_clampf(1.0f - wet * 0.72f * (1.0f - baseClean), 0.14f, 1.0f);
-    float targetMid = sol_clampf(1.0f - wet * 0.80f * (1.0f - baseClean), 0.12f, 1.0f);
-    float targetHigh = sol_clampf(1.0f - wet * 0.92f * (1.0f - baseClean), 0.06f, 1.0f);
+    if (wet >= 0.001f) {
+        /* 3-Band Ephraim-Malah MMSE-inspired Wiener gain estimation */
+        float baseClean = sol_clampf((snr - 1.15f) / 3.8f, 0.0f, 1.0f);
+        float targetLow = sol_clampf(1.0f - wet * 0.72f * (1.0f - baseClean), 0.14f, 1.0f);
+        float targetMid = sol_clampf(1.0f - wet * 0.80f * (1.0f - baseClean), 0.12f, 1.0f);
+        float targetHigh = sol_clampf(1.0f - wet * 0.92f * (1.0f - baseClean), 0.06f, 1.0f);
 
-    for (int i = 0; i < SOL_FRAME_LEN; i++) {
-        float s = samples[i];
-        ctx->smoothGainLow += 0.010f * (targetLow - ctx->smoothGainLow);
-        ctx->smoothGainMid += 0.012f * (targetMid - ctx->smoothGainMid);
-        ctx->smoothGainHigh += 0.015f * (targetHigh - ctx->smoothGainHigh);
+        for (int i = 0; i < SOL_FRAME_LEN; i++) {
+            float s = samples[i];
+            ctx->smoothGainLow += 0.010f * (targetLow - ctx->smoothGainLow);
+            ctx->smoothGainMid += 0.012f * (targetMid - ctx->smoothGainMid);
+            ctx->smoothGainHigh += 0.015f * (targetHigh - ctx->smoothGainHigh);
 
-        /* Split into <450 Hz, 450..3800 Hz, and >3800 Hz @ 48 kHz */
-        ctx->lpLow = sol_clampf(ctx->lpLow + 0.057f * (s - ctx->lpLow), -1.0f, 1.0f);
-        ctx->lpMid = sol_clampf(ctx->lpMid + 0.390f * (s - ctx->lpMid), -1.0f, 1.0f);
+            /* Split into <450 Hz, 450..3800 Hz, and >3800 Hz @ 48 kHz */
+            ctx->lpLow = sol_clampf(ctx->lpLow + 0.057f * (s - ctx->lpLow), -1.0f, 1.0f);
+            ctx->lpMid = sol_clampf(ctx->lpMid + 0.390f * (s - ctx->lpMid), -1.0f, 1.0f);
 
-        float lowBand = ctx->lpLow;
-        float midBand = ctx->lpMid - lowBand;
-        float highBand = s - ctx->lpMid;
+            float lowBand = ctx->lpLow;
+            float midBand = ctx->lpMid - lowBand;
+            float highBand = s - ctx->lpMid;
 
-        float denoised = lowBand * ctx->smoothGainLow +
-                         midBand * ctx->smoothGainMid +
-                         highBand * ctx->smoothGainHigh;
-        samples[i] = sol_clampf(denoised, -1.0f, 1.0f);
+            float denoised = lowBand * ctx->smoothGainLow +
+                             midBand * ctx->smoothGainMid +
+                             highBand * ctx->smoothGainHigh;
+            samples[i] = sol_clampf(denoised, -1.0f, 1.0f);
+        }
     }
 #endif
 
     (*env)->SetFloatArrayRegion(env, inOutFrame480, 0, SOL_FRAME_LEN, samples);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+    }
     return vadProb;
 }
