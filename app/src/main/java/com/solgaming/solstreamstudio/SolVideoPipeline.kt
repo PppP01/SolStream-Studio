@@ -10,7 +10,15 @@ package com.solgaming.solstreamstudio
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.SurfaceTexture
+import android.graphics.Typeface
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.MediaCodec
@@ -25,6 +33,7 @@ import android.opengl.EGLExt
 import android.opengl.EGLSurface
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
+import android.opengl.GLES30
 import android.opengl.Matrix
 import android.os.Build
 import android.os.Bundle
@@ -71,6 +80,12 @@ class SolVideoPipeline(private val context: Context) {
     internal data class ScissorRect(val x: Int, val y: Int, val w: Int, val h: Int)
     internal data class CropUvRect(val x0: Float, val yTop: Float, val x1: Float, val yBot: Float)
     internal data class NdcRect(val left: Float, val bottom: Float, val right: Float, val top: Float)
+    internal data class RoiRegion(val left: Int, val top: Int, val right: Int, val bottom: Int, val qpOffset: Int)
+    internal data class RationalPtsState(
+        val anchorRelNs: Long = -1L,
+        val rationalIndex: Long = 0L,
+        val lastPtsNs: Long = 0L
+    )
 
     private data class ConfiguredEncoder(
         val codec: MediaCodec,
@@ -91,6 +106,8 @@ class SolVideoPipeline(private val context: Context) {
         private set
 
     @Volatile var activeSceneMode: String = "LIVE"
+    @Volatile var securityAlertHeadline: String = "DEVICE INTEGRITY ALERT"
+    @Volatile var securityAlertSubtitle: String = "RUNNING COUNTERMEASURES • AUTO-SAFETY INITIATING • VIEWERS PLEASE STAND BY"
 
     // Live-adjustable visual & filter states (0-ms hot-swap inside OpenGL render loop)
     @Volatile var liveFramingMode = "FIT"          // "FIT", "STRETCH", "SMART", "FILL"
@@ -113,7 +130,7 @@ class SolVideoPipeline(private val context: Context) {
     @Volatile var liveMinimapShieldCorner = "TOP_RIGHT"
     @Volatile var liveRoiMode = "AUTO"
 
-    // Phase 1 (v1.5.0+) Pro Broadcast Overlays (strictly opt-in, 0 MB VRAM when OFF)
+    // Pro Broadcast Overlays (strictly opt-in, 0 MB VRAM when OFF)
     @Volatile var liveHudTelemetryEnabled = false
     @Volatile var liveHudTelemetryCorner = "TOP_LEFT"
     @Volatile var liveHudTempC = 0f
@@ -142,7 +159,7 @@ class SolVideoPipeline(private val context: Context) {
     @Volatile var keyboardBlurActive: Boolean = false
 
     /**
-     * CFR-Safe Thermal Cool Mode (v1.6.5+):
+     * CFR-Safe Thermal Cool Mode:
      * Keeps output strictly locked at constant 60.00 FPS CFR (zero YouTube mobile flicker!) while
      * dropping capture & texture pulls to 30 Hz (bit-identical zero-motion HEVC SKIP blocks on odd frames)
      * and switching scaler consistently to 1-tap BILINEAR with Sharpen OFF.
@@ -165,8 +182,11 @@ class SolVideoPipeline(private val context: Context) {
         private set
     @Volatile var lastSentVideoPtsUs: Long = -1L
         private set
-    @Volatile var activeGlEngineSummary: String = "OpenGL ES 3.0 SolClarity™ Ultra 2.1"
+    @Volatile var activeGlEngineSummary: String = "OpenGL ES 3.0 SolClarity™ Ultra 2.2"
         private set
+
+    // Live hardware Avg QP fed from MediaCodec drain loop into SolPulse™ shader uniform
+    @Volatile private var liveAvgQp: Int = -1
 
     @Volatile var onFatalPipelineError: ((String) -> Unit)? = null
     @Volatile var onCompanionPipelineStopped: ((String) -> Unit)? = null
@@ -209,6 +229,7 @@ class SolVideoPipeline(private val context: Context) {
         val norm = when (mode.uppercase(Locale.US)) {
             "STARTING_SOON" -> "STARTING_SOON"
             "BRB" -> "BRB"
+            "SECURITY_ALERT" -> "SECURITY_ALERT"
             else -> "LIVE"
         }
         activeSceneMode = norm
@@ -246,7 +267,7 @@ class SolVideoPipeline(private val context: Context) {
         liveMinimapShieldCorner = s.minimapShieldCorner.uppercase(Locale.US)
         liveRoiMode = s.roiMode.uppercase(Locale.US)
 
-        // Phase 1 (v1.5.0+) Pro Broadcast Overlays
+        // Pro Broadcast Overlays
         liveHudTelemetryEnabled = s.hudTelemetryEnabled
         liveHudTelemetryCorner = KeystoreVault.sanitizeOverlayCorner(s.hudTelemetryCorner, "TOP_LEFT")
         liveQrOverlayEnabled = s.qrOverlayEnabled
@@ -352,39 +373,31 @@ class SolVideoPipeline(private val context: Context) {
     }
 
     /**
-     * Pushes Region-of-Interest (ROI) crosshair & minimap QP focus hints across Android Standard
-     * API 30+ and vendor-specific Qualcomm Snapdragon / Samsung Exynos keys.
+     * SolEye™ Psychovisual Hardware ROI Driver:
+     * Uses official API 35+ MediaFormat.QpOffsetRect / PARAMETER_KEY_QP_OFFSET_RECTS (with API 30-34
+     * standard & Qualcomm QTI fallback), dedicated 16:9 vs 9:16 gameplay-strip + Loupe coordinates,
+     * and sends a single neutral reset rect when switched to "OFF" so old QP offsets never stick.
      */
-    private fun pushHardwareRoiIfSupported(codec: MediaCodec, width: Int, height: Int, mode: String) {
-        if (!primarySupportsRoi || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
-        val m = mode.uppercase(Locale.US)
-        if (m == "OFF") return
-
+    private fun pushSolEyeRoiRegions(codec: MediaCodec, regions: List<RoiRegion>) {
+        if (!primarySupportsRoi || Build.VERSION.SDK_INT < Build.VERSION_CODES.R || regions.isEmpty()) return
         try {
-            val cTop = (height * 0.28f).roundToInt()
-            val cBot = (height * 0.72f).roundToInt()
-            val cLeft = (width * 0.30f).roundToInt()
-            val cRight = (width * 0.70f).roundToInt()
-
-            val rectSpec = when (m) {
-                "CENTER" -> "$cTop,$cLeft-$cBot,$cRight=-3;"
-                "HUD" -> {
-                    val mBot = (height * 0.34f).roundToInt()
-                    val mLeft = (width * 0.72f).roundToInt()
-                    val bTop = (height * 0.74f).roundToInt()
-                    "0,$mLeft-$mBot,$width=-2;$bTop,0-$height,$width=-2;"
+            val formattedSpec = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                val apiRects = regions.map { r ->
+                    MediaFormat.QpOffsetRect(Rect(r.left, r.top, r.right, r.bottom), r.qpOffset)
                 }
-                else -> {
-                    val mBot = (height * 0.32f).roundToInt()
-                    val mLeft = (width * 0.74f).roundToInt()
-                    "$cTop,$cLeft-$cBot,$cRight=-3;0,$mLeft-$mBot,$width=-2;"
-                }
+                MediaFormat.QpOffsetRect.flattenToString(apiRects)
+            } else {
+                formatLegacyRoiRectSpec(regions)
             }
             val encLower = primaryEncoderName.lowercase(Locale.US)
             val b = Bundle().apply {
-                putString("qp-offset-rects", rectSpec)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                    putString(MediaCodec.PARAMETER_KEY_QP_OFFSET_RECTS, formattedSpec)
+                } else {
+                    putString("qp-offset-rects", formattedSpec)
+                }
                 if (encLower.contains("qti") || encLower.contains("qcom")) {
-                    putString("vendor.qti-ext-enc-roiinfo.rect-payload", rectSpec)
+                    putString("vendor.qti-ext-enc-roiinfo.rect-payload", formattedSpec)
                 }
             }
             codec.setParameters(b)
@@ -400,6 +413,55 @@ class SolVideoPipeline(private val context: Context) {
                     liveMinimapShieldEnabled,
                     liveMinimapShieldCorner
                 ))
+    }
+
+    private fun buildCurrentRoiSignature(
+        outW: Int,
+        outH: Int,
+        srcW: Int,
+        srcH: Int
+    ): String {
+        val normMode = liveRoiMode.uppercase(Locale.US)
+        if (normMode == "OFF") return "OFF:$outW:$outH"
+        val isVert = outH > outW
+        val activeLoupes = isVert && !liveShortsLoupesPaused && hasAnyConfiguredLoupe()
+        return "$normMode:$outW:$outH:$srcW:$srcH:$liveFramingMode:$liveSmartZoomPercent:$liveShortsVerticalAnchor:$activeLoupes"
+    }
+
+    private fun computeCurrentSolEyeRegions(
+        outW: Int,
+        outH: Int,
+        srcW: Int,
+        srcH: Int
+    ): List<RoiRegion> {
+        val isVert = outH > outW
+        val srcIsLand = srcW > srcH
+        val framing = liveFramingMode
+        val srcAspect = max(1, srcW).toFloat() / max(1, srcH).toFloat()
+        val dstAspect = max(1, outW).toFloat() / max(1, outH).toFloat()
+        val activeZoom = if (framing == "SMART") (liveSmartZoomPercent.coerceIn(100, 250) / 100.0f) else 1.0f
+        val sharpScaleY = if (isVert && srcIsLand && framing != "FILL") {
+            ((dstAspect / srcAspect) * activeZoom).coerceIn(0.10f, 1.50f)
+        } else {
+            1.0f
+        }
+        val shortsTranslateY = computeShortsVerticalOffsetNdc(
+            isVerticalDst = isVert,
+            isLandscapeSrc = srcIsLand,
+            framingMode = framing,
+            sharpScaleY = sharpScaleY,
+            anchorMode = liveShortsVerticalAnchor
+        )
+        val hasLoupesNow = isVert && srcIsLand && framing != "FILL" && !liveShortsLoupesPaused && hasAnyConfiguredLoupe()
+        return buildSolEyeRoiRegions(
+            width = outW,
+            height = outH,
+            mode = liveRoiMode,
+            isVerticalShorts = isVert && srcIsLand && framing != "FILL",
+            shortsSharpScaleY = sharpScaleY,
+            shortsTranslateY = shortsTranslateY,
+            hasActiveLoupes = hasLoupesNow
+        )
     }
 
     fun startPipeline(
@@ -429,6 +491,7 @@ class SolVideoPipeline(private val context: Context) {
         companionPausedByThermal = false
         capturedContentVisible = true
         liveVoiceSpeaking = false
+        liveAvgQp = -1
         screenshotInFlight.set(false)
         pendingScreenshotCallback.set(null)
         pendingCaptureResize.set(null)
@@ -443,7 +506,32 @@ class SolVideoPipeline(private val context: Context) {
         val strictCbrLock = KeystoreVault.isStrictCbrDestination(safeSettings)
         val destinationMaxBitrateBps = KeystoreVault.maxVideoBitrateKbpsForDestination(safeSettings) * 1000
 
-        val effectiveCodecReq = if (strictH264Lock) "H264" else safeSettings.codec
+        val preferEs30 = when (safeSettings.glEngineMode.uppercase(Locale.US)) {
+            "ES20" -> false
+            "ES30" -> true
+            else -> scan.supportsGlEs30
+        }
+        val canRecord10BitEgl = safeSettings.hdr10Enabled &&
+            preferEs30 &&
+            !strictH264Lock &&
+            canCreateRecordable10BitEglConfig()
+
+        // YouTube HDR10 requires HEVC Main10 (AV1 HDR is unsupported by YouTube Live ingest)
+        val preferHevcForHdr = canRecord10BitEgl &&
+            safeSettings.codec.equals("AV1", ignoreCase = true) &&
+            scan.hevcHardware?.supports10BitHdr == true
+        val effectiveCodecReq = when {
+            strictH264Lock -> "H264"
+            preferHevcForHdr -> "HEVC"
+            else -> safeSettings.codec
+        }
+        if (preferHevcForHdr) {
+            DiagnosticsLogger.log(
+                "HDR_GUARD",
+                "Switched requested AV1 + 10-Bit HDR10 to Hardware HEVC Main10 (YouTube Live HDR requires HEVC)."
+            )
+        }
+
         val candidateReports = resolveCandidateHardwareEncoders(
             scan = scan,
             requestedCodec = effectiveCodecReq,
@@ -457,16 +545,6 @@ class SolVideoPipeline(private val context: Context) {
             )
             return null
         }
-
-        val preferEs30 = when (safeSettings.glEngineMode.uppercase(Locale.US)) {
-            "ES20" -> false
-            "ES30" -> true
-            else -> scan.supportsGlEs30
-        }
-        val canRecord10BitEgl = safeSettings.hdr10Enabled &&
-            preferEs30 &&
-            !strictH264Lock &&
-            canCreateRecordable10BitEglConfig()
 
         val requestedFps = if (safeSettings.fps <= 30) 30 else 60
 
@@ -503,7 +581,10 @@ class SolVideoPipeline(private val context: Context) {
                 candidate.maxBitrateMbps.coerceIn(4, 100) * 1_000_000,
                 destinationMaxBitrateBps
             )
-            val wantHdr10 = canRecord10BitEgl && candidate.supports10BitHdr
+            // Strict YouTube HDR10 guard: HEVC Main10 only (never AV1/H.264 HDR)
+            val wantHdr10 = canRecord10BitEgl &&
+                candidate.codecKey == "HEVC" &&
+                candidate.supports10BitHdr
 
             for ((tierIdx, tier) in ladder.withIndex()) {
                 val (tierLong, tierShort, tierFps) = tier
@@ -932,6 +1013,7 @@ class SolVideoPipeline(private val context: Context) {
         actualEncodedFps = 0
         actualEncodedBitrateBps = 0
         actualFreshCaptureFps = 0
+        liveAvgQp = -1
     }
 
     private fun evenDimension(value: Int): Int {
@@ -1039,11 +1121,8 @@ class SolVideoPipeline(private val context: Context) {
                     match?.let { it.profile to it.level }
                 }
                 "AV1" -> {
-                    val targetProfile = if (wantHdr10) {
-                        MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10
-                    } else {
-                        MediaCodecInfo.CodecProfileLevel.AV1ProfileMain8
-                    }
+                    // YouTube Live only supports 8-bit SDR AV1 (HDR10 is strictly HEVC Main10)
+                    val targetProfile = MediaCodecInfo.CodecProfileLevel.AV1ProfileMain8
                     val match = levels.filter { it.profile == targetProfile }.maxByOrNull { it.level }
                     match?.let { it.profile to it.level }
                 }
@@ -1075,7 +1154,7 @@ class SolVideoPipeline(private val context: Context) {
             try {
                 val created = MediaCodec.createByCodecName(report.encoderName)
                 codec = created
-                val tryHdrThisAttempt = wantHdr10 && attempt == 1
+                val tryHdrThisAttempt = wantHdr10 && report.codecKey == "HEVC" && attempt == 1
                 val requestedMode = when {
                     requireStrictCbr -> MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
                     wantVbr && report.supportsVbr -> MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
@@ -1151,6 +1230,13 @@ class SolVideoPipeline(private val context: Context) {
                             } catch (_: Exception) {
                             }
                         }
+                        // YouTube 4K AV1 live ingest requires >= 2 tile columns (attempt-1 only for OEM safety)
+                        if (attempt == 1 && report.codecKey == "AV1" && max(width, height) >= 3840) {
+                            try {
+                                setInteger("tile-columns", 2)
+                            } catch (_: Exception) {
+                            }
+                        }
                         if (report.complexityMax > report.complexityMin) {
                             val midHigh = (report.complexityMin + report.complexityMax + 1) / 2
                             setInteger(MediaFormat.KEY_COMPLEXITY, midHigh)
@@ -1207,8 +1293,7 @@ class SolVideoPipeline(private val context: Context) {
                             )
                         val has10BitProfile = outFmt.containsKey(MediaFormat.KEY_PROFILE) && (
                             outFmt.getInteger(MediaFormat.KEY_PROFILE) == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10 ||
-                                outFmt.getInteger(MediaFormat.KEY_PROFILE) == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10 ||
-                                outFmt.getInteger(MediaFormat.KEY_PROFILE) == MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10
+                                outFmt.getInteger(MediaFormat.KEY_PROFILE) == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10
                             )
                         hasHdrTransfer || has10BitProfile
                     } catch (_: Exception) {
@@ -1324,6 +1409,101 @@ class SolVideoPipeline(private val context: Context) {
         return null
     }
 
+    private fun buildSecurityAlertSlateBitmap(isVertical: Boolean): Bitmap {
+        val w = if (isVertical) 720 else 1280
+        val h = if (isVertical) 1280 else 720
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+
+        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = LinearGradient(
+                0f, 0f, w.toFloat(), h.toFloat(),
+                intArrayOf(
+                    Color.parseColor("#08040B"),
+                    Color.parseColor("#1D0914"),
+                    Color.parseColor("#060A14")
+                ),
+                floatArrayOf(0f, 0.55f, 1f),
+                Shader.TileMode.CLAMP
+            )
+        }
+        canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), bgPaint)
+
+        val marginX = w * 0.08f
+        val cardH = if (isVertical) h * 0.30f else h * 0.48f
+        val cardTop = (h - cardH) * 0.5f
+        val cardRect = RectF(marginX, cardTop, w - marginX, cardTop + cardH)
+
+        val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#E6100914")
+            style = Paint.Style.FILL
+        }
+        canvas.drawRoundRect(cardRect, 28f, 28f, fillPaint)
+
+        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 4.0f
+            shader = LinearGradient(
+                cardRect.left, cardRect.top, cardRect.right, cardRect.bottom,
+                Color.parseColor("#F59E0B"),
+                Color.parseColor("#FF1744"),
+                Shader.TileMode.CLAMP
+            )
+        }
+        canvas.drawRoundRect(cardRect, 28f, 28f, borderPaint)
+
+        val badgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#F59E0B")
+            textAlign = Paint.Align.CENTER
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textSize = if (isVertical) 22f else 24f
+            letterSpacing = 0.14f
+        }
+        canvas.drawText(
+            "SOLSHIELD™ ACTIVE SELF-DEFENSE",
+            w * 0.5f,
+            cardRect.top + cardH * 0.26f,
+            badgePaint
+        )
+
+        val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textAlign = Paint.Align.CENTER
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textSize = if (isVertical) 38f else 52f
+        }
+        val headline = securityAlertHeadline.trim().ifBlank { "DEVICE INTEGRITY ALERT" }.take(34)
+        canvas.drawText(headline, w * 0.5f, cardRect.top + cardH * 0.52f, titlePaint)
+
+        val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#FDE68A")
+            textAlign = Paint.Align.CENTER
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            textSize = if (isVertical) 17f else 21f
+        }
+        val sub = securityAlertSubtitle.trim().ifBlank {
+            "RUNNING COUNTERMEASURES • AUTO-SAFETY INITIATING • STAND BY"
+        }.take(76)
+        canvas.drawText(sub, w * 0.5f, cardRect.top + cardH * 0.72f, subPaint)
+
+        // Clean safety progress bar graphic (zero sensitive local details exposed to viewers)
+        val barMargin = w * 0.14f
+        val barTop = cardRect.top + cardH * 0.82f
+        val barH = 12f
+        val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#2A1B2E") }
+        canvas.drawRoundRect(RectF(barMargin, barTop, w - barMargin, barTop + barH), 6f, 6f, trackPaint)
+        val progPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = LinearGradient(barMargin, barTop, w - barMargin, barTop, Color.parseColor("#F59E0B"), Color.parseColor("#00E5FF"), Shader.TileMode.CLAMP)
+        }
+        canvas.drawRoundRect(
+            RectF(barMargin, barTop, barMargin + (w - 2f * barMargin) * 0.72f, barTop + barH),
+            6f,
+            6f,
+            progPaint
+        )
+        return bmp
+    }
+
     private fun runGlRenderLoop(
         mediaProjection: MediaProjection,
         encoderInputSurface: Surface,
@@ -1353,8 +1533,10 @@ class SolVideoPipeline(private val context: Context) {
         var oesTexId = 0
         var oesProg = 0
         var rgbaProg = 0
+        var glClientVer = 2
         var initNotified = false
         var adpfSession: PerformanceHintManager.Session? = null
+        var lastAdpfPowerEff = false
 
         var sceneTexId = 0
         var loadedSceneSlotKey = ""
@@ -1368,7 +1550,15 @@ class SolVideoPipeline(private val context: Context) {
         var loadedBannerSig = ""
         var seenAssetRevision = -1
 
-        // Phase 1 (v1.5.0+) opt-in GPU overlays (0 MB VRAM when OFF)
+        // 15 Hz Cached Low-Res 9:16 Blur FBO (270x480 = 0.5 MB VRAM, strictly SDR BLUR mode only; 0 B in DARK/POSTER/16:9)
+        var blurFboId = 0
+        var blurFboTexId = 0
+        var lastBlurFboUpdateMs = 0L
+        var blurFboLastFlip = -1
+        var blurFboLastSrcW = 0
+        var blurFboLastSrcH = 0
+
+        // Pro opt-in GPU overlays (0 MB VRAM when OFF)
         var hudTexId = 0
         var hudScratchBitmap: Bitmap? = null
         var lastHudUpdateMs = 0L
@@ -1412,7 +1602,7 @@ class SolVideoPipeline(private val context: Context) {
             val chosenCfgTriple = chooseEncoderEglConfig(eglDisplay, preferGlEs30, use10BitEgl)
                 ?: throw IllegalStateException("No recordable EGLConfig available")
             var eglConfig = chosenCfgTriple.first
-            var glClientVer = chosenCfgTriple.second
+            glClientVer = chosenCfgTriple.second
             var actual10BitEgl = chosenCfgTriple.third
 
             var ctx = EGL14.eglCreateContext(
@@ -1556,7 +1746,7 @@ class SolVideoPipeline(private val context: Context) {
                 virtualDisplay = createdVd
             }
 
-            val summary = "OpenGL ES $glClientVer.0 SolClarity™ Ultra 2.1" + (if (actual10BitEgl) " (10-Bit HLG10)" else "")
+            val summary = "OpenGL ES $glClientVer.0 SolClarity™ Ultra 2.2" + (if (actual10BitEgl) " (10-Bit HLG10)" else "")
             activeGlEngineSummary = summary
             initNotified = true
             onEglInitialized(
@@ -1570,7 +1760,7 @@ class SolVideoPipeline(private val context: Context) {
             )
             DiagnosticsLogger.log(
                 "GL_INIT",
-                "Initialized $activeGlEngineSummary + SolPhaseLock™ render pipeline (capture=${activeCapW}x${activeCapH} -> stream=${outWidth}x${outHeight})."
+                "Initialized $activeGlEngineSummary + SolPhaseLock™ 2.0 render pipeline (capture=${activeCapW}x${activeCapH} -> stream=${outWidth}x${outHeight})."
             )
 
             val fullQuadVerts = GlShaderBank.createFloatBuffer(
@@ -1604,9 +1794,11 @@ class SolVideoPipeline(private val context: Context) {
             val frameIntervalNs = 1_000_000_000L / outputFps.toLong()
             var nextRenderNs = System.nanoTime()
             var cfrFrameCounter = 0L
+            var rationalPtsState = RationalPtsState()
             var lastSurfaceTsNs = -1L
             var freshWindowStartMs = SystemClock.elapsedRealtime()
             var lastRoiPushMs = 0L
+            var lastRoiSig = ""
             var lastWallKeyframePushMs = SystemClock.elapsedRealtime()
             var pendingCoolerStepUpStartMs = 0L
             var freshFramesInWindow = 0
@@ -1627,6 +1819,18 @@ class SolVideoPipeline(private val context: Context) {
                             Surface.FRAME_RATE_COMPATIBILITY_DEFAULT
                         )
                     } catch (_: Throwable) {
+                    }
+                }
+
+                // API 35+ ADPF Power Efficiency Hint: park GL thread on efficiency cores in Cool Mode / static scenes
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM && adpfSession != null) {
+                    val wantPowerEff = coolModeNow || (sceneNow != "LIVE")
+                    if (wantPowerEff != lastAdpfPowerEff) {
+                        lastAdpfPowerEff = wantPowerEff
+                        try {
+                            adpfSession.setPreferPowerEfficiency(wantPowerEff)
+                        } catch (_: Throwable) {
+                        }
                     }
                 }
 
@@ -1651,6 +1855,18 @@ class SolVideoPipeline(private val context: Context) {
                 val monoMs = SystemClock.elapsedRealtime()
                 val frameIdx = cfrFrameCounter++
 
+                // Bind primary EGL context at TOP of frame (before updateTexImage, asset uploads & blur FBO)
+                // so companion surface failure/pause can never leave GL calls running without a current context.
+                val primaryCurrentOk = EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
+                if (!primaryCurrentOk) {
+                    consecutivePrimaryEglErrors++
+                    if (consecutivePrimaryEglErrors >= 3) {
+                        throw IllegalStateException("Primary eglMakeCurrent failed (err=0x${Integer.toHexString(EGL14.eglGetError())})")
+                    }
+                    nextRenderNs = workStartNs + frameIntervalNs
+                    continue
+                }
+
                 // Under CFR-Safe Cool Mode (60 FPS output, 30 Hz capture), pull new textures strictly on even frames
                 // so odd frames render bit-for-bit identical pixels (zero-motion ~200 B HEVC SKIP frames!).
                 val allowTexturePullThisFrame = (sceneNow == "LIVE") &&
@@ -1670,7 +1886,7 @@ class SolVideoPipeline(private val context: Context) {
                     capturedJitterNs = arrivalJitterNs
                 }
 
-                // SolPhaseLock™: gently nudges next wake-up by <= ±0.25 ms to stay centered inside display VSYNC window
+                // SolPhaseLock™ 2.0: bounded <= ±0.25 ms VSYNC nudge + strict single-interval catch-up guard (zero double bursts)
                 val phaseNudgeNs = if (sceneNow == "LIVE" && hasFirstFrame && !coolModeNow) {
                     computePhaseLockNudgeNs(
                         wakeNs = workStartNs,
@@ -1683,14 +1899,11 @@ class SolVideoPipeline(private val context: Context) {
                     0L
                 }
                 nextRenderNs += frameIntervalNs + phaseNudgeNs
-                if (nowNs - nextRenderNs > frameIntervalNs * 2) {
-                    nextRenderNs = nowNs + frameIntervalNs
+                if (workStartNs - nextRenderNs > frameIntervalNs || nextRenderNs < workStartNs) {
+                    nextRenderNs = workStartNs + frameIntervalNs
                 }
 
-                // 1.8s Debounced Step-Up-Only Live Shorts Capture Cooler Check (strictly on GL thread):
-                // - Guardrail 1: Only evaluates while capturing landscape gameplay (activeCapW > activeCapH).
-                // - Guardrail 2: Re-verifies desiredW > activeCapW right when the 1.8s timer fires (never steps down).
-                // - Guardrail 3: Feeds raw (panelLong, panelShort) to prevent double-rounding.
+                // 1.8s Debounced Step-Up-Only Live Shorts Capture Cooler Check (strictly on GL thread)
                 if (isVerticalPrimary &&
                     liveShortsCaptureCooler &&
                     primaryShortSidePx <= 1080 &&
@@ -1793,12 +2006,33 @@ class SolVideoPipeline(private val context: Context) {
                     }
                 }
 
-                if (primarySupportsRoi && monoMs - lastRoiPushMs > 2500L) {
-                    lastRoiPushMs = monoMs
-                    videoCodecInstance?.let { pushHardwareRoiIfSupported(it, primaryOutW, primaryOutH, liveRoiMode) }
+                // SolEye™ Psychovisual Hardware ROI: immediate update on anchor/loupe/mode change + clean OFF reset
+                if (primarySupportsRoi) {
+                    val curRoiSig = buildCurrentRoiSignature(primaryOutW, primaryOutH, activeCapW, activeCapH)
+                    val isOff = curRoiSig.startsWith("OFF:")
+                    val sigChanged = (curRoiSig != lastRoiSig)
+                    val periodicRefresh = !isOff && (monoMs - lastRoiPushMs > 4000L)
+                    if (sigChanged || periodicRefresh) {
+                        val wasPreviouslyActive = lastRoiSig.isNotEmpty() && !lastRoiSig.startsWith("OFF:")
+                        lastRoiSig = curRoiSig
+                        lastRoiPushMs = monoMs
+                        videoCodecInstance?.let { activeCodec ->
+                            if (isOff) {
+                                if (wasPreviouslyActive) {
+                                    pushSolEyeRoiRegions(
+                                        activeCodec,
+                                        listOf(RoiRegion(0, 0, primaryOutW, primaryOutH, 0))
+                                    )
+                                }
+                            } else {
+                                val regions = computeCurrentSolEyeRegions(primaryOutW, primaryOutH, activeCapW, activeCapH)
+                                pushSolEyeRoiRegions(activeCodec, regions)
+                            }
+                        }
+                    }
                 }
 
-                // Instant IDR sync on LIVE <-> BRB/STARTING_SOON transitions (output remains strict CFR!)
+                // Instant IDR sync on LIVE <-> BRB/STARTING_SOON/SECURITY_ALERT transitions (output remains strict CFR!)
                 val sceneChanged = (sceneNow != prevSceneMode)
                 if (sceneChanged) prevSceneMode = sceneNow
                 if (shouldRequestPacingSyncFrame(
@@ -1840,22 +2074,30 @@ class SolVideoPipeline(private val context: Context) {
                     loadedPngTuberGender = ""
                 }
 
-                // Release ~8.3 MB BRB / Starting Soon scene texture immediately when returning to LIVE
+                // Release scene texture immediately when returning to LIVE
                 if (sceneNow != "LIVE") {
-                    val wantKey = "$sceneNow:$isVerticalPrimary:${liveBannerText.trim()}"
+                    val wantKey = if (sceneNow == "SECURITY_ALERT") {
+                        "SECURITY_ALERT:$isVerticalPrimary:$securityAlertHeadline:$securityAlertSubtitle"
+                    } else {
+                        "$sceneNow:$isVerticalPrimary:${liveBannerText.trim()}"
+                    }
                     if (sceneTexId == 0 || loadedSceneSlotKey != wantKey) {
                         if (sceneTexId != 0) GlShaderBank.deleteTexture2d(sceneTexId)
-                        val slot = if (sceneNow == "STARTING_SOON") {
-                            SolSceneAssetStore.AssetSlot.STARTING_SOON
+                        val bmp = if (sceneNow == "SECURITY_ALERT") {
+                            buildSecurityAlertSlateBitmap(isVerticalPrimary)
                         } else {
-                            SolSceneAssetStore.AssetSlot.BRB_SCENE
+                            val slot = if (sceneNow == "STARTING_SOON") {
+                                SolSceneAssetStore.AssetSlot.STARTING_SOON
+                            } else {
+                                SolSceneAssetStore.AssetSlot.BRB_SCENE
+                            }
+                            SolSceneAssetStore.loadOrGenerateSceneBitmap(
+                                context = context,
+                                slot = slot,
+                                isVertical = isVerticalPrimary,
+                                customSubtitle = liveBannerText
+                            )
                         }
-                        val bmp = SolSceneAssetStore.loadOrGenerateSceneBitmap(
-                            context = context,
-                            slot = slot,
-                            isVertical = isVerticalPrimary,
-                            customSubtitle = liveBannerText
-                        )
                         sceneTexId = GlShaderBank.uploadBitmapTexture2d(bmp)
                         bmp.recycle()
                         loadedSceneSlotKey = wantKey
@@ -1900,6 +2142,78 @@ class SolVideoPipeline(private val context: Context) {
                         posterTexId = 0
                     }
                     posterLoadAttemptedRev = -1
+                }
+
+                // === 15 Hz Cached Low-Res 9:16 Blur FBO (Strictly SDR BLUR mode; updated BEFORE renderCompositePass) ===
+                val hasVerticalTarget = isVerticalPrimary ||
+                    (companionEglSurface != EGL14.EGL_NO_SURFACE && companionHeight > companionWidth && !companionPausedByThermal)
+                val wantsBlurBackdrop = liveShortsBackdropMode == "BLUR" ||
+                    (liveShortsBackdropMode == "POSTER" && posterTexId == 0)
+                val needCachedBlurFbo = !actual10BitEgl &&
+                    sceneNow == "LIVE" &&
+                    hasFirstFrame &&
+                    hasVerticalTarget &&
+                    activeCapW > activeCapH &&
+                    liveFramingMode != "FILL" &&
+                    wantsBlurBackdrop
+
+                if (needCachedBlurFbo) {
+                    if (blurFboId == 0 || blurFboTexId == 0) {
+                        val createdFbo = createLowResBlurFbo(BLUR_FBO_WIDTH, BLUR_FBO_HEIGHT)
+                        blurFboId = createdFbo.first
+                        blurFboTexId = createdFbo.second
+                        lastBlurFboUpdateMs = 0L
+                    }
+                    val blurNeedsRefresh = blurFboId != 0 && blurFboTexId != 0 && (
+                        lastBlurFboUpdateMs == 0L ||
+                            monoMs - lastBlurFboUpdateMs >= BLUR_FBO_REFRESH_INTERVAL_MS ||
+                            blurFboLastFlip != liveLandscapeFlip ||
+                            blurFboLastSrcW != activeCapW ||
+                            blurFboLastSrcH != activeCapH
+                        )
+                    if (blurNeedsRefresh) {
+                        lastBlurFboUpdateMs = monoMs
+                        blurFboLastFlip = liveLandscapeFlip
+                        blurFboLastSrcW = activeCapW
+                        blurFboLastSrcH = activeCapH
+                        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, blurFboId)
+                        GLES20.glViewport(0, 0, BLUR_FBO_WIDTH, BLUR_FBO_HEIGHT)
+                        GLES20.glDisable(GLES20.GL_SCISSOR_TEST)
+                        GLES20.glDisable(GLES20.GL_BLEND)
+                        computeFramingMatrixAndScaleRatio(
+                            mvpMatrix,
+                            activeCapW,
+                            activeCapH,
+                            BLUR_FBO_WIDTH,
+                            BLUR_FBO_HEIGHT,
+                            "FILL",
+                            100,
+                            liveLandscapeFlip,
+                            0.0f
+                        )
+                        drawOesGameplayQuad(
+                            h = oesHandles,
+                            oesTexId = oesTexId,
+                            mvp = mvpMatrix,
+                            texMatrix = stMatrix,
+                            verts = fullQuadVerts,
+                            texCoords = oesTexCoords,
+                            srcW = activeCapW,
+                            srcH = activeCapH,
+                            dstW = BLUR_FBO_WIDTH,
+                            dstH = BLUR_FBO_HEIGHT,
+                            scaleRatio = 1.0f,
+                            isBlurPass = true,
+                            coolModeActive = coolModeNow,
+                            isHdr10 = false
+                        )
+                        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+                    }
+                } else if (blurFboId != 0 || blurFboTexId != 0) {
+                    releaseBlurFbo(blurFboId, blurFboTexId)
+                    blurFboId = 0
+                    blurFboTexId = 0
+                    lastBlurFboUpdateMs = 0L
                 }
 
                 val wantBanner = liveBannerEnabled && liveBannerText.isNotBlank()
@@ -2044,16 +2358,14 @@ class SolVideoPipeline(private val context: Context) {
                     pngTuberIdleTexId
                 }
 
-                val ptsNs = max(1_000L, System.nanoTime() - originTimeNs)
-
-                val primaryCurrentOk = EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
-                if (!primaryCurrentOk) {
-                    consecutivePrimaryEglErrors++
-                    if (consecutivePrimaryEglErrors >= 3) {
-                        throw IllegalStateException("Primary eglMakeCurrent failed (err=0x${Integer.toHexString(EGL14.eglGetError())})")
-                    }
-                    continue
-                }
+                // SolPhaseLock™ 2.0 Rational PTS: exact 60.000/30.000 FPS cadence with >65ms stall snap
+                val nowRelNs = max(1_000L, System.nanoTime() - originTimeNs)
+                val (ptsNs, nextRationalState) = computeRationalPtsNs(
+                    state = rationalPtsState,
+                    nowRelNs = nowRelNs,
+                    outputFps = outputFps
+                )
+                rationalPtsState = nextRationalState
 
                 renderCompositePass(
                     oesHandles = oesHandles,
@@ -2062,6 +2374,7 @@ class SolVideoPipeline(private val context: Context) {
                     sceneNow = sceneNow,
                     sceneTexId = sceneTexId,
                     posterTexId = posterTexId,
+                    cachedBlurTexId = blurFboTexId,
                     overlayTexId = overlayTexId,
                     overlayBmpW = overlayBitmapW,
                     overlayBmpH = overlayBitmapH,
@@ -2112,6 +2425,7 @@ class SolVideoPipeline(private val context: Context) {
                         sceneNow = sceneNow,
                         sceneTexId = sceneTexId,
                         posterTexId = posterTexId,
+                        cachedBlurTexId = blurFboTexId,
                         overlayTexId = overlayTexId,
                         overlayBmpW = overlayBitmapW,
                         overlayBmpH = overlayBitmapH,
@@ -2127,6 +2441,7 @@ class SolVideoPipeline(private val context: Context) {
                         srcH = activeCapH,
                         primaryW = outWidth,
                         primaryH = outHeight,
+                        glClientVer = glClientVer,
                         fullQuadVerts = fullQuadVerts,
                         bannerTopVerts = bannerTopVerts,
                         bannerBottomVerts = bannerBottomVerts,
@@ -2157,6 +2472,7 @@ class SolVideoPipeline(private val context: Context) {
                             sceneNow = sceneNow,
                             sceneTexId = sceneTexId,
                             posterTexId = posterTexId,
+                            cachedBlurTexId = blurFboTexId,
                             overlayTexId = overlayTexId,
                             overlayBmpW = overlayBitmapW,
                             overlayBmpH = overlayBitmapH,
@@ -2231,6 +2547,7 @@ class SolVideoPipeline(private val context: Context) {
             try { captureSurface?.release() } catch (_: Exception) {}
             try { surfaceTexture?.release() } catch (_: Exception) {}
 
+            releaseBlurFbo(blurFboId, blurFboTexId)
             GlShaderBank.deleteTexture2d(sceneTexId)
             GlShaderBank.deleteTexture2d(overlayTexId)
             GlShaderBank.deleteTexture2d(posterTexId)
@@ -2263,10 +2580,82 @@ class SolVideoPipeline(private val context: Context) {
         }
     }
 
+    private fun createLowResBlurFbo(w: Int, h: Int): Pair<Int, Int> {
+        val fboIds = IntArray(1)
+        val texIds = IntArray(1)
+        return try {
+            GLES20.glGenFramebuffers(1, fboIds, 0)
+            GLES20.glGenTextures(1, texIds, 0)
+            val fboId = fboIds[0]
+            val texId = texIds[0]
+            if (fboId == 0 || texId == 0) {
+                releaseBlurFbo(fboId, texId)
+                return 0 to 0
+            }
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texId)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+            GLES20.glTexImage2D(
+                GLES20.GL_TEXTURE_2D,
+                0,
+                GLES20.GL_RGBA,
+                w,
+                h,
+                0,
+                GLES20.GL_RGBA,
+                GLES20.GL_UNSIGNED_BYTE,
+                null
+            )
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboId)
+            GLES20.glFramebufferTexture2D(
+                GLES20.GL_FRAMEBUFFER,
+                GLES20.GL_COLOR_ATTACHMENT0,
+                GLES20.GL_TEXTURE_2D,
+                texId,
+                0
+            )
+            val ok = GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER) == GLES20.GL_FRAMEBUFFER_COMPLETE
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+            if (ok) fboId to texId else {
+                releaseBlurFbo(fboId, texId)
+                0 to 0
+            }
+        } catch (_: Exception) {
+            try { GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0) } catch (_: Exception) {}
+            releaseBlurFbo(fboIds[0], texIds[0])
+            0 to 0
+        }
+    }
+
+    private fun releaseBlurFbo(fboId: Int, texId: Int) {
+        if (fboId != 0) {
+            try {
+                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboId)
+                GLES20.glFramebufferTexture2D(
+                    GLES20.GL_FRAMEBUFFER,
+                    GLES20.GL_COLOR_ATTACHMENT0,
+                    GLES20.GL_TEXTURE_2D,
+                    0,
+                    0
+                )
+                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+                GLES20.glDeleteFramebuffers(1, intArrayOf(fboId), 0)
+            } catch (_: Exception) {
+            }
+        }
+        if (texId != 0) {
+            GlShaderBank.deleteTexture2d(texId)
+        }
+    }
+
     /**
      * Renders a clean, pill-free RGBA8 SDR frame into a temporary offscreen FBO (clamped <=1080p,
-     * max 7.91 MiB), reads back pixels, detaches + destroys the FBO and flushes driver pages
-     * immediately (0 MB retained VRAM), and dispatches vertical-flip + JPEG save to a background thread.
+     * max 7.91 MiB), reads back pixels, invalidates TBDR attachments (GLES 3.0), detaches + destroys
+     * the FBO and flushes driver pages immediately (0 MB retained VRAM), then saves JPEG off-thread.
      */
     private fun captureCleanFboScreenshot(
         oesHandles: GlShaderBank.OesHandles,
@@ -2275,6 +2664,7 @@ class SolVideoPipeline(private val context: Context) {
         sceneNow: String,
         sceneTexId: Int,
         posterTexId: Int,
+        cachedBlurTexId: Int,
         overlayTexId: Int,
         overlayBmpW: Int,
         overlayBmpH: Int,
@@ -2290,6 +2680,7 @@ class SolVideoPipeline(private val context: Context) {
         srcH: Int,
         primaryW: Int,
         primaryH: Int,
+        glClientVer: Int,
         fullQuadVerts: FloatBuffer,
         bannerTopVerts: FloatBuffer,
         bannerBottomVerts: FloatBuffer,
@@ -2356,6 +2747,7 @@ class SolVideoPipeline(private val context: Context) {
                 sceneNow = sceneNow,
                 sceneTexId = sceneTexId,
                 posterTexId = posterTexId,
+                cachedBlurTexId = cachedBlurTexId,
                 overlayTexId = overlayTexId,
                 overlayBmpW = overlayBmpW,
                 overlayBmpH = overlayBmpH,
@@ -2393,6 +2785,18 @@ class SolVideoPipeline(private val context: Context) {
             val bytes = ByteArray(shotW * shotH * 4)
             readBuf.get(bytes)
             rgbaBytes = bytes
+
+            if (glClientVer >= 3) {
+                try {
+                    GLES30.glInvalidateFramebuffer(
+                        GLES30.GL_FRAMEBUFFER,
+                        1,
+                        intArrayOf(GLES30.GL_COLOR_ATTACHMENT0),
+                        0
+                    )
+                } catch (_: Throwable) {
+                }
+            }
         } catch (t: Throwable) {
             captureError = t
         } finally {
@@ -2454,6 +2858,7 @@ class SolVideoPipeline(private val context: Context) {
         sceneNow: String,
         sceneTexId: Int,
         posterTexId: Int,
+        cachedBlurTexId: Int,
         overlayTexId: Int,
         overlayBmpW: Int,
         overlayBmpH: Int,
@@ -2542,53 +2947,86 @@ class SolVideoPipeline(private val context: Context) {
                     isHdr10 = isHdr10Surface
                 )
             } else if (needBlurBackdrop && sharpScaleY < 0.998f) {
-                computeFramingMatrixAndScaleRatio(mvpMatrix, srcW, srcH, dstW, dstH, "FILL", 100, liveLandscapeFlip, 0.0f)
                 val bottomNdc = (shortsTranslateY - sharpScaleY).coerceIn(-1.0f, 1.0f)
                 val topNdc = (shortsTranslateY + sharpScaleY).coerceIn(-1.0f, 1.0f)
                 val bottomEdgePx = (((bottomNdc + 1.0f) * 0.5f * dstH).roundToInt() + 4).coerceIn(0, dstH)
                 val topStartPx = (((topNdc + 1.0f) * 0.5f * dstH).roundToInt() - 4).coerceIn(0, dstH)
                 val topBarH = (dstH - topStartPx).coerceIn(0, dstH)
 
+                val useCachedBlurBlit = !isHdr10Surface && cachedBlurTexId != 0
+                if (!useCachedBlurBlit) {
+                    computeFramingMatrixAndScaleRatio(mvpMatrix, srcW, srcH, dstW, dstH, "FILL", 100, liveLandscapeFlip, 0.0f)
+                }
+
                 GLES20.glEnable(GLES20.GL_SCISSOR_TEST)
                 if (bottomEdgePx > 0) {
                     GLES20.glScissor(0, 0, dstW, bottomEdgePx)
-                    drawOesGameplayQuad(
-                        h = oesHandles,
-                        oesTexId = oesTexId,
-                        mvp = mvpMatrix,
-                        texMatrix = stMatrix,
-                        verts = fullQuadVerts,
-                        texCoords = oesTexCoords,
-                        srcW = srcW,
-                        srcH = srcH,
-                        scaleRatio = 1.0f,
-                        isBlurPass = true,
-                        coolModeActive = coolModeActive,
-                        isHdr10 = isHdr10Surface
-                    )
+                    if (useCachedBlurBlit) {
+                        // Upright FBO coordinates (oesTexCoords, NOT inverted bitmapTexCoords)
+                        drawRgbaQuad(
+                            h = rgbaHandles,
+                            texId = cachedBlurTexId,
+                            mvp = identityMvp,
+                            verts = fullQuadVerts,
+                            texCoords = oesTexCoords,
+                            enableBlend = false,
+                            isHdr10 = false
+                        )
+                    } else {
+                        drawOesGameplayQuad(
+                            h = oesHandles,
+                            oesTexId = oesTexId,
+                            mvp = mvpMatrix,
+                            texMatrix = stMatrix,
+                            verts = fullQuadVerts,
+                            texCoords = oesTexCoords,
+                            srcW = srcW,
+                            srcH = srcH,
+                            dstW = dstW,
+                            dstH = dstH,
+                            scaleRatio = 1.0f,
+                            isBlurPass = true,
+                            coolModeActive = coolModeActive,
+                            isHdr10 = isHdr10Surface
+                        )
+                    }
                 }
                 if (topBarH > 0) {
                     GLES20.glScissor(0, topStartPx, dstW, topBarH)
-                    drawOesGameplayQuad(
-                        h = oesHandles,
-                        oesTexId = oesTexId,
-                        mvp = mvpMatrix,
-                        texMatrix = stMatrix,
-                        verts = fullQuadVerts,
-                        texCoords = oesTexCoords,
-                        srcW = srcW,
-                        srcH = srcH,
-                        scaleRatio = 1.0f,
-                        isBlurPass = true,
-                        coolModeActive = coolModeActive,
-                        isHdr10 = isHdr10Surface
-                    )
+                    if (useCachedBlurBlit) {
+                        drawRgbaQuad(
+                            h = rgbaHandles,
+                            texId = cachedBlurTexId,
+                            mvp = identityMvp,
+                            verts = fullQuadVerts,
+                            texCoords = oesTexCoords,
+                            enableBlend = false,
+                            isHdr10 = false
+                        )
+                    } else {
+                        drawOesGameplayQuad(
+                            h = oesHandles,
+                            oesTexId = oesTexId,
+                            mvp = mvpMatrix,
+                            texMatrix = stMatrix,
+                            verts = fullQuadVerts,
+                            texCoords = oesTexCoords,
+                            srcW = srcW,
+                            srcH = srcH,
+                            dstW = dstW,
+                            dstH = dstH,
+                            scaleRatio = 1.0f,
+                            isBlurPass = true,
+                            coolModeActive = coolModeActive,
+                            isHdr10 = isHdr10Surface
+                        )
+                    }
                 }
                 GLES20.glDisable(GLES20.GL_SCISSOR_TEST)
             }
         }
 
-        // 1. Game Frame + 5-Tap Adaptive Crisp-RGSS / Bicubic / Lanczos + Luma-CAS + 2-Tap 2.2px Clarity + Cinema + AMOLED Vivid 2.0 + HLG10
+        // 1. Game Frame + SolClarity™ Ultra 2.2 (FP16 OKLab Vivid 3.0 + AgX + SolPulse™ + R2 Dither + HLG10)
         val mainScaleRatio = computeFramingMatrixAndScaleRatio(
             mvp = mvpMatrix,
             srcW = srcW,
@@ -2609,6 +3047,8 @@ class SolVideoPipeline(private val context: Context) {
             texCoords = oesTexCoords,
             srcW = srcW,
             srcH = srcH,
+            dstW = dstW,
+            dstH = dstH,
             scaleRatio = mainScaleRatio,
             isBlurPass = false,
             coolModeActive = coolModeActive,
@@ -2738,6 +3178,8 @@ class SolVideoPipeline(private val context: Context) {
                 texCoords = oesTexCoords,
                 srcW = srcW,
                 srcH = srcH,
+                dstW = dstW,
+                dstH = dstH,
                 scaleRatio = 1.0f,
                 isBlurPass = true,
                 coolModeActive = coolModeActive,
@@ -2759,6 +3201,8 @@ class SolVideoPipeline(private val context: Context) {
                 texCoords = oesTexCoords,
                 srcW = srcW,
                 srcH = srcH,
+                dstW = dstW,
+                dstH = dstH,
                 scaleRatio = 1.0f,
                 isBlurPass = true,
                 coolModeActive = coolModeActive,
@@ -2990,6 +3434,8 @@ class SolVideoPipeline(private val context: Context) {
             texCoords = loupeTexCoords,
             srcW = srcW,
             srcH = srcH,
+            dstW = dstW,
+            dstH = dstH,
             scaleRatio = loupeScaleRatio,
             isBlurPass = false,
             coolModeActive = coolModeActive,
@@ -3007,6 +3453,8 @@ class SolVideoPipeline(private val context: Context) {
         texCoords: FloatBuffer,
         srcW: Int,
         srcH: Int,
+        dstW: Int,
+        dstH: Int,
         scaleRatio: Float,
         isBlurPass: Boolean,
         coolModeActive: Boolean,
@@ -3034,7 +3482,7 @@ class SolVideoPipeline(private val context: Context) {
             coolModeActive = coolModeActive
         )
 
-        // All visual filters run in BOTH SDR and 10-Bit HDR10 (converted to BT.2020 HLG10 at shader output)
+        // All visual filters run in BOTH SDR and 10-Bit HDR10 (AgX auto-bypassed in HDR10 inside shader)
         val shadowVal = if (!isBlurPass && liveShadowBoost) 1.0f else 0.0f
         val gradeVal = if (!isBlurPass) GlShaderBank.resolveCinemaGradeUniform(liveCinemaGradeMode) else 0.0f
         val vividVal = if (!isBlurPass && liveAmoledVivid) 1.0f else 0.0f
@@ -3061,6 +3509,10 @@ class SolVideoPipeline(private val context: Context) {
         GLES20.glUniform3f(h.uKelvinTintLoc, kelvinRgb[0], kelvinRgb[1], kelvinRgb[2])
         GLES20.glUniform1f(h.uSharpenLoc, sharpVal)
         GLES20.glUniform1f(h.uIsHdr10Loc, if (isHdr10) 1.0f else 0.0f)
+        if (h.uPulseGainLoc >= 0) {
+            val pulseGain = if (isBlurPass) 1.0f else GlShaderBank.computeSolPulseGain(dstW, dstH, liveAvgQp)
+            GLES20.glUniform1f(h.uPulseGainLoc, pulseGain)
+        }
 
         verts.position(0)
         GLES20.glEnableVertexAttribArray(h.aPosLoc)
@@ -3311,7 +3763,9 @@ class SolVideoPipeline(private val context: Context) {
                         DiagnosticsLogger.lastEncodedFps = actualEncodedFps
                         DiagnosticsLogger.recordBitrateSample(actualEncodedBitrateBps / 1000)
                         if (qpCountInWindow > 0) {
-                            DiagnosticsLogger.lastAverageQp = (qpSumInWindow / qpCountInWindow).toInt()
+                            val avgQpNow = (qpSumInWindow / qpCountInWindow).toInt()
+                            liveAvgQp = avgQpNow
+                            DiagnosticsLogger.lastAverageQp = avgQpNow
                         }
                         statsWindowStartMs = nowMs
                         framesInWindow = 0
@@ -3526,7 +3980,11 @@ class SolVideoPipeline(private val context: Context) {
         private const val HUD_REFRESH_INTERVAL_MS = 2_000L
         private const val PNGTUBER_TALK_HOLD_MS = 140L
         private const val SHORTS_COOLER_STEPUP_DEBOUNCE_MS = 1_800L
+        private const val BLUR_FBO_WIDTH = 270
+        private const val BLUR_FBO_HEIGHT = 480
+        private const val BLUR_FBO_REFRESH_INTERVAL_MS = 66L // ~15 Hz cached SDR 9:16 blur backdrop
         internal const val MAX_TRANSIENT_CODEC_RETRIES = 5
+        internal const val RATIONAL_PTS_STALL_SNAP_NS = 65_000_000L
 
         internal const val PHASE_LOCK_DEADBAND_NS = 1_200_000L
         internal const val PHASE_LOCK_MAX_NUDGE_NS = 250_000L
@@ -3537,7 +3995,147 @@ class SolVideoPipeline(private val context: Context) {
         private val HDR10_LOUPE_BORDER_RGB = GlShaderBank.applySdrGraphicsToHdr10HlgCpu(0.0f, 0.72f, 0.90f)
 
         /**
-         * Adaptive Native DirectByteBuffer pool slot size (v1.6.7):
+         * SolPhaseLock™ 2.0 Exact Rational Presentation Timestamp (v1.7.0):
+         * Locks spacing to exact integer ratio (idx * 1_000_000_000L / fps) so 60 FPS produces
+         * 16,666,666.67 ns with zero cumulative drift (preventing YouTube 1080p50 downgrades),
+         * while smoothly snapping forward to wall time if an OS/UFS stall exceeds 65 ms.
+         */
+        internal fun computeRationalPtsNs(
+            state: RationalPtsState,
+            nowRelNs: Long,
+            outputFps: Int
+        ): Pair<Long, RationalPtsState> {
+            val safeFps = if (outputFps <= 30) 30L else 60L
+            val safeNow = max(1_000L, nowRelNs)
+
+            if (state.anchorRelNs < 0L) {
+                val initState = RationalPtsState(
+                    anchorRelNs = safeNow,
+                    rationalIndex = 1L,
+                    lastPtsNs = safeNow
+                )
+                return safeNow to initState
+            }
+
+            val candidatePts = state.anchorRelNs + ((state.rationalIndex * 1_000_000_000L) / safeFps)
+            val driftNs = safeNow - candidatePts
+
+            if (abs(driftNs) > RATIONAL_PTS_STALL_SNAP_NS) {
+                val minStepNs = 1_000_000L
+                val snapped = max(state.lastPtsNs + minStepNs, safeNow)
+                val nextState = RationalPtsState(
+                    anchorRelNs = snapped,
+                    rationalIndex = 1L,
+                    lastPtsNs = snapped
+                )
+                return snapped to nextState
+            }
+
+            val monotonicPts = max(state.lastPtsNs + 1_000_000L, candidatePts)
+            val nextState = RationalPtsState(
+                anchorRelNs = state.anchorRelNs,
+                rationalIndex = state.rationalIndex + 1L,
+                lastPtsNs = monotonicPts
+            )
+            return monotonicPts to nextState
+        }
+
+        /**
+         * SolEye™ Psychovisual Hardware ROI Regions (v1.7.0):
+         * - 9:16 Vertical Shorts: focuses -4 QP on the exact center gameplay strip and -3 QP on
+         *   active top Loupes while assigning +3 QP to static blurred/dark top & bottom margins.
+         * - 16:9 Landscape: focuses -3 QP on center action zone and -2 QP on HUD/minimap margins.
+         */
+        internal fun buildSolEyeRoiRegions(
+            width: Int,
+            height: Int,
+            mode: String,
+            isVerticalShorts: Boolean,
+            shortsSharpScaleY: Float = 0.45f,
+            shortsTranslateY: Float = 0.0f,
+            hasActiveLoupes: Boolean = false
+        ): List<RoiRegion> {
+            val safeW = max(64, width)
+            val safeH = max(64, height)
+            val m = mode.trim().uppercase(Locale.US)
+            if (m == "OFF") return emptyList()
+
+            val out = ArrayList<RoiRegion>(4)
+            fun addSafe(l: Int, t: Int, r: Int, b: Int, qp: Int) {
+                val cl = l.coerceIn(0, safeW - 2)
+                val ct = t.coerceIn(0, safeH - 2)
+                val cr = r.coerceIn(cl + 2, safeW)
+                val cb = b.coerceIn(ct + 2, safeH)
+                if (cr - cl >= 16 && cb - ct >= 16) {
+                    out.add(RoiRegion(cl, ct, cr, cb, qp))
+                }
+            }
+
+            if (isVerticalShorts) {
+                // Convert OpenGL NDC Y [-1..+1] (bottom..top) to Video Top-Down Pixel Y [0..height]
+                val topNdc = (shortsTranslateY + shortsSharpScaleY).coerceIn(-0.95f, 0.98f)
+                val botNdc = (shortsTranslateY - shortsSharpScaleY).coerceIn(-0.98f, 0.95f)
+                val gameTopPx = ((1.0f - topNdc) * 0.5f * safeH).roundToInt().coerceIn(0, safeH - 32)
+                val gameBotPx = ((1.0f - botNdc) * 0.5f * safeH).roundToInt().coerceIn(gameTopPx + 32, safeH)
+
+                if (m == "CENTER") {
+                    val innerL = (safeW * 0.12f).roundToInt()
+                    val innerR = (safeW * 0.88f).roundToInt()
+                    addSafe(innerL, gameTopPx, innerR, gameBotPx, -4)
+                } else {
+                    addSafe(0, gameTopPx, safeW, gameBotPx, -4)
+                    if (hasActiveLoupes && gameTopPx >= 80) {
+                        val loupeTopPx = (safeH * 0.15f).roundToInt().coerceAtMost(gameTopPx - 32).coerceAtLeast(0)
+                        addSafe(0, loupeTopPx, safeW, gameTopPx, -3)
+                        if (loupeTopPx >= 32) {
+                            addSafe(0, 0, safeW, loupeTopPx, +3)
+                        }
+                    } else if (gameTopPx >= 32) {
+                        addSafe(0, 0, safeW, gameTopPx, +3)
+                    }
+                    if (safeH - gameBotPx >= 32) {
+                        addSafe(0, gameBotPx, safeW, safeH, +3)
+                    }
+                }
+                return out
+            }
+
+            val cTop = (safeH * 0.18f).roundToInt()
+            val cBot = (safeH * 0.82f).roundToInt()
+            val cLeft = (safeW * 0.18f).roundToInt()
+            val cRight = (safeW * 0.82f).roundToInt()
+
+            when (m) {
+                "CENTER" -> addSafe(cLeft, cTop, cRight, cBot, -3)
+                "HUD" -> {
+                    val mBot = (safeH * 0.34f).roundToInt()
+                    val mLeft = (safeW * 0.72f).roundToInt()
+                    val bTop = (safeH * 0.74f).roundToInt()
+                    addSafe(mLeft, 0, safeW, mBot, -2)
+                    addSafe(0, bTop, safeW, safeH, -2)
+                }
+                else -> {
+                    val mBot = (safeH * 0.32f).roundToInt()
+                    val mLeft = (safeW * 0.74f).roundToInt()
+                    addSafe(cLeft, cTop, cRight, cBot, -3)
+                    addSafe(mLeft, 0, safeW, mBot, -2)
+                }
+            }
+            return out
+        }
+
+        internal fun formatLegacyRoiRectSpec(regions: List<RoiRegion>): String {
+            return buildString {
+                for (r in regions) {
+                    append(r.top).append(',').append(r.left)
+                        .append('-').append(r.bottom).append(',').append(r.right)
+                        .append('=').append(r.qpOffset).append(';')
+                }
+            }
+        }
+
+        /**
+         * Adaptive Native DirectByteBuffer pool slot size:
          * Uses 256 KB slots for <=1080p streams (saving ~3.1 MB native RAM per encoder; auto-grows if a
          * giant keyframe ever exceeds capacity) and 768 KB slots for 2K/4K streams.
          */
@@ -3546,14 +4144,14 @@ class SolVideoPipeline(private val context: Context) {
         }
 
         /**
-         * CFR-Safe Output Cadence (v1.6.5+):
+         * CFR-Safe Output Cadence:
          * Always preserves constant targetFps output across LIVE, Cool Mode, BRB, and STARTING_SOON
          * so YouTube's mobile HLS/DASH player never enters VFR flicker loops.
          */
         internal fun resolveCfrOutputFps(targetFps: Int): Int = if (targetFps <= 30) 30 else 60
 
         /**
-         * CFR-Safe Capture Cadence (v1.6.5+):
+         * CFR-Safe Capture Cadence:
          * Drops capture sampling to 30 Hz during Cool Mode or static BRB/STARTING_SOON scenes
          * while output remains strictly locked at 60.00 FPS CFR (zero-motion HEVC SKIP frames).
          */
@@ -3571,7 +4169,7 @@ class SolVideoPipeline(private val context: Context) {
         }
 
         /**
-         * Pure framing scale helper used to drive both the OpenGL MVP matrix and SolClarity™ Ultra 2.1's
+         * Pure framing scale helper used to drive both the OpenGL MVP matrix and SolClarity™ Ultra 2.2's
          * exact visible pixel ratio (scaleRatio < 0.95 -> Crisp-RGSS, >= 0.95 -> Bicubic/Lanczos).
          */
         internal fun computeFramingNdcScale(
@@ -3711,10 +4309,9 @@ class SolVideoPipeline(private val context: Context) {
         }
 
         /**
-         * 3-Tier SolShorts™ Capture Cooler (v1.6.5+, gated strictly to <=1080p vertical outputs):
+         * 3-Tier SolShorts™ Capture Cooler (gated strictly to <=1080p vertical outputs):
          * - FILL or SMART >= 175% -> 1920 long side (1920x886, -33% BW vs 2340x1080; zero upscaling on extreme zoom).
-         * - SMART 135%..160% OR active Tactical Loupes -> 1760 long side (1760x812, -43.5% BW, -16% cooler vs 1920x886;
-         *   at SMART 150% gives 1620 / 1760 = 0.920 zero upscaling paired with Crisp-RGSS!).
+         * - SMART 135%..160% OR active Tactical Loupes -> 1760 long side (1760x812, -43.5% BW, -16% cooler vs 1920x886).
          * - FIT or SMART <= 125% without Loupes -> 1600 long side (1600x738, -53% BW).
          * - Automatically bypasses whenever outShortSidePx > 1080 (1440p/4K vertical).
          */
