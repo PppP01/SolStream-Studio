@@ -184,6 +184,13 @@ class MicDspProcessor(private val sampleRate: Int = 48000) {
         }
     @Volatile var speakerBleedLevel: Float = 0.0f
 
+    /**
+     * Live hardware HAL sample rate reported by SolDualAudioEngine (e.g., 48000 Hz studio,
+     * or 16000 Hz when CODM/BGMI voice chat locks the OEM Audio HAL). Automatically activates
+     * SolAir™ 16 kHz Harmonic Air Restoration strictly when HAL rate is in 8..24 kHz.
+     */
+    @Volatile var activeHalSampleRateHz: Int = 48000
+
     // Live telemetry for UI, Guided 10s Voice Test, AI Auto-Clutch & Diagnostics
     @Volatile var vadSpeechActive: Boolean = false
     @Volatile var excitedCalloutActive: Boolean = false
@@ -192,6 +199,8 @@ class MicDspProcessor(private val sampleRate: Int = 48000) {
     @Volatile var lastRmsDb: Float = -90f
     @Volatile var lastNoiseFloorDb: Float = -70f
     @Volatile var lastGainReductionDb: Float = 0f
+    @Volatile var lastBreathAttenDb: Float = 0f
+    @Volatile var airRestorerActive: Boolean = false
     @Volatile var clipCount: Int = 0
     @Volatile var activeDenoiserSummary: String = "C RNNoise (Natural 88%)"
     @Volatile var cpuEcoBypassActive: Boolean = false
@@ -227,6 +236,8 @@ class MicDspProcessor(private val sampleRate: Int = 48000) {
     // Audio-thread-exclusive 64-bit filter bank (NEVER mutated from UI thread after init)
     private val hpfFilter = Biquad64()              // Stage 1: 2nd-Order Butterworth HPF (55/68/85 Hz + HW shield)
     private val speechBandFilter = Biquad64()       // Stage 3: 200-2500 Hz 16kHz-safe Hybrid VAD energy monitor
+    private val breathLowBand = Biquad64()          // Stage 3c: 100-900 Hz vocal fundamental energy monitor
+    private val breathHighBand = Biquad64()         // Stage 3c: 2500-8000 Hz breath/inhale energy monitor
     private val vocalCoreFilter = Biquad64()        // Stage 4 & 6: 420 Hz Q=1.05 core vowel-formant detector (clean <115 Hz rejection)
     private val eqLowWarmth = Biquad64()            // Stage 5 Band 1: Chest Warmth (Q=0.85 M/N, Q=1.0 F)
     private val eqMudCut = Biquad64()               // Stage 5 Band 2: Surgical Mud Cleanup (Q=2.0)
@@ -235,6 +246,8 @@ class MicDspProcessor(private val sampleRate: Int = 48000) {
     private val eqAirOrBtLpf = Biquad64()           // Stage 5 Band 5: Clean Air Shelf (8.5/9.0 kHz) or BT SCO 5.2 kHz LPF
     private val lowWarmthExtractor = Biquad64()     // Stage 5b: Isolated Low-Band Extractor for Analog Warmth Shaper
     private val lowWarmthSmoother = Biquad64()      // Stage 5b: Butterworth Smoother for Low-Band Cubic Warmth
+    private val airExciterBand = Biquad64()         // Stage 5c: 3.5-7.0 kHz harmonic source extractor for 16 kHz HAL Air Restorer
+    private val airOutHpf = Biquad64()              // Stage 5c: 7.8 kHz Butterworth HPF isolating pure restored 8-14 kHz air
     private val levelerSidechainHpf = Biquad64()    // Stage 6a: Gender-Matched Leveler Sidechain HPF (110/140/180 Hz)
     private val sibilanceBand = Biquad64()          // Stage 6b: Post-EQ/Post-Comp Dynamic De-Esser Band (6.2/6.7/7.2 kHz, Q=2.0)
 
@@ -245,6 +258,9 @@ class MicDspProcessor(private val sampleRate: Int = 48000) {
     private val expAttackAlpha = timeConstAlpha(0.008)      // 8.0 ms smooth expander attack
     private val expReleaseAlpha = timeConstAlpha(0.220)     // 220 ms smooth expander release
     private val expHoldSamples = (sampleRate * 0.140).toInt() // 140 ms hold (6,720 samples @ 48 kHz)
+    private val breathAttackAlpha = timeConstAlpha(0.015)   // 15 ms smooth breath duck attack
+    private val breathReleaseAlpha = timeConstAlpha(0.080)  // 80 ms smooth breath release to silence
+    private val breathSpeechReopenAlpha = timeConstAlpha(0.008) // 8 ms fast reopen on voiced speech onset
     private val plosiveLp115Alpha = (1.0 - exp(-2.0 * PI * 115.0 / sampleRate.toDouble())).toFloat()
     private val levelerAttackAlpha = timeConstAlpha(0.010)  // 10.0 ms soft-knee leveler attack
     private val levelerReleaseAlpha = timeConstAlpha(0.130) // 130 ms soft-knee leveler release
@@ -263,6 +279,7 @@ class MicDspProcessor(private val sampleRate: Int = 48000) {
     private var appliedHwMode: HardwareAcousticMode? = null
     private var appliedRadioStudioMode = false
     private var wasRawMode = false
+    private var wasAirRestorerActive = false
 
     // Stage 1 / Mute & Stage 2 (Raised-Cosine Micro-Impulse Clamper) state
     private var muteSmoothGain = 1.0f
@@ -273,11 +290,12 @@ class MicDspProcessor(private val sampleRate: Int = 48000) {
     private var impulseRecoveryStartGain = 1.0f
     private var impulseRecoveryPos = 0
 
-    // Stage 3 (RNNoise + Hybrid Neural-VAD Smooth Soft-Floor Expander) state
+    // Stage 3 (RNNoise + Hybrid Neural-VAD Smooth Soft-Floor Expander + Dual-Band Breath Suppressor) state
     private var noiseFloorEnv = 0.0016f
     private var speechBandNoiseFloor = 0.0012f
     private var expanderGain = 1.0f
     private var expanderHoldRemaining = 0
+    private var breathGain = 1.0f
     private var suppressSmoothGain = 1.0f
     private var lpNoiseState = 0.0f
 
@@ -315,8 +333,15 @@ class MicDspProcessor(private val sampleRate: Int = 48000) {
     init {
         // 200-2500 Hz speech band: f0 = sqrt(200 * 2500) = 707.1 Hz, Q = 707.1 / 2300 = 0.3074
         configureBandPass(speechBandFilter, 707.1, 0.3074)
+        // Dual-Band Breath Suppressor monitors: 100-900 Hz (f0=300, Q=0.375) vs 2500-8000 Hz (f0=4472.14, Q=0.8131)
+        configureBandPass(breathLowBand, 300.0, 0.375)
+        configureBandPass(breathHighBand, 4472.14, 0.8131)
         // Core vowel-formant detector (265-665 Hz -3 dB passband): strong 245-1000 Hz response, -15.2 dB rejection at 75 Hz
         configureBandPass(vocalCoreFilter, 420.0, 1.05)
+        // Auto 16 kHz HAL Air Restorer: 3.5-7.0 kHz harmonic source (f0=4949.75, Q=1.4142) -> 7.8 kHz Butterworth HPF
+        configureBandPass(airExciterBand, 4949.75, 1.4142)
+        configureButterworthHpf(airOutHpf, 7800.0)
+
         val initial = config
         syncAudioThreadFilters(initial)
         refreshDenoiserSummary(initial)
@@ -330,6 +355,8 @@ class MicDspProcessor(private val sampleRate: Int = 48000) {
     private fun resetBypassedDspStates() {
         hpfFilter.reset()
         speechBandFilter.reset()
+        breathLowBand.reset()
+        breathHighBand.reset()
         vocalCoreFilter.reset()
         eqLowWarmth.reset()
         eqMudCut.reset()
@@ -338,15 +365,24 @@ class MicDspProcessor(private val sampleRate: Int = 48000) {
         eqAirOrBtLpf.reset()
         lowWarmthExtractor.reset()
         lowWarmthSmoother.reset()
+        airExciterBand.reset()
+        airOutHpf.reset()
         levelerSidechainHpf.reset()
         sibilanceBand.reset()
+        breathGain = 1.0f
+        lastBreathAttenDb = 0.0f
+        airRestorerActive = false
+        wasAirRestorerActive = false
         plosiveLpState = 0.0f
         plosiveLp2State = 0.0f
+        windLowEnv = 0.0005f
+        vocalCoreEnv = 0.0015f
         plosiveDuckSmooth = 0.0f
         tubeDcState = 0.0f
         levelerEnv = 0.0f
         targetLevelerBlockGain = 1.0f
         levelerGainSmooth = 1.0f
+        slowAgcGain = 1.0f
         sibilanceEnv = 0.0f
         deEssAttenSmooth = 0.0f
     }
@@ -560,13 +596,13 @@ class MicDspProcessor(private val sampleRate: Int = 48000) {
     }
 
     /**
-     * SolLuxe™ 3.0 Pure 4-Hardware × 3-Gender Condenser Matrix (Zero Band Overlap):
+     * SolLuxe™ 3.2 Pure 4-Hardware × 3-Gender Condenser Matrix (Zero Band Overlap):
      * - Band 1 Chest Warmth (Q=0.85 M/N, Q=1.0 F)
      * - Band 2 Surgical Mud Cleanup (Q=2.0)
      * - Band 3 Anti-Nasal Dip (Q=1.8)
      * - Band 4 Neve Silk Presence (Q=1.15) or Radio Studio cut-through (2.9/3.2/3.5 kHz @ +1.6 dB)
      * - Band 5 Clean Air Shelf (8.5/9.0 kHz) or 5.2 kHz Bluetooth SCO Hiss LPF
-     * - Stage 6 Gender-Matched Leveler Sidechain HPF (110/140/180 Hz) & Separated De-Esser (6.2/6.7/7.2 kHz)
+     * - Stage 6 Gender-Matched Leveler Sidechain HPF (110/140/180 Hz) & Level-Synced De-Esser (6.2/6.7/7.2 kHz)
      */
     private fun updateAcousticMatrixOnAudioThread(
         gender: String,
@@ -838,6 +874,8 @@ class MicDspProcessor(private val sampleRate: Int = 48000) {
             lastPeakDb = linearToDb(rawPeak)
             lastRmsDb = linearToDb(rawRms)
             lastGainReductionDb = 0f
+            lastBreathAttenDb = 0f
+            airRestorerActive = false
             cpuEcoBypassActive = false
             vadSpeechActive = (muteSmoothGain > 0.05f) && (rawRms > 0.010f)
             lastVadProbability = if (vadSpeechActive) 0.85f else 0.05f
@@ -921,25 +959,42 @@ class MicDspProcessor(private val sampleRate: Int = 48000) {
             val wetStrength = when (nsLevel) {
                 1 -> 0.65f
                 2 -> 0.88f
-                else -> 1.00f // True 100% wet strength (matches UI label 1:1)
+                else -> 1.00f // Lv3 Max 100% (uses adaptive -34..-26 dB anti-chop comfort floor in C)
             }
             neuralVadProb = runNativeRnnoiseLocked(buffer, wetStrength)
             ranNativeRnnoise = (neuralVadProb >= 0.0f)
         }
 
-        // Measure post-RNNoise frame energy & 200-2500 Hz speech-band RMS for 16kHz-safe Hybrid VAD
+        // Measure post-RNNoise frame energy, 200-2500 Hz speech-band RMS & Dual-Band Breath Ratio
+        val useExpander = cfg.gateEnabled
         var preDspSumSq = 0.0f
         var speechBandSumSq = 0.0f
+        var breathLowSumSq = 0.0f
+        var breathHighSumSq = 0.0f
         for (i in 0 until count) {
             val s = buffer[i]
             preDspSumSq += s * s
             val sb = speechBandFilter.process(s)
             speechBandSumSq += sb * sb
+            if (useExpander) {
+                val bl = breathLowBand.process(s)
+                val bh = breathHighBand.process(s)
+                breathLowSumSq += bl * bl
+                breathHighSumSq += bh * bh
+            }
         }
         val preDspRms = sqrt(preDspSumSq / count)
         val speechBandRms = sqrt(speechBandSumSq / count)
+        val breathLowEnergy = if (useExpander) (breathLowSumSq / count) else 0.0f
+        val breathHighEnergy = if (useExpander) (breathHighSumSq / count) else 0.0f
 
         val frameHadImpulse = clampedImpulseSamples > (count / 12)
+
+        // Prevent loud unvoiced breath inhales (high 2.5-8 kHz, negligible 100-900 Hz) from falsely opening speech VAD
+        val unvoicedBreathPreGuard = useExpander &&
+            (neuralVadProb < BREATH_MAX_VAD_PROB) &&
+            (breathLowEnergy < BREATH_UNVOICED_LOW_ENERGY_CEILING) &&
+            isBreathSuppressTriggered(breathHighEnergy, breathLowEnergy, max(0.0f, neuralVadProb))
 
         // Stage 3b: Hybrid 16 kHz-Safe Neural-VAD Trigger + Double-Talk-Safe Speakerphone Reference
         val speakerBleed = if (hwMode == HardwareAcousticMode.SPEAKER_AEC) {
@@ -953,7 +1008,9 @@ class MicDspProcessor(private val sampleRate: Int = 48000) {
 
         // Opens when vadProb >= 0.35 OR 200-2500 Hz speech band exceeds adaptive noise floor by +6 dB (2.0x)
         val neuralTrigger = (neuralVadProb >= 0.35f) && (preDspRms > (0.0022f + speakerBleed * 0.0030f))
-        val speechBandTrigger = (speechBandRms > speechBandMinRms) && (speechBandSnr >= (2.0f + speakerBleed * 1.0f))
+        val speechBandTrigger = !unvoicedBreathPreGuard &&
+            (speechBandRms > speechBandMinRms) &&
+            (speechBandSnr >= (2.0f + speakerBleed * 1.0f))
 
         val confirmedSpeech = (muteSmoothGain > 0.05f) && (neuralTrigger || speechBandTrigger)
         val effectiveVadProb = when {
@@ -962,6 +1019,11 @@ class MicDspProcessor(private val sampleRate: Int = 48000) {
             else -> 0.05f
         }
         lastVadProbability = effectiveVadProb
+
+        val isBreathFrame = useExpander &&
+            (muteSmoothGain > 0.05f) &&
+            !confirmedSpeech &&
+            isBreathSuppressTriggered(breathHighEnergy, breathLowEnergy, effectiveVadProb)
 
         if (confirmedSpeech) {
             expanderHoldRemaining = expHoldSamples
@@ -974,10 +1036,9 @@ class MicDspProcessor(private val sampleRate: Int = 48000) {
 
         // Adaptive Noise-Floor Tracker:
         // - Frozen during mute (muteSmoothGain < 0.5f) so unmuting never triggers a false SNR spike.
-        // - Strictly frozen during active speech (confirmedSpeech || activeSpeech) so uninterrupted
-        //   sustained speech in LIGHT / HW_NS / OFF modes can never drift the noise floor upward.
+        // - Strictly frozen during active speech (confirmedSpeech || activeSpeech) & breath inhales.
         // - Tracks upward slowly only during confirmed non-speech room noise increases, clamped below current RMS.
-        val unmutedSteady = (muteSmoothGain >= 0.5f) && !frameHadImpulse
+        val unmutedSteady = (muteSmoothGain >= 0.5f) && !frameHadImpulse && !isBreathFrame
         if (unmutedSteady && !activeSpeech) {
             val neuralSilent = (neuralVadProb < 0f) || (neuralVadProb < 0.25f)
             val likelyQuiet = neuralSilent && preDspRms < noiseFloorEnv * 1.8f
@@ -1032,13 +1093,21 @@ class MicDspProcessor(private val sampleRate: Int = 48000) {
         }
         cpuEcoBypassActive = ecoBypassNow
 
-        val useExpander = cfg.gateEnabled
         val useEq = cfg.eqEnabled && !ecoBypassNow
         val useWarmth = cfg.velvetWarmthEnabled && !ecoBypassNow
         val useComp = cfg.compressorEnabled
         val useWhisperLift = cfg.whisperLiftEnabled
         val useDeEss = cfg.deEsserEnabled && !ecoBypassNow
         val btLpfActive = isBluetoothLpfActive && !ecoBypassNow
+
+        // Auto 16 kHz HAL Harmonic Air Restorer (strictly active when OS HAL drops to 8..24 kHz & not BT SCO)
+        val runAirRestorer = useEq && !btLpfActive && (activeHalSampleRateHz in 8000..24000)
+        airRestorerActive = runAirRestorer
+        if (!runAirRestorer && wasAirRestorerActive) {
+            airExciterBand.reset()
+            airOutHpf.reset()
+        }
+        wasAirRestorerActive = runAirRestorer
 
         // Expander smooth floor: -14 dB (0.20x) normal, -18 dB (0.126x) speakerphone (+ double-talk-safe bleed ducking)
         val baseIdleFloor = if (hwMode == HardwareAcousticMode.SPEAKER_AEC) 0.126f else 0.20f
@@ -1048,6 +1117,7 @@ class MicDspProcessor(private val sampleRate: Int = 48000) {
             baseIdleFloor
         }
         val targetExpander = if (!useExpander || activeSpeech) 1.0f else speakerRefFloor
+        val targetBreathGain = if (isBreathFrame) BREATH_ATTEN_FLOOR else 1.0f
 
         val compRatio = when (preset) {
             "STUDIO" -> 3.2f
@@ -1059,10 +1129,11 @@ class MicDspProcessor(private val sampleRate: Int = 48000) {
         val curTube2fDrive = tube2fDrive
 
         var minCompGrDbInFrame = 0.0f
+        var minBreathGainInFrame = 1.0f
         var finalPeak = 0.0f
         var finalSumSq = 0.0f
 
-        // === PASS 3: Clean 6-Stage Non-Fighting SolLuxe™ 3.0 Pure Processing Loop ===
+        // === PASS 3: Clean 6-Stage Non-Fighting SolLuxe™ 3.2 Processing Loop ===
         for (i in 0 until count) {
             var s = buffer[i]
 
@@ -1078,8 +1149,19 @@ class MicDspProcessor(private val sampleRate: Int = 48000) {
                 val eCoeff = if (targetExpander > expanderGain) expAttackAlpha else expReleaseAlpha
                 expanderGain += eCoeff * (targetExpander - expanderGain)
                 s *= expanderGain
+
+                // Stage 3c: Dual-Band Breath & Sigh Suppressor (-20 dB max, 15ms attack / 80ms release / 8ms speech reopen)
+                val bCoeff = when {
+                    targetBreathGain < breathGain -> breathAttackAlpha
+                    confirmedSpeech -> breathSpeechReopenAlpha
+                    else -> breathReleaseAlpha
+                }
+                breathGain += bCoeff * (targetBreathGain - breathGain)
+                if (breathGain < minBreathGainInFrame) minBreathGainInFrame = breathGain
+                s *= breathGain
             } else {
                 expanderGain += expAttackAlpha * (1.0f - expanderGain)
+                breathGain = 1.0f
             }
 
             // Stage 4: Split-Band Dynamic Plosive Guard (<115 Hz wind vs 420 Hz core vocal harmonics)
@@ -1108,7 +1190,7 @@ class MicDspProcessor(private val sampleRate: Int = 48000) {
                 s = deWind1 - (plosiveLp2State * plosiveDuckSmooth)
             }
 
-            // Stage 5: 4-Gear × 3-Gender Condenser EQ + Low-Band Analog Warmth Shaper
+            // Stage 5: 4-Gear × 3-Gender Condenser EQ + Low-Band Analog Warmth Shaper + Auto 16 kHz Air Restorer
             if (useEq) {
                 s = eqLowWarmth.process(s)
                 s = eqMudCut.process(s)
@@ -1119,6 +1201,8 @@ class MicDspProcessor(private val sampleRate: Int = 48000) {
                 // Always block >5.2 kHz Bluetooth SCO hiss even when EQ is toggled off
                 s = eqAirOrBtLpf.process(s)
             }
+
+            val expanderOpen = ((expanderGain - baseIdleFloor) / max(0.05f, 1.0f - baseIdleFloor)).coerceIn(0f, 1f)
 
             if (useWarmth) {
                 val lowBand = lowWarmthExtractor.process(s)
@@ -1132,8 +1216,15 @@ class MicDspProcessor(private val sampleRate: Int = 48000) {
                 } else {
                     0.0f
                 }
-                val warmthOpen = ((expanderGain - baseIdleFloor) / max(0.05f, 1.0f - baseIdleFloor)).coerceIn(0f, 1f)
-                s += ((curSubCubicDrive * cubicWarmth) + tubeAddition) * warmthOpen
+                s += ((curSubCubicDrive * cubicWarmth) + tubeAddition) * expanderOpen
+            }
+
+            if (runAirRestorer) {
+                // Synthesizes level-proportional 8-14 kHz consonant air when Android's 16 kHz HAL brickwalls >7.5 kHz
+                val airSrc = airExciterBand.process(s)
+                val airHarmonic = airOutHpf.process(abs(airSrc))
+                val airAdd = (airHarmonic * AIR_RESTORER_BLEND * vadRamp * expanderOpen).coerceIn(-0.08f, 0.08f)
+                s += airAdd
             }
 
             // Stage 6a: Gender-Sidechain Single-Curve Soft-Knee Leveler + Continuous VAD-Synced Upward Lift
@@ -1160,9 +1251,9 @@ class MicDspProcessor(private val sampleRate: Int = 48000) {
                     if (compGrDb < minCompGrDbInFrame) minCompGrDbInFrame = compGrDb
                 }
 
-                // Continuous upward quiet-speech lift (-38..-22 dBFS, max +3.5 dB) synced to vadRamp × expanderGain
+                // Continuous upward quiet-speech lift (-38..-22 dBFS, max +3.5 dB) synced to vadRamp × expanderOpen
                 var upwardLiftDb = 0.0f
-                if (useWhisperLift && vadRamp > 0.001f && envDb > -46.0f && envDb < -22.0f) {
+                if (useWhisperLift && vadRamp > 0.001f && !isBreathFrame && envDb > -46.0f && envDb < -22.0f) {
                     val rawLiftDb = when {
                         envDb >= -30.0f -> {
                             // Smooth cosine taper from +3.5 dB at -30 dBFS down to 0.0 dB at -22 dBFS
@@ -1176,7 +1267,6 @@ class MicDspProcessor(private val sampleRate: Int = 48000) {
                             3.5f * 0.5f * (1.0f - cos(PI * t.toDouble()).toFloat())
                         }
                     }
-                    val expanderOpen = ((expanderGain - baseIdleFloor) / max(0.05f, 1.0f - baseIdleFloor)).coerceIn(0f, 1f)
                     upwardLiftDb = rawLiftDb * vadRamp * expanderOpen
                 }
 
@@ -1187,15 +1277,16 @@ class MicDspProcessor(private val sampleRate: Int = 48000) {
             levelerGainSmooth += levelerGainSmoothAlpha * (targetLevelerBlockGain - levelerGainSmooth)
             s *= levelerGainSmooth
 
-            // Stage 6b: Post-EQ & Post-Comp Dynamic Sibilance-Ratio De-Esser (6.2 / 6.7 / 7.2 kHz, max -4.5 dB)
+            // Stage 6b: Post-EQ & Post-Comp Level-Synced Dynamic Sibilance-Ratio De-Esser (6.2 / 6.7 / 7.2 kHz, max -4.5 dB)
             if (useDeEss) {
                 val sibSample = sibilanceBand.process(s)
                 val absSib = abs(sibSample)
                 val dCoeff = if (absSib > sibilanceEnv) deEssAttackAlpha else deEssReleaseAlpha
                 sibilanceEnv += dCoeff * (absSib - sibilanceEnv)
 
-                // React only when sibilant energy exceeds both absolute floor and vocal-core ratio (0 dB on warm vowels)
-                val sibFloor = max(0.024f, vocalCoreEnv * 0.45f)
+                // Scale pre-leveler vocalCoreEnv by active levelerGainSmooth so whispers & loud shouts stay balanced
+                val scaledVocalCore = vocalCoreEnv * levelerGainSmooth
+                val sibFloor = max(0.024f, scaledVocalCore * 0.45f)
                 val targetDeEssSub = if (sibilanceEnv > sibFloor) {
                     val excessRatio = ((sibilanceEnv - sibFloor) / max(sibilanceEnv, 0.001f)).coerceIn(0.0f, 1.0f)
                     (0.4044f * excessRatio).coerceIn(0.0f, 0.4044f) // Max -4.5 dB (1 - 10^(-4.5/20) = 0.4044)
@@ -1227,6 +1318,7 @@ class MicDspProcessor(private val sampleRate: Int = 48000) {
         lastPeakDb = linearToDb(finalPeak)
         lastRmsDb = linearToDb(finalRms)
         lastGainReductionDb = if (minCompGrDbInFrame < -0.01f) -minCompGrDbInFrame else 0f
+        lastBreathAttenDb = if (minBreathGainInFrame < 0.995f) -linearToDb(minBreathGainInFrame) else 0f
 
         // Low-End CPU Budget Watchdog (>4.5 ms per 10 ms frame for 6 frames triggers 3s eco EQ bypass)
         val elapsedNs = System.nanoTime() - frameStartNs
@@ -1243,11 +1335,33 @@ class MicDspProcessor(private val sampleRate: Int = 48000) {
 
     companion object {
         const val TRUE_PEAK_CEILING_LINEAR = 0.875f // -1.16 dBTP
+        internal const val BREATH_RATIO_THRESHOLD = 2.4f
+        internal const val BREATH_MAX_VAD_PROB = 0.35f
+        internal const val BREATH_MIN_HIGH_ENERGY = 1e-6f // ~-60 dBFS RMS floor (ignores pure digital silence)
+        internal const val BREATH_UNVOICED_LOW_ENERGY_CEILING = 1.6e-5f // ~-48 dBFS RMS (real vowels exceed this)
+        internal const val BREATH_ATTEN_FLOOR = 0.10f // -20 dB smooth breath attenuation
+        private const val AIR_RESTORER_BLEND = 0.38f
 
         val VOICE_PRESET_ORDER = listOf("RAW", "CLEAN", "NEURAL", "STUDIO", "VELVET", "SOL_LUXE")
         val GENDER_PROFILE_ORDER = listOf("NEUTRAL", "MALE", "FEMALE")
         val NOISE_MODE_ORDER = listOf("OFF", "LIGHT", "RNNOISE", "HW_NS")
         val HPF_CUTOFF_STEPS = listOf(0, 50, 55, 60, 65, 68, 70, 75, 85, 95, 105, 120)
+
+        internal fun computeBreathEnergyRatio(highBandEnergy: Float, lowBandEnergy: Float): Float {
+            val safeHigh = if (highBandEnergy.isFinite() && highBandEnergy > 0f) highBandEnergy else 0f
+            val safeLow = if (lowBandEnergy.isFinite() && lowBandEnergy > 0f) lowBandEnergy else 0f
+            return safeHigh / (safeLow + 1e-9f)
+        }
+
+        internal fun isBreathSuppressTriggered(
+            highBandEnergy: Float,
+            lowBandEnergy: Float,
+            vadProb: Float
+        ): Boolean {
+            if (!vadProb.isFinite() || vadProb >= BREATH_MAX_VAD_PROB) return false
+            if (!highBandEnergy.isFinite() || highBandEnergy <= BREATH_MIN_HIGH_ENERGY) return false
+            return computeBreathEnergyRatio(highBandEnergy, lowBandEnergy) > BREATH_RATIO_THRESHOLD
+        }
 
         private fun normalizeGender(raw: String): String = when (raw.uppercase(Locale.US)) {
             "MALE" -> "MALE"
