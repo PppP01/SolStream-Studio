@@ -34,13 +34,17 @@ import kotlin.math.min
 
 object SolSceneAssetStore {
 
-    enum class AssetSlot(val fileName: String, val maxDimensionPx: Int) {
-        STARTING_SOON("scene_starting_soon.png", 1920),
-        BRB_SCENE("scene_brb.png", 1920),
-        OVERLAY_PNG("stream_overlay_rgba.png", 2560),
-        SHORTS_POSTER("shorts_backdrop_poster.png", 1920),
-        PNGTUBER_IDLE("pngtuber_idle.png", 512),
-        PNGTUBER_TALK("pngtuber_talk.png", 512)
+    enum class AssetSlot(
+        val fileName: String,
+        val maxDimensionPx: Int,
+        val isOpaque: Boolean = false
+    ) {
+        STARTING_SOON("scene_starting_soon.png", 1920, isOpaque = true),
+        BRB_SCENE("scene_brb.png", 1920, isOpaque = true),
+        OVERLAY_PNG("stream_overlay_rgba.png", 2560, isOpaque = false),
+        SHORTS_POSTER("shorts_backdrop_poster.png", 1920, isOpaque = true),
+        PNGTUBER_IDLE("pngtuber_idle.png", 512, isOpaque = false),
+        PNGTUBER_TALK("pngtuber_talk.png", 512, isOpaque = false)
     }
 
     private const val SCENES_DIR = "scenes"
@@ -51,6 +55,19 @@ object SolSceneAssetStore {
 
     fun bumpRevision() {
         revisionCounter.incrementAndGet()
+    }
+
+    /**
+     * Selects RGB_565 (-50% RAM & GPU VRAM) for opaque full-screen scene/poster slots ONLY when
+     * image width is even (so width * 2 bytes satisfies OpenGL's default GL_UNPACK_ALIGNMENT = 4
+     * with zero row-skew or native over-read). Transparent slots always decode as ARGB_8888.
+     */
+    internal fun resolvePreferredDecodeConfig(slot: AssetSlot, imageWidthPx: Int): Bitmap.Config {
+        return if (slot.isOpaque && imageWidthPx >= 2 && (imageWidthPx and 1) == 0) {
+            Bitmap.Config.RGB_565
+        } else {
+            Bitmap.Config.ARGB_8888
+        }
     }
 
     private fun slotFile(context: Context, slot: AssetSlot): File {
@@ -94,6 +111,7 @@ object SolSceneAssetStore {
                         FileOutputStream(backupFile).use { fos ->
                             fis.copyTo(fos)
                             fos.flush()
+                            try { fos.fd.sync() } catch (_: Throwable) {}
                         }
                     }
                     backupFile.exists() && backupFile.length() == outFile.length() && outFile.delete()
@@ -114,6 +132,7 @@ object SolSceneAssetStore {
                     FileOutputStream(copyStageFile).use { fos ->
                         fis.copyTo(fos)
                         fos.flush()
+                        try { fos.fd.sync() } catch (_: Throwable) {}
                     }
                 }
                 val stageValid = copyStageFile.exists() && copyStageFile.length() == expectedLength
@@ -190,16 +209,23 @@ object SolSceneAssetStore {
                 sampleSize *= 2
             }
 
+            val decodeConfig = if (slot.isOpaque) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
             val decodeOpts = BitmapFactory.Options().apply {
                 inSampleSize = sampleSize
-                inPreferredConfig = Bitmap.Config.ARGB_8888
-                inPremultiplied = true
+                inPreferredConfig = decodeConfig
+                inPremultiplied = !slot.isOpaque
             }
             val decoded = resolver.openInputStream(uri)?.use { imgStream ->
                 BitmapFactory.decodeStream(imgStream, null, decodeOpts)
             } ?: return Result.failure(IllegalStateException("Could not decode selected image."))
 
-            val transformed = transformAndClampBitmap(decoded, rotationDeg, isFlipped, maxTarget)
+            val transformed = transformAndClampBitmap(
+                src = decoded,
+                rotationDeg = rotationDeg,
+                isFlipped = isFlipped,
+                maxDim = maxTarget,
+                preferRgb565 = slot.isOpaque
+            )
             if (transformed !== decoded) {
                 decoded.recycle()
             }
@@ -214,6 +240,7 @@ object SolSceneAssetStore {
             val compressedOk = FileOutputStream(tmp).use { fos ->
                 val ok = transformed.compress(Bitmap.CompressFormat.PNG, 100, fos)
                 fos.flush()
+                try { fos.fd.sync() } catch (_: Throwable) {}
                 ok
             }
             transformed.recycle()
@@ -245,18 +272,21 @@ object SolSceneAssetStore {
         src: Bitmap,
         rotationDeg: Float,
         isFlipped: Boolean,
-        maxDim: Int
+        maxDim: Int,
+        preferRgb565: Boolean
     ): Bitmap {
+        val targetConfig = if (preferRgb565) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
         val rotW = if (rotationDeg == 90f || rotationDeg == 270f) src.height else src.width
         val rotH = if (rotationDeg == 90f || rotationDeg == 270f) src.width else src.height
         val longest = max(rotW, rotH)
         val scale = if (longest > maxDim) maxDim.toFloat() / longest.toFloat() else 1.0f
 
-        if (rotationDeg == 0f && !isFlipped && scale >= 0.999f) {
-            if (src.config == Bitmap.Config.ARGB_8888) {
+        val needEvenWidthCrop = preferRgb565 && ((rotW * scale).toInt() and 1) != 0 && rotW > 2
+        if (rotationDeg == 0f && !isFlipped && scale >= 0.999f && !needEvenWidthCrop) {
+            if (src.config == targetConfig) {
                 return src
             }
-            return src.copy(Bitmap.Config.ARGB_8888, false) ?: src
+            return src.copy(targetConfig, false) ?: src
         }
 
         val matrix = Matrix()
@@ -269,9 +299,18 @@ object SolSceneAssetStore {
         if (scale < 0.999f) {
             matrix.postScale(scale, scale)
         }
-        val transformed = Bitmap.createBitmap(src, 0, 0, src.width, src.height, matrix, true)
-        if (transformed.config != Bitmap.Config.ARGB_8888) {
-            val copy = transformed.copy(Bitmap.Config.ARGB_8888, false)
+        var transformed = Bitmap.createBitmap(src, 0, 0, src.width, src.height, matrix, true)
+
+        // Snap opaque RGB_565 textures to even width so GLUtils.texImage2D aligns cleanly to 4 bytes
+        if (preferRgb565 && (transformed.width and 1) != 0 && transformed.width > 2) {
+            val evenW = transformed.width and 1.inv()
+            val cropped = Bitmap.createBitmap(transformed, 0, 0, evenW, transformed.height)
+            if (transformed !== src) transformed.recycle()
+            transformed = cropped
+        }
+
+        if (transformed.config != targetConfig) {
+            val copy = transformed.copy(targetConfig, false)
             if (copy != null) {
                 if (transformed !== src) transformed.recycle()
                 return copy
@@ -284,9 +323,16 @@ object SolSceneAssetStore {
         val file = slotFile(context, slot)
         if (!file.exists() || file.length() <= 64L) return@synchronized null
         try {
+            var imgW = 0
+            if (slot.isOpaque) {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(file.absolutePath, bounds)
+                imgW = bounds.outWidth
+            }
+            val preferredCfg = resolvePreferredDecodeConfig(slot, imgW)
             val opts = BitmapFactory.Options().apply {
-                inPreferredConfig = Bitmap.Config.ARGB_8888
-                inPremultiplied = true
+                inPreferredConfig = preferredCfg
+                inPremultiplied = (preferredCfg == Bitmap.Config.ARGB_8888)
             }
             BitmapFactory.decodeFile(file.absolutePath, opts)
         } catch (_: Throwable) {
@@ -309,13 +355,6 @@ object SolSceneAssetStore {
         }
     }
 
-    /**
-     * Loads the PNGTuber avatar pair for OpenGL:
-     * - 2 custom PNGs uploaded -> returns (customIdle, customTalk)
-     * - 1 custom PNG uploaded -> returns (customImg, null) so pipeline reuses 1 texture with smooth talk-hop
-     * - Optional bundled drawables (`sol_avatar_{male|female|neutral}_{idle|talk}`) if packaged in res/drawable-nodpi/
-     * - Otherwise generates the stylized Masked Esports Striker avatar matched to voiceGenderProfile.
-     */
     fun loadPngTuberPairForGl(context: Context, genderProfile: String): Pair<Bitmap, Bitmap?> {
         val customIdle = loadSavedBitmapForGl(context, AssetSlot.PNGTUBER_IDLE)
         val customTalk = loadSavedBitmapForGl(context, AssetSlot.PNGTUBER_TALK)
@@ -341,11 +380,6 @@ object SolSceneAssetStore {
             generateCyberAvatarBitmap(isTalking = true, genderProfile = genderProfile)
     }
 
-    /**
-     * Generates a transparent 512x512 stylized Masked Esports Striker portrait matching SolStream's
-     * Obsidian-Glass theme (hooded silhouette, gaming headset, anime-styled expressive cyber eyes,
-     * and neon voice-reactive stealth mask — styled per MALE / FEMALE / NEUTRAL voice profile).
-     */
     fun generateCyberAvatarBitmap(isTalking: Boolean, genderProfile: String): Bitmap {
         val size = 512
         val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
@@ -382,7 +416,6 @@ object SolSceneAssetStore {
         val cx = size * 0.5f
         val cy = size * 0.5f
 
-        // 1. Soft neon radial backdrop aura (expands subtly when speaking)
         val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             shader = RadialGradient(
                 cx,
@@ -395,7 +428,6 @@ object SolSceneAssetStore {
         }
         canvas.drawCircle(cx, cy, if (isTalking) 244f else 224f, haloPaint)
 
-        // 2. Dark obsidian circular badge base
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             shader = LinearGradient(
                 70f, 50f, 442f, 462f,
@@ -410,7 +442,6 @@ object SolSceneAssetStore {
         }
         canvas.drawCircle(cx, cy, 208f, bgPaint)
 
-        // 3. Esports hoodie shoulders & hood frame (clipped inside circular medallion)
         canvas.save()
         val clipCircle = Path().apply { addCircle(cx, cy, 204f, Path.Direction.CW) }
         canvas.clipPath(clipCircle)
@@ -432,7 +463,6 @@ object SolSceneAssetStore {
         }
         canvas.drawPath(shouldersPath, hoodiePaint)
 
-        // Neon hoodie collar trim
         val collarPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = 5f
@@ -445,7 +475,6 @@ object SolSceneAssetStore {
         }
         canvas.drawPath(collarPath, collarPaint)
 
-        // Outer hood shadow behind head
         val hoodBackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#0F1A2E")
             style = Paint.Style.FILL
@@ -458,7 +487,6 @@ object SolSceneAssetStore {
         }
         canvas.drawPath(hoodBackPath, hoodBackPaint)
 
-        // Headset headband arch
         val bandPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = 14f
@@ -472,7 +500,6 @@ object SolSceneAssetStore {
         }
         canvas.drawArc(RectF(118f, 88f, 394f, 352f), 205f, 130f, false, bandAccent)
 
-        // Gaming headset earcups with glowing LED strips
         val cupPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#1E2D45") }
         canvas.drawRoundRect(RectF(96f, 206f, 136f, 306f), 18f, 18f, cupPaint)
         canvas.drawRoundRect(RectF(376f, 206f, 416f, 306f), 18f, 18f, cupPaint)
@@ -483,11 +510,9 @@ object SolSceneAssetStore {
         canvas.drawRoundRect(RectF(108f, 224f, 118f, 288f), 5f, 5f, cupLed)
         canvas.drawRoundRect(RectF(394f, 224f, 404f, 288f), 5f, 5f, cupLed)
 
-        // Neck
         val skinShadow = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#C79A7B") }
         canvas.drawRoundRect(RectF(224f, 308f, 288f, 370f), 20f, 20f, skinShadow)
 
-        // Stylized tapered anime face contour (upper face visible above tactical mask)
         val facePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             shader = LinearGradient(
                 cx, 150f, cx, 340f,
@@ -507,7 +532,6 @@ object SolSceneAssetStore {
         }
         canvas.drawPath(facePath, facePaint)
 
-        // Expressive anime-styled cyber eyes
         val eyeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#0B1120") }
         val leftEyeOutline = Path().apply {
             moveTo(176f, 224f)
@@ -535,7 +559,6 @@ object SolSceneAssetStore {
         canvas.drawCircle(212f, 220f, 3.8f, specularPaint)
         canvas.drawCircle(308f, 220f, 3.8f, specularPaint)
 
-        // Subtle confident eyebrows
         val browPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = 5f
@@ -545,7 +568,6 @@ object SolSceneAssetStore {
         canvas.drawLine(178f, 204f, 232f, 210f, browPaint)
         canvas.drawLine(334f, 204f, 280f, 210f, browPaint)
 
-        // Sleek esports tactical half-mask over lower face
         val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             shader = LinearGradient(
                 160f, 250f, 352f, 360f,
@@ -570,7 +592,6 @@ object SolSceneAssetStore {
         }
         canvas.drawPath(maskPath, maskBorder)
 
-        // Neon voice-wave emblem on the stealth mask (calm sleek line when idle, active glowing wave when talking)
         val wavePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             shader = LinearGradient(196f, 280f, 316f, 330f, accentStart, accentEnd, Shader.TileMode.CLAMP)
             style = Paint.Style.FILL
@@ -599,7 +620,6 @@ object SolSceneAssetStore {
             canvas.drawRoundRect(RectF(214f, 294f, 298f, 302f), 4f, 4f, idleWave)
         }
 
-        // Stylized layered anime hair bangs framing the forehead
         val hairPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             shader = LinearGradient(150f, 95f, 362f, 215f, hairHighlight, hairDark, Shader.TileMode.CLAMP)
         }
@@ -618,7 +638,6 @@ object SolSceneAssetStore {
         }
         canvas.drawPath(hairPath, hairPaint)
 
-        // Optional sleek side hair locks for Female profile
         if (normGender == "FEMALE") {
             val leftLock = Path().apply {
                 moveTo(142f, 206f)
@@ -638,7 +657,6 @@ object SolSceneAssetStore {
 
         canvas.restore()
 
-        // 4. Crisp outer metallic gradient ring (brightens when talking)
         val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = if (isTalking) 9.5f else 6.0f
@@ -659,7 +677,8 @@ object SolSceneAssetStore {
 
         val w = if (isVertical) 720 else 1280
         val h = if (isVertical) 1280 else 720
-        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        // Opaque full-screen scene slate uses RGB_565 (-50% RAM & GPU VRAM, even width -> GL_UNPACK_ALIGNMENT=4 safe)
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.RGB_565)
         val canvas = Canvas(bmp)
 
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -763,7 +782,6 @@ object SolSceneAssetStore {
             textSize = 31f
         }
 
-        // Auto-fit font size down to 17f so long 68-character banners never overflow the pill border
         val maxAllowedTextW = texW - 116f
         var measuredTextW = textPaint.measureText(displayStr)
         while (measuredTextW > maxAllowedTextW && textPaint.textSize > 17f) {
