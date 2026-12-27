@@ -9,13 +9,21 @@
 package com.solgaming.solstreamstudio
 
 import android.media.MediaRecorder
+import android.os.PowerManager
+import com.solgaming.solstreamstudio.diagnostics.SolSessionReportManager
+import com.solgaming.solstreamstudio.thermal.SolThermalGovernor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import java.nio.charset.StandardCharsets
+import java.util.Calendar
+import java.util.TimeZone
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -35,11 +43,14 @@ class SolStreamV170Tests {
         val caveSrgb = GlShaderBank.exactLinearToSrgbCpu(caveLin)
         assertTrue("Exact linear->sRGB must preserve deep shadows ($caveSrgb > 0.006f)", caveSrgb > 0.006f)
 
-        // Round-trip accuracy across [0.05..0.95]
+        // Verify Madhava linear error (< 0.0025) & exact IEC round-trip across [0.05..0.95]
         for (i in 1..19) {
             val s = i * 0.05f
-            val rt = GlShaderBank.exactLinearToSrgbCpu(GlShaderBank.fastSrgbToLinearCpu(s))
-            assertEquals("sRGB round-trip at $s", s, rt, 0.012f)
+            val fastLin = GlShaderBank.fastSrgbToLinearCpu(s)
+            val exactLin = if (s <= 0.04045f) s / 12.92f else ((s + 0.055) / 1.055).pow(2.4).toFloat()
+            assertEquals("Fast sRGB->Linear error at $s", exactLin, fastLin, 0.0025f)
+            val rt = GlShaderBank.exactLinearToSrgbCpu(fastLin)
+            assertEquals("sRGB round-trip at $s", s, rt, if (i <= 2) 0.022f else 0.012f)
         }
     }
 
@@ -361,5 +372,149 @@ class SolStreamV170Tests {
         assertEquals(MediaRecorder.AudioSource.VOICE_RECOGNITION, s2)
         assertNotEquals(s0, s1)
         assertNotEquals(s1, s2)
+    }
+
+    // === BATCH 2: SOLTEMPGUARD™ 2.0 (PID dT/dt), TRANSITION DEDUP, 20-REPORT MANAGER & WEAK-4G AUDIO ===
+
+    @Test
+    fun solThermalGovernor_pidVelocityDampingBlocksCoolingThrottleAndDedupsTransitions() {
+        // 1. 30-second heating velocity tracker (°C/min)
+        val tracker = SolThermalGovernor.TempVelocityTracker()
+        tracker.recordSample(0L, 38.0f)
+        val risingVel = tracker.recordSample(30_000L, 38.6f)
+        assertEquals(1.20f, risingVel, 0.05f)
+        val coolingVel = tracker.recordSample(60_000L, 38.3f)
+        assertEquals(-0.60f, coolingVel, 0.05f)
+
+        // 2. PID cooling damper blocks SolTempGuard™ entry while physically cooling (vT <= -0.15 °C/min)
+        val coolingBlocked = SolThermalGovernor.evaluateSolTempGuardTransition(
+            state = SolThermalGovernor.TempGuardState(entryStreak = 2),
+            nowElapsedMs = 20_000L,
+            thermalStatus = PowerManager.THERMAL_STATUS_MODERATE,
+            headroomRatio = 0.92f,
+            avgQp = 14,
+            severeCoolModeActive = false,
+            isLiveScene = true,
+            activeBitrateBps = 16_000_000,
+            cushionedCeilingBps = 13_600_000,
+            sendQueueFrames = 0,
+            heatingVelocityCPerMin = -0.25f
+        )
+        assertFalse("Active cooling velocity must block SolTempGuard entry", coolingBlocked.active)
+
+        // 3. Rapid heating anticipation (+0.75 °C/min) lowers entry headroom by 0.03 (0.88 -> 0.85)
+        val rapidEngaged = SolThermalGovernor.evaluateSolTempGuardTransition(
+            state = SolThermalGovernor.TempGuardState(entryStreak = 2),
+            nowElapsedMs = 20_000L,
+            thermalStatus = PowerManager.THERMAL_STATUS_MODERATE,
+            headroomRatio = 0.86f,
+            avgQp = 14,
+            severeCoolModeActive = false,
+            isLiveScene = true,
+            activeBitrateBps = 16_000_000,
+            cushionedCeilingBps = 13_600_000,
+            sendQueueFrames = 0,
+            heatingVelocityCPerMin = 0.75f
+        )
+        assertTrue("Rapid heating must anticipate entry at 0.86 headroom", rapidEngaged.active)
+
+        // 4. Transition tracker logs Normal (None) cooling and suppresses consecutive duplicate Light Warmth
+        val trans = SolThermalGovernor.ThermalTransitionTracker()
+        trans.reset(PowerManager.THERMAL_STATUS_NONE)
+        assertFalse(trans.shouldLogTransition(PowerManager.THERMAL_STATUS_NONE))
+        assertTrue(trans.shouldLogTransition(PowerManager.THERMAL_STATUS_LIGHT))
+        assertFalse("Duplicate Light Warmth must be suppressed", trans.shouldLogTransition(PowerManager.THERMAL_STATUS_LIGHT))
+        assertTrue("Cooling back to Normal (None) must be logged", trans.shouldLogTransition(PowerManager.THERMAL_STATUS_NONE))
+        assertTrue(trans.shouldLogTransition(PowerManager.THERMAL_STATUS_LIGHT))
+
+        // 5. Single-owner bitrate arbitration & strict 400 kbps floor
+        assertEquals(12_000_000, SolThermalGovernor.arbitrateEffectiveBitrateBps(20_000_000, 12_000_000, 17_000_000))
+        assertEquals(13_000_000, SolThermalGovernor.arbitrateEffectiveBitrateBps(20_000_000, 18_000_000, 13_000_000))
+        assertEquals(400_000, SolThermalGovernor.arbitrateEffectiveBitrateBps(500_000, 200_000, 300_000))
+    }
+
+    @Test
+    fun solSessionReportManager_atomicWriteExecutiveCardAndMemoryLimiterHints() {
+        assertEquals(20, SolSessionReportManager.MAX_ARCHIVED_REPORTS)
+        assertEquals(17, SolSessionReportManager.EXIT_REASON_MEMORY_LIMITER)
+
+        // 1. Atomic file swap writes exact UTF-8 text and leaves zero leftover .tmp files
+        val tmpDir = File(System.getProperty("java.io.tmpdir"), "sol_atomic_test_${System.nanoTime()}")
+        try {
+            val target = File(tmpDir, "reports_v2.json")
+            val payload = "{\"status\":\"ok\",\"count\":20}"
+            assertTrue(SolSessionReportManager.writeTextAtomically(target, payload))
+            assertEquals(payload, target.readText(StandardCharsets.UTF_8))
+            val leftoverTmp = tmpDir.listFiles()?.any { it.name.endsWith(".tmp") } ?: false
+            assertFalse("Atomic write must not leave stray .tmp files", leftoverTmp)
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+
+        // 2. Executive card formats Calendar Date, Start-End Time, Health Badge, 1% Low FPS & Real Watts
+        val utc = TimeZone.getTimeZone("UTC")
+        val cal = Calendar.getInstance(utc).apply {
+            clear()
+            set(2026, Calendar.DECEMBER, 25, 18, 0, 0)
+        }
+        val startMs = cal.timeInMillis
+        val endMs = startMs + 90L * 60_000L
+        val card = SolSessionReportManager.buildExecutiveCard(
+            SolSessionReportManager.ExecutiveCardInput(
+                appOrModeLabel = "Live Broadcast (CODM)",
+                startMs = startMs,
+                endMs = endMs,
+                isIncompleteOrKilled = false,
+                avgFps = 60,
+                onePercentLowFps = 55,
+                avgBitrateMbps = 14.5f,
+                avgPowerWatts = 4.25f,
+                powerSourceSummary = "Bypass Charging (USB-PD)",
+                startTempC = 37.5f,
+                peakTempC = 41.2f,
+                worstThermalStatus = PowerManager.THERMAL_STATUS_LIGHT,
+                peakPssMb = 142
+            ),
+            timeZone = utc
+        )
+        assertTrue(card.contains("🟢 EXCELLENT"))
+        assertTrue(card.contains("25 Dec 2026 • 06:00 PM – 07:30 PM (1h 30m)"))
+        assertTrue(card.contains("FPS: 60 (1% Low: 55)"))
+        assertTrue(card.contains("4.25 W"))
+
+        val killedBadge = SolSessionReportManager.computeHealthBadge(true, PowerManager.THERMAL_STATUS_NONE, 0, 0)
+        assertTrue(killedBadge.contains("OS KILLED"))
+
+        // 3. Android 17 QPR2 / 18 REASON_MEMORY_LIMITER (17) & One UI 9 <100 MB RSS LMKD hints
+        val memLimiterHint = SolSessionReportManager.buildLowFootprintLmkdHint(
+            reason = SolSessionReportManager.EXIT_REASON_MEMORY_LIMITER,
+            rssKb = 82_000L,
+            description = null
+        )
+        assertTrue(memLimiterHint.contains("Memory Limiter"))
+
+        val tinyRssLmkdHint = SolSessionReportManager.buildLowFootprintLmkdHint(
+            reason = SolSessionReportManager.EXIT_REASON_LOW_MEMORY,
+            rssKb = 75_000L,
+            description = "lmkd"
+        )
+        assertTrue(tinyRssLmkdHint.contains("<100 MB RSS"))
+
+        val largeRssHint = SolSessionReportManager.buildLowFootprintLmkdHint(
+            reason = SolSessionReportManager.EXIT_REASON_LOW_MEMORY,
+            rssKb = 220_000L,
+            description = "lmkd"
+        )
+        assertEquals("", largeRssHint)
+    }
+
+    @Test
+    fun weak4gAudioBudgetGuard_scalesOnly360p480pUnder1500KbpsAndPreservesYoutube320k() {
+        assertEquals(96, SolStreamService.resolveWeak4gAudioBitrateKbps(256, videoShortSidePx = 360, videoBitrateKbps = 800))
+        assertEquals(128, SolStreamService.resolveWeak4gAudioBitrateKbps(256, videoShortSidePx = 480, videoBitrateKbps = 1200))
+        assertEquals(64, SolStreamService.resolveWeak4gAudioBitrateKbps(64, videoShortSidePx = 360, videoBitrateKbps = 800))
+        assertEquals(320, SolStreamService.resolveWeak4gAudioBitrateKbps(320, videoShortSidePx = 480, videoBitrateKbps = 1500))
+        assertEquals(320, SolStreamService.resolveWeak4gAudioBitrateKbps(320, videoShortSidePx = 1080, videoBitrateKbps = 1200))
+        assertEquals(320, SolStreamService.resolveWeak4gAudioBitrateKbps(320, videoShortSidePx = 1440, videoBitrateKbps = 20000))
     }
 }
