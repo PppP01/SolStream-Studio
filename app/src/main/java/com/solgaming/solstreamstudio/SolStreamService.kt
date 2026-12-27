@@ -43,6 +43,8 @@ import androidx.core.content.ContextCompat
 import com.pedro.common.ConnectChecker
 import com.pedro.common.VideoCodec
 import com.pedro.rtmp.rtmp.RtmpClient
+import com.solgaming.solstreamstudio.diagnostics.SolSessionReportManager
+import com.solgaming.solstreamstudio.thermal.SolThermalGovernor
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.ByteBuffer
@@ -78,6 +80,7 @@ class SolStreamService : AccessibilityService() {
     private var activeNegotiatedWidth: Int = 1920
     private var activeNegotiatedHeight: Int = 1080
     private var activeNegotiatedFps: Int = 60
+    private var activeAudioBitrateKbps: Int = 256
 
     @Volatile private var videoPipeline: SolVideoPipeline? = null
     @Volatile private var audioEngine: SolDualAudioEngine? = null
@@ -130,29 +133,34 @@ class SolStreamService : AccessibilityService() {
     private var appCpuSamplesSum: Long = 0L
     private var appCpuSamplesCount: Long = 0L
 
-    // Thermal stages: Stage 1 SolTempGuard™ (-15% QP-saturated with 6s dwell & 90s hold) + Stage 2 CFR-Safe Cool Mode (-35% + 30 Hz capture)
+    // Modular SolTempGuard™ 2.0 Thermal Governor states (PID dT/dt + API 35+ thresholds + transition tracker)
+    private val tempVelocityTracker = SolThermalGovernor.TempVelocityTracker()
+    private val thermalTransitionTracker = SolThermalGovernor.ThermalTransitionTracker()
+    private var deviceThermalThresholds = SolThermalGovernor.DeviceHeadroomThresholds()
     private var userManuallyOverrodeSharp = false
     private var manualCoolModeEnabled = false
     private var autoThermalCoolModeActive = false
     private var autoThermalNative30BitrateTrimActive = false
-    private var solTempGuardState = SolTempGuardState()
+    private var solTempGuardState = SolThermalGovernor.TempGuardState()
     private val solTempGuardActive: Boolean
         get() = solTempGuardState.active
     private var severeThermalEnteredElapsedMs = 0L
     private var stickySevereOverrideUntilElapsedMs = 0L
 
-    // Preserves manual mic mute state across BRB / STARTING_SOON scene transitions
+    // Preserves manual mic mute state across BRB / STARTING_SOON / SECURITY_ALERT scene transitions
     private var micWasMutedBeforeSceneSwitch = false
 
-    // Dual-Layer Keyboard Privacy Blur states (Auto IME detector + Manual 1-tap override)
+    // Dual-Layer Keyboard Privacy Blur & Ghost Touch-Through notification restore state
     @Volatile private var imeKeyboardVisible = false
     @Volatile private var manualKeyboardBlurOverride = false
+    @Volatile private var pillTouchThroughActive = false
 
     @Volatile private var reconnectCount = 0
     @Volatile private var serverFailureReconnectCount = 0
     private var maxConfiguredBitrateBps = 20_000_000
     private var maxConfiguredCompanionBps = 8_000_000
     private var minAdaptiveBitrateBps = 6_000_000
+    private var abrTargetBitrateBps = 20_000_000
     private var activeBitrateBps = 20_000_000
     private var activeThermalCeilingBps = 20_000_000
     private var lastAppliedThermalCeilingBps = 20_000_000
@@ -334,12 +342,13 @@ class SolStreamService : AccessibilityService() {
             ACTION_TOGGLE_MIC_MUTE -> toggleMicMuteLive()
             ACTION_TOGGLE_BRB -> cycleSceneLive()
             ACTION_MARK_CLIP -> saveClipMarkerLive("Notification ★ Clip")
+            ACTION_RESTORE_PILL_TOUCH -> restorePillTouchFromNotification()
         }
         return START_NOT_STICKY
     }
 
     /**
-     * Mandatory Android 15 / 16 / 17 (API 35+) Foreground Service timeout handler:
+     * Mandatory Android 15 / 16 / 17 / 18 (API 35+) Foreground Service timeout handler:
      * Saves the Session Report and stops the service cleanly so Google Play Vitals never flags an ANR.
      */
     override fun onTimeout(startId: Int, fgsType: Int) {
@@ -370,7 +379,7 @@ class SolStreamService : AccessibilityService() {
         cancelPendingReconnectTimer()
         cancelReconnectNotification()
         pillController?.dismissKillRecoveryBanner()
-        stopLiveBroadcast("Service destroyed")
+        stopLiveBroadcast("Service destroyed", saveSyncOnDestroy = true)
         mainHandler.removeCallbacksAndMessages(null)
         try { rttProbeExecutor.shutdownNow() } catch (_: Exception) {}
         try { checkpointExecutor.shutdownNow() } catch (_: Exception) {}
@@ -438,12 +447,6 @@ class SolStreamService : AccessibilityService() {
         )
     }
 
-    /**
-     * Invoked STRICTLY AFTER stopLiveBroadcast() completes when MediaProjection.Callback.onStop()
-     * ends a live stream (e.g., CODM closed/crashed in Single-App mode or phone locked).
-     * Always posts the BAL-safe Reconnect Notification; attaches the floating over-game banner
-     * only when the screen is interactive so locked-screen events wait cleanly for unlock.
-     */
     private fun showProjectionStoppedReconnectPrompt(
         reasonHint: String,
         attachOverlayBanner: Boolean
@@ -483,7 +486,6 @@ class SolStreamService : AccessibilityService() {
         try {
             startActivity(resumeIntent)
         } catch (e: Exception) {
-            // Strict OEM Android 15-17 BAL fallback: heads-up notification is always BAL-exempt
             DiagnosticsLogger.log(
                 "RECONNECT_BAL",
                 "Direct overlay activity launch blocked (${e.javaClass.simpleName}); showing 1-tap reconnect notification."
@@ -569,7 +571,7 @@ class SolStreamService : AccessibilityService() {
                 if (status > DiagnosticsLogger.worstThermalState) {
                     DiagnosticsLogger.worstThermalState = status
                 }
-                if (status >= PowerManager.THERMAL_STATUS_LIGHT) {
+                if (thermalTransitionTracker.shouldLogTransition(status)) {
                     DiagnosticsLogger.log(
                         "THERMAL_EVENT",
                         "Android thermal status changed to ${DiagnosticsLogger.thermalStatusName(status)}."
@@ -629,12 +631,16 @@ class SolStreamService : AccessibilityService() {
 
         benchmarkOnlyActive = true
         needsProjectionReapproval = false
+        pillTouchThroughActive = false
         currentLiveStateLabel = "BENCHMARK ACTIVE (Profiling Thermal & RAM)"
         userManuallyOverrodeSharp = false
         manualCoolModeEnabled = false
         autoThermalCoolModeActive = false
         autoThermalNative30BitrateTrimActive = false
-        solTempGuardState = SolTempGuardState()
+        solTempGuardState = SolThermalGovernor.TempGuardState()
+        tempVelocityTracker.reset()
+        thermalTransitionTracker.reset(DiagnosticsLogger.readThermalStatus(this))
+        deviceThermalThresholds = SolThermalGovernor.readDeviceThermalThresholds(this)
         severeThermalEnteredElapsedMs = 0L
         stickySevereOverrideUntilElapsedMs = 0L
         val nowStartMs = SystemClock.elapsedRealtime()
@@ -648,13 +654,19 @@ class SolStreamService : AccessibilityService() {
         appCpuSamplesSum = 0L
         appCpuSamplesCount = 0L
 
-        archiveUnfinishedCheckpointIfPresent()
+        val appCtx = applicationContext
+        try {
+            checkpointExecutor.execute { archiveUnfinishedCheckpointIfPresent() }
+        } catch (_: RejectedExecutionException) {
+            archiveUnfinishedCheckpointIfPresent()
+        }
         DiagnosticsLogger.startNewSession(
             this,
             "Competitor App Benchmark",
             "Passive Thermal & Memory Profiler (Zero Encoding)"
         )
-        refreshCachedHardwareSnapshot()
+        val h = refreshCachedHardwareSnapshot()
+        tempVelocityTracker.recordSample(nowStartMs, h.batteryTempC)
         attachFloatingOverlayPill()
         mainHandler.removeCallbacks(healthTickRunnable)
         mainHandler.post(healthTickRunnable)
@@ -690,12 +702,6 @@ class SolStreamService : AccessibilityService() {
         }
     }
 
-    /**
-     * Builds a fresh, clean RtmpClient instance configured with TLS Hostname Verification,
-     * active RTMP Ping RTT tracking, setCheckServerAlive(false) (disabling Pedro's ICMP probe),
-     * Network-Adaptive RTMP write chunk sizing (65535 Wi-Fi / 4096 Cellular & Custom),
-     * negotiated video resolution/FPS/codec, and cached SPS/PPS/VPS headers.
-     */
     private fun buildConfiguredPrimaryRtmpClient(sessionGen: Long, targetUrl: String): RtmpClient {
         val cb = PrimaryRtmpCallback(sessionGen, this)
         val newClient = RtmpClient(cb)
@@ -725,11 +731,6 @@ class SolStreamService : AccessibilityService() {
         return newClient
     }
 
-    /**
-     * Synchronous Android 14–17 Foreground Service promotion + single-use MediaProjection token
-     * redemption on Main Thread (<2 ms), followed by 100% off-Main-Thread hardware encoder, EGL,
-     * and AudioRecord initialization (eliminating startup ANRs on budget/mid-range Android devices).
-     */
     private fun startLiveBroadcast(resultCode: Int, resultData: Intent) {
         if (broadcastActive || !broadcastStarting.compareAndSet(false, true)) return
         cancelPendingReconnectTimer()
@@ -744,7 +745,6 @@ class SolStreamService : AccessibilityService() {
         CodecCapabilityProbe.isBroadcastStartingOrLive = true
         val mySessionGen = connectionSessionGen.incrementAndGet()
 
-        // 1. Promote Foreground Service synchronously on Main Thread BEFORE getMediaProjection()
         val hasMicPerm = ContextCompat.checkSelfPermission(
             this,
             Manifest.permission.RECORD_AUDIO
@@ -769,7 +769,6 @@ class SolStreamService : AccessibilityService() {
             return
         }
 
-        // 2. Redeem single-use MediaProjection token immediately on Main Thread (<1 ms)
         val projection = try {
             val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             mpm.getMediaProjection(resultCode, resultData)
@@ -788,7 +787,6 @@ class SolStreamService : AccessibilityService() {
         }
         mediaProjection = projection
 
-        // 3. Hand off teardown wait + hardware scan + MediaCodec + EGL + AudioRecord init to background worker
         val pendingLatch = activeTeardownLatch
         Thread({
             runBroadcastStartupOnWorker(mySessionGen, projection, pendingLatch)
@@ -800,6 +798,18 @@ class SolStreamService : AccessibilityService() {
 
     private fun isStartupAborted(sessionGen: Long): Boolean {
         return !broadcastStarting.get() || sessionGen != connectionSessionGen.get()
+    }
+
+    private fun resetTransientSessionTrackers() {
+        cachedSps = null
+        cachedPps = null
+        cachedVps = null
+        inFlightVideoFrames.set(0)
+        inFlightVideoBytes.set(0L)
+        tempVelocityTracker.reset()
+        thermalTransitionTracker.reset(PowerManager.THERMAL_STATUS_NONE)
+        solTempGuardState = SolThermalGovernor.TempGuardState()
+        pillTouchThroughActive = false
     }
 
     private fun abortStartupOnWorker(
@@ -819,7 +829,10 @@ class SolStreamService : AccessibilityService() {
         try {
             if (sessionGen == connectionSessionGen.get()) {
                 rtmpClient = null
+                unregisterFastNetworkHandoverWatcher()
+                resetTransientSessionTrackers()
             }
+            aEngine?.rtmpHandshakeReady = true
             for (aux in auxToStop) {
                 try { aux.stop() } catch (_: Exception) {}
             }
@@ -836,7 +849,6 @@ class SolStreamService : AccessibilityService() {
                 try { if (wl.isHeld) wl.release() } catch (_: Exception) {}
             }
         } finally {
-            // Release startup lock ONLY after audio, video, projection & Wi-Fi lock teardown completes
             if (sessionGen == connectionSessionGen.get()) {
                 broadcastStarting.set(false)
             }
@@ -923,10 +935,14 @@ class SolStreamService : AccessibilityService() {
             manualCoolModeEnabled = false
             autoThermalCoolModeActive = false
             autoThermalNative30BitrateTrimActive = false
-            solTempGuardState = SolTempGuardState()
+            solTempGuardState = SolThermalGovernor.TempGuardState()
+            tempVelocityTracker.reset()
+            thermalTransitionTracker.reset(DiagnosticsLogger.readThermalStatus(this))
+            deviceThermalThresholds = SolThermalGovernor.readDeviceThermalThresholds(this)
             micWasMutedBeforeSceneSwitch = false
             imeKeyboardVisible = false
             manualKeyboardBlurOverride = false
+            pillTouchThroughActive = false
             severeThermalEnteredElapsedMs = 0L
             stickySevereOverrideUntilElapsedMs = 0L
             lastRttProbeElapsedMs = 0L
@@ -1072,6 +1088,7 @@ class SolStreamService : AccessibilityService() {
             vPipeline = createdVideo
 
             val createdAudio = SolDualAudioEngine(this).apply {
+                rtmpHandshakeReady = false
                 onFatalAudioError = { errMsg ->
                     mainHandler.post {
                         if (shouldAcceptConnectionCallback(broadcastActive, mySessionGen, connectionSessionGen.get())) {
@@ -1121,7 +1138,6 @@ class SolStreamService : AccessibilityService() {
                             needsProjectionReapproval = true
                             Toast.makeText(this@SolStreamService, toastMsg, Toast.LENGTH_LONG).show()
                             stopLiveBroadcast(stopReason)
-                            // Show Reconnect prompt strictly AFTER stopLiveBroadcast() completes teardown!
                             showProjectionStoppedReconnectPrompt(bannerHint, attachOverlayBanner = isScreenOn)
                         }
                     }
@@ -1176,7 +1192,6 @@ class SolStreamService : AccessibilityService() {
                             try {
                                 activeClient.sendVideo(bb, info)
                             } catch (_: Exception) {
-                                // Guard hardware video drain loop against transient socket send races during disconnect/reconnect
                             } finally {
                                 val elapsedMs = ((System.nanoTime() - t0Ns) / 1_000_000L).coerceAtLeast(0L)
                                 lastVideoSendLatencyMs = elapsedMs
@@ -1276,13 +1291,32 @@ class SolStreamService : AccessibilityService() {
             val initialClient = buildConfiguredPrimaryRtmpClient(mySessionGen, primaryStreamUrl)
             rtmpClient = initialClient
 
+            // Weak-4G 360p/480p audio budget protection (keeps YouTube 320k AAC unlocked for 720p..4K or >= 1.5 Mbps)
+            val shortSidePx = min(videoInfo.outWidth, videoInfo.outHeight)
+            val effectiveAudioKbps = resolveWeak4gAudioBitrateKbps(
+                requestedAudioKbps = activeSettings.audioBitrateKbps,
+                videoShortSidePx = shortSidePx,
+                videoBitrateKbps = activeSettings.targetBitrateKbps
+            )
+            activeAudioBitrateKbps = effectiveAudioKbps
+            if (effectiveAudioKbps < activeSettings.audioBitrateKbps) {
+                DiagnosticsLogger.log(
+                    "AUDIO_BUDGET",
+                    "Scaled weak-4G ${shortSidePx}p AAC bitrate to ${effectiveAudioKbps} kbps so video stays sharp under ${activeSettings.targetBitrateKbps} kbps."
+                )
+            }
+            val audioStartSettings = if (effectiveAudioKbps != activeSettings.audioBitrateKbps) {
+                activeSettings.copy(audioBitrateKbps = effectiveAudioKbps)
+            } else {
+                activeSettings
+            }
+
             val finalCompTarget = sessionCompTarget
             val audioOk = createdAudio.startStreamingAudio(
-                settings = activeSettings,
+                settings = audioStartSettings,
                 mediaProjection = projection,
                 originTimeUs = originUs,
                 onStatusChanged = {
-                    // Event-driven AudioManager policy snapshot (replaces 4,500 redundant 2s Binder IPC polls)
                     mainHandler.postDelayed({
                         if (broadcastActive && mySessionGen == connectionSessionGen.get()) {
                             DiagnosticsLogger.captureLiveAudioPolicySnapshot(this@SolStreamService)
@@ -1301,7 +1335,6 @@ class SolStreamService : AccessibilityService() {
                         try {
                             activeClient.sendAudio(aacBuf, aacInfo)
                         } catch (_: Exception) {
-                            // Guard AAC drain loop against transient socket send races during disconnect/reconnect
                         }
                     }
                     val vPts = createdVideo.lastSentVideoPtsUs
@@ -1344,16 +1377,16 @@ class SolStreamService : AccessibilityService() {
             val pipeSummary = "${videoInfo.codecKey} (${videoInfo.encoderName}) ${videoInfo.outWidth}x${videoInfo.outHeight}@${videoInfo.fps}fps ${if (videoInfo.isVbr) "VBR" else "CBR"}$hdrTag$dualTag • ${videoInfo.glEngineLabel}"
 
             DiagnosticsLogger.activeAudioDspDesc =
-                "${createdAudio.micDsp.voiceGenderProfile}/${createdAudio.micDsp.voicePreset} • ${createdAudio.micDsp.activeDenoiserSummary} • ${activeSettings.audioBitrateKbps}k AAC"
+                "${createdAudio.micDsp.voiceGenderProfile}/${createdAudio.micDsp.voicePreset} • ${createdAudio.micDsp.activeDenoiserSummary} • ${effectiveAudioKbps}k AAC"
             DiagnosticsLogger.activeOverlaysDesc = buildActiveOverlaysSummary(activeSettings)
             DiagnosticsLogger.updateActivePipelineAndCheckpoint(this, pipeSummary)
             val initHealth = refreshCachedHardwareSnapshot()
             val readyElapsedMs = SystemClock.elapsedRealtime()
             sessionStartedElapsedMs = readyElapsedMs
             lastHardwareHealthPollElapsedMs = readyElapsedMs
+            tempVelocityTracker.recordSample(readyElapsedMs, initHealth.batteryTempC)
             createdVideo.liveHudTempC = initHealth.batteryTempC
 
-            // Post ALL UI / WindowManager / NetworkCallback / Live State activation cleanly onto Main Thread
             mainHandler.post {
                 if (isStartupAborted(mySessionGen)) {
                     Thread({
@@ -1379,9 +1412,14 @@ class SolStreamService : AccessibilityService() {
                     KeystoreVault.maxVideoBitrateKbpsForDestination(activeSettings) * 1000
                 )
                 maxConfiguredCompanionBps = createdVideo.companionBitrateBps
-                activeBitrateBps = createdVideo.currentBitrateBps
+                abrTargetBitrateBps = maxConfiguredBitrateBps
                 activeThermalCeilingBps = maxConfiguredBitrateBps
                 lastAppliedThermalCeilingBps = maxConfiguredBitrateBps
+                activeBitrateBps = SolThermalGovernor.arbitrateEffectiveBitrateBps(
+                    maxConfiguredBitrateBps,
+                    abrTargetBitrateBps,
+                    activeThermalCeilingBps
+                )
                 minAdaptiveBitrateBps = computeDynamicAbrFloorBps(maxConfiguredBitrateBps)
                 calmTicksCount = 0
                 zeroThroughputStallTicks = 0
@@ -1392,7 +1430,6 @@ class SolStreamService : AccessibilityService() {
                 updateStreamNotification("LIVE: ${videoInfo.outWidth}x${videoInfo.outHeight}@${videoInfo.fps} (${videoInfo.codecKey})")
                 notifyDashboardStateChanged()
 
-                // Capture initial active AudioRecord session once AudioService finishes registering it
                 mainHandler.postDelayed({
                     if (broadcastActive && mySessionGen == connectionSessionGen.get()) {
                         DiagnosticsLogger.captureLiveAudioPolicySnapshot(this@SolStreamService)
@@ -1458,11 +1495,6 @@ class SolStreamService : AccessibilityService() {
         )
     }
 
-    /**
-     * Fast Network Handover Watcher (Wi-Fi <-> Cellular):
-     * Detects when Android switches default internet routes, cancels any pending slow backoff timer,
-     * resets back to Primary ingest, and triggers an immediate 0.3s RTMP handover.
-     */
     private fun registerFastNetworkHandoverWatcher(sessionGen: Long) {
         unregisterFastNetworkHandoverWatcher()
         try {
@@ -1486,6 +1518,14 @@ class SolStreamService : AccessibilityService() {
                             "Active internet route switched to $pipeName; triggering fast 0.3s network handover..."
                         )
                         scheduleSilentReconnect("Route handoff to $pipeName", sessionGen, immediateHandover = true)
+                        mainHandler.postDelayed({
+                            if (broadcastActive && sessionGen == connectionSessionGen.get()) {
+                                for (aux in auxTargets) {
+                                    aux.startAsync()
+                                }
+                                companionTarget?.startAsync()
+                            }
+                        }, 350L)
                     }
                 }
             }
@@ -1522,7 +1562,7 @@ class SolStreamService : AccessibilityService() {
     }
 
     private fun computeDynamicAbrFloorBps(configuredMaxBps: Int): Int {
-        return max(400_000, min(6_000_000, (configuredMaxBps * 35) / 100))
+        return max(SolThermalGovernor.MIN_SAFE_BITRATE_BPS, min(6_000_000, (configuredMaxBps * 35) / 100))
     }
 
     private fun computeNative30FpsSafeThermalFloorBps(): Int {
@@ -1579,7 +1619,6 @@ class SolStreamService : AccessibilityService() {
         if (!shouldAcceptConnectionCallback(broadcastActive, sessionGen, connectionSessionGen.get())) return
 
         if (immediateHandover) {
-            // Cancel any pending slow backoff timer so Wi-Fi <-> 5G handover fires immediately in 0.3s
             cancelPendingReconnectTimer()
             usingBackupUrl = false
             serverFailureReconnectCount = 0
@@ -1667,9 +1706,7 @@ class SolStreamService : AccessibilityService() {
         mainHandler.postDelayed(task, delayMs)
     }
 
-    fun stopLiveBroadcast(reason: String = "Stopped by user") {
-        // Increment session gen & clear broadcastStarting BEFORE the early idle return so Stop tapped
-        // while the background startup worker is mid-init immediately aborts & releases any codec/mic/projection.
+    fun stopLiveBroadcast(reason: String = "Stopped by user", saveSyncOnDestroy: Boolean = false) {
         val wasStarting = broadcastStarting.getAndSet(false)
         val wasLive = broadcastActive
         val wasBench = benchmarkOnlyActive
@@ -1692,6 +1729,8 @@ class SolStreamService : AccessibilityService() {
                 val earlyWifi = wifiLock
                 wifiLock = null
                 try { if (earlyWifi?.isHeld == true) earlyWifi.release() } catch (_: Exception) {}
+                unregisterFastNetworkHandoverWatcher()
+                resetTransientSessionTrackers()
                 try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
                 DiagnosticsLogger.log("START_ABORT", "Broadcast startup cancelled mid-init ($reason).")
                 notifyDashboardStateChanged()
@@ -1733,11 +1772,19 @@ class SolStreamService : AccessibilityService() {
         } else {
             "N/A"
         }
-        saveReportToLocalArchive(
-            context = this,
-            header = "${snap.label} (${snap.durationMinutes}m • Peak $peakTempTag)",
-            body = fullReport
-        )
+        val reportHeader = "${snap.label} (${snap.durationMinutes}m • Peak $peakTempTag)"
+        val appCtx = applicationContext
+        if (saveSyncOnDestroy) {
+            saveReportToLocalArchive(appCtx, reportHeader, fullReport)
+        } else {
+            // SolStorageGuard™ async atomic disk write (keeps Main Thread 100% free of fsync stalls)
+            Thread({
+                saveReportToLocalArchive(appCtx, reportHeader, fullReport)
+            }, "SolReportArchiveIo").apply {
+                isDaemon = true
+                start()
+            }
+        }
 
         cleanupResources()
         detachFloatingOverlayPill()
@@ -1758,6 +1805,7 @@ class SolStreamService : AccessibilityService() {
 
         val audioToClose = audioEngine
         audioEngine = null
+        audioToClose?.rtmpHandshakeReady = true
 
         val videoToClose = videoPipeline
         videoPipeline = null
@@ -1768,6 +1816,7 @@ class SolStreamService : AccessibilityService() {
         val wifiToRelease = wifiLock
         wifiLock = null
 
+        resetTransientSessionTrackers()
         videoToClose?.prepareForImmediateStop()
 
         for (aux in auxListToClose) {
@@ -1828,7 +1877,7 @@ class SolStreamService : AccessibilityService() {
         }
     }
 
-    // === 2s PING GUARD ABR 2.0 + SOLTEMPGUARD™ + 10s HARDWARE HEALTH CADENCE + 60s CHECKPOINT ===
+    // === 2s PING GUARD ABR 2.0 + SOLTEMPGUARD™ 2.0 (PID dT/dt) + 10s HEALTH CADENCE + 60s CHECKPOINT ===
     private fun runHealthAndRecoveryTick() {
         val nowElapsed = SystemClock.elapsedRealtime()
         val pollFullHealth = shouldPollFullHardwareHealth(lastHardwareHealthPollElapsedMs, nowElapsed)
@@ -1840,6 +1889,7 @@ class SolStreamService : AccessibilityService() {
             DiagnosticsLogger.recordDeviceHealthFromSnapshot(this, health)
             tempC = health.batteryTempC
             thermal = health.thermalStatus
+            tempVelocityTracker.recordSample(nowElapsed, tempC)
             if (shouldPromoteStartPowerToBypassPd(
                     currentStartLabel = DiagnosticsLogger.startPowerSourceLabel,
                     livePowerLabel = health.powerSourceLabel,
@@ -1857,8 +1907,8 @@ class SolStreamService : AccessibilityService() {
         }
         videoPipeline?.liveHudTempC = tempC
         val headroom = DiagnosticsLogger.lastThermalHeadroom
+        val heatingVelocity = tempVelocityTracker.lastVelocityCPerMin
 
-        // 60-second single-slot storage auto-checkpoint (survives OS memory/thermal kills without touching 9-slot history)
         if ((broadcastActive || benchmarkOnlyActive) && nowElapsed - lastCheckpointSavedElapsedMs >= 60_000L) {
             lastCheckpointSavedElapsedMs = nowElapsed
             val appCtx = applicationContext
@@ -1872,7 +1922,6 @@ class SolStreamService : AccessibilityService() {
             }
         }
 
-        // Measure per-process SolStream Studio CPU %
         val nowCpuMs = Process.getElapsedCpuTime()
         val deltaCpuMs = (nowCpuMs - prevProcessCpuTimeMs).coerceAtLeast(0L)
         val deltaWallMs = (nowElapsed - prevProcessSampleWallMs).coerceAtLeast(1L)
@@ -1963,10 +2012,7 @@ class SolStreamService : AccessibilityService() {
                     zeroThroughputStallTicks = 0
                 }
 
-                // 3-Stage Thermal Governor:
-                // Stage 1: SolTempGuard™ (MODERATE + headroom >= 0.88 + Avg QP in 1..15 for 6s -> -15% ceiling, 90s hold, sustained QP >= 22 exit)
-                // Stage 2: CFR-Safe Cool Mode (SEVERE -> locked 60 FPS CFR + 30 Hz capture + 1-tap BILINEAR + -35% ceiling)
-                // Stage 3: CRITICAL -> pause secondary companion first
+                // 3-Stage Modular SolTempGuard™ 2.0 Governor (PID dT/dt + API 35+ thresholds)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     if (thermal >= PowerManager.THERMAL_STATUS_SEVERE) {
                         if (thermal >= PowerManager.THERMAL_STATUS_CRITICAL &&
@@ -1987,9 +2033,9 @@ class SolStreamService : AccessibilityService() {
                         val physicallyCooledUnderStickySevere =
                             (autoThermalCoolModeActive || autoThermalNative30BitrateTrimActive) &&
                                 severeThermalEnteredElapsedMs > 0L &&
-                                (nowElapsed - severeThermalEnteredElapsedMs >= 90_000L) &&
+                                (nowElapsed - severeThermalEnteredElapsedMs >= SolThermalGovernor.MIN_HOLD_MS) &&
                                 tempC in 1.0f..42.6f &&
-                                (headroom < 0f || headroom <= 0.88f) &&
+                                (headroom < 0f || headroom <= deviceThermalThresholds.moderateEntryHeadroom) &&
                                 thermal == PowerManager.THERMAL_STATUS_SEVERE
 
                         if (physicallyCooledUnderStickySevere) {
@@ -2047,9 +2093,9 @@ class SolStreamService : AccessibilityService() {
                         }
                     } else if (thermal <= PowerManager.THERMAL_STATUS_MODERATE) {
                         val minCooldownHoldMet = severeThermalEnteredElapsedMs == 0L ||
-                            (nowElapsed - severeThermalEnteredElapsedMs >= 90_000L)
+                            (nowElapsed - severeThermalEnteredElapsedMs >= SolThermalGovernor.MIN_HOLD_MS)
                         val physicallyCooled = if (tempC > 1.0f) {
-                            tempC <= 42.8f && (headroom < 0f || headroom <= 0.88f)
+                            tempC <= 42.8f && (headroom < 0f || headroom <= deviceThermalThresholds.moderateEntryHeadroom)
                         } else {
                             thermal <= PowerManager.THERMAL_STATUS_LIGHT
                         }
@@ -2079,9 +2125,9 @@ class SolStreamService : AccessibilityService() {
                         }
                     }
 
-                    // Stage 1: SolTempGuard™ Predictive QP-Saturated Cushion (6s dwell, 90s min hold, sustained QP >= 22 exit, ABR/queue-safe)
+                    // Stage 1: SolTempGuard™ 2.0 Predictive QP-Saturated Cushion with PID dT/dt Velocity Damping
                     val anyStage2CoolActive = autoThermalCoolModeActive || autoThermalNative30BitrateTrimActive || manualCoolModeEnabled
-                    val tempGuardCushionBps = computeThermalBitrateCeilingBps(
+                    val tempGuardCushionBps = SolThermalGovernor.computeThermalBitrateCeilingBps(
                         maxConfiguredBps = maxConfiguredBitrateBps,
                         minAbrFloorBps = minAdaptiveBitrateBps,
                         native30FloorBps = computeNative30FpsSafeThermalFloorBps(),
@@ -2090,7 +2136,7 @@ class SolStreamService : AccessibilityService() {
                         tempGuardActive = true
                     )
                     val wasTempGuardActive = solTempGuardState.active
-                    val nextTempGuardState = evaluateSolTempGuardTransition(
+                    val nextTempGuardState = SolThermalGovernor.evaluateSolTempGuardTransition(
                         state = solTempGuardState,
                         nowElapsedMs = nowElapsed,
                         thermalStatus = thermal,
@@ -2100,27 +2146,31 @@ class SolStreamService : AccessibilityService() {
                         isLiveScene = (vPipe.activeSceneMode == "LIVE"),
                         activeBitrateBps = activeBitrateBps,
                         cushionedCeilingBps = tempGuardCushionBps,
-                        sendQueueFrames = qFrames
+                        sendQueueFrames = qFrames,
+                        heatingVelocityCPerMin = heatingVelocity,
+                        entryHeadroomThreshold = deviceThermalThresholds.moderateEntryHeadroom,
+                        exitHeadroomThreshold = deviceThermalThresholds.moderateExitHeadroom
                     )
                     solTempGuardState = nextTempGuardState
                     if (nextTempGuardState.active != wasTempGuardActive) {
                         if (nextTempGuardState.active) {
                             val cushionMbps = String.format(Locale.US, "%.1f", tempGuardCushionBps / 1_000_000.0)
+                            val velTag = String.format(Locale.US, "%+.2f°C/m", heatingVelocity)
                             DiagnosticsLogger.log(
                                 "TEMP_GUARD",
-                                "SolTempGuard™ cushioned saturated bitrate to $cushionMbps Mbps (-15% heat at QP ${DiagnosticsLogger.lastAverageQp}) to keep 60 FPS cool."
+                                "SolTempGuard™ 2.0 cushioned saturated bitrate to $cushionMbps Mbps (-15% heat at QP ${DiagnosticsLogger.lastAverageQp}, dT/dt=$velTag) to keep 60 FPS cool."
                             )
                         } else if (!anyStage2CoolActive) {
                             DiagnosticsLogger.log(
                                 "TEMP_GUARD",
-                                "SolTempGuard™ released cushion; restored 100% target bitrate ceiling."
+                                "SolTempGuard™ 2.0 released cushion; restored 100% target bitrate ceiling."
                             )
                         }
                     }
                 }
 
                 val anyCoolModeActive = autoThermalCoolModeActive || autoThermalNative30BitrateTrimActive || manualCoolModeEnabled
-                val newThermalCeilingBps = computeThermalBitrateCeilingBps(
+                val newThermalCeilingBps = SolThermalGovernor.computeThermalBitrateCeilingBps(
                     maxConfiguredBps = maxConfiguredBitrateBps,
                     minAbrFloorBps = minAdaptiveBitrateBps,
                     native30FloorBps = computeNative30FpsSafeThermalFloorBps(),
@@ -2135,33 +2185,41 @@ class SolStreamService : AccessibilityService() {
                     val steppingDown = newThermalCeilingBps < prevAppliedCeilingBps
                     lastAppliedThermalCeilingBps = newThermalCeilingBps
 
+                    val compRatio = when {
+                        anyCoolModeActive && activeNegotiatedFps > 30 -> 65
+                        anyCoolModeActive -> 75
+                        solTempGuardActive -> 85
+                        else -> 100
+                    }
+                    vPipe.setCompanionBitrateOnFly(max(1_200_000, (maxConfiguredCompanionBps * compRatio) / 100))
+
                     if (steppingDown) {
-                        if (activeBitrateBps > newThermalCeilingBps) {
-                            activeBitrateBps = newThermalCeilingBps
+                        val nextEffective = SolThermalGovernor.arbitrateEffectiveBitrateBps(
+                            maxConfiguredBitrateBps,
+                            abrTargetBitrateBps,
+                            newThermalCeilingBps
+                        )
+                        if (nextEffective < activeBitrateBps) {
+                            activeBitrateBps = nextEffective
                             if (vPipe.activeSceneMode == "LIVE") {
                                 vPipe.setBitrateOnFly(activeBitrateBps)
                             }
                         }
-                        val compRatio = when {
-                            anyCoolModeActive && activeNegotiatedFps > 30 -> 65
-                            anyCoolModeActive -> 75
-                            solTempGuardActive -> 85
-                            else -> 100
-                        }
-                        val scaledCompBps = max(1_200_000, (maxConfiguredCompanionBps * compRatio) / 100)
-                        vPipe.setCompanionBitrateOnFly(scaledCompBps)
-                    } else {
-                        val compRatio = if (solTempGuardActive) 85 else 100
-                        vPipe.setCompanionBitrateOnFly(max(1_200_000, (maxConfiguredCompanionBps * compRatio) / 100))
-                        if (shouldRestoreBitrateOnThermalCeilingRelease(
-                                adaptiveBitrateEnabled = activeSettings.adaptiveBitrate,
-                                activeBitrateBps = activeBitrateBps,
-                                prevCeilingBps = prevAppliedCeilingBps,
-                                droppedDelta = droppedDelta,
-                                qFrames = qFrames
-                            )
-                        ) {
-                            activeBitrateBps = newThermalCeilingBps
+                    } else if (SolThermalGovernor.shouldRestoreBitrateOnThermalCeilingRelease(
+                            adaptiveBitrateEnabled = activeSettings.adaptiveBitrate,
+                            activeBitrateBps = activeBitrateBps,
+                            prevCeilingBps = prevAppliedCeilingBps,
+                            droppedDelta = droppedDelta,
+                            qFrames = qFrames
+                        )
+                    ) {
+                        val nextEffective = SolThermalGovernor.arbitrateEffectiveBitrateBps(
+                            maxConfiguredBitrateBps,
+                            abrTargetBitrateBps,
+                            newThermalCeilingBps
+                        )
+                        if (nextEffective != activeBitrateBps) {
+                            activeBitrateBps = nextEffective
                             if (vPipe.activeSceneMode == "LIVE") {
                                 vPipe.setBitrateOnFly(activeBitrateBps)
                             }
@@ -2169,7 +2227,7 @@ class SolStreamService : AccessibilityService() {
                     }
                 }
 
-                // Queue-Aware Ping Guard ABR 2.0 (strictly bounded by activeThermalCeilingBps so it never fights SolTempGuard™)
+                // Queue-Aware Ping Guard ABR 2.0 (Single-Owner Arbitration: never fights SolTempGuard™ or 400 kbps floor)
                 if (activeSettings.adaptiveBitrate && rtmpConnected && vPipe.activeSceneMode == "LIVE") {
                     val queueCongested = (qCap > 0 && qFrames > (qCap * 35) / 100) ||
                         (qFrames > 35) ||
@@ -2185,9 +2243,15 @@ class SolStreamService : AccessibilityService() {
 
                     if (queueCongested) {
                         calmTicksCount = 0
-                        val reduced = max(minAdaptiveBitrateBps, (activeBitrateBps * 82) / 100)
-                        if (reduced < activeBitrateBps) {
-                            activeBitrateBps = reduced
+                        val reducedAbr = max(minAdaptiveBitrateBps, (activeBitrateBps * 82) / 100)
+                        abrTargetBitrateBps = min(abrTargetBitrateBps, reducedAbr)
+                        val nextEffective = SolThermalGovernor.arbitrateEffectiveBitrateBps(
+                            maxConfiguredBitrateBps,
+                            abrTargetBitrateBps,
+                            activeThermalCeilingBps
+                        )
+                        if (nextEffective < activeBitrateBps) {
+                            activeBitrateBps = nextEffective
                             vPipe.setBitrateOnFly(activeBitrateBps)
                             if (qFrames > 55 || droppedDelta > 8L) {
                                 SolRtmpTelemetryBridge.clearCacheSafely(client)
@@ -2203,19 +2267,104 @@ class SolStreamService : AccessibilityService() {
                         calmTicksCount++
                         if (calmTicksCount >= 3) {
                             calmTicksCount = 0
-                            val recovered = min(activeThermalCeilingBps, activeBitrateBps + 1_500_000)
-                            if (recovered > activeBitrateBps) {
-                                activeBitrateBps = recovered
+                            abrTargetBitrateBps = min(maxConfiguredBitrateBps, max(abrTargetBitrateBps, activeBitrateBps) + 1_500_000)
+                            val nextEffective = SolThermalGovernor.arbitrateEffectiveBitrateBps(
+                                maxConfiguredBitrateBps,
+                                abrTargetBitrateBps,
+                                activeThermalCeilingBps
+                            )
+                            if (nextEffective > activeBitrateBps) {
+                                activeBitrateBps = nextEffective
                                 vPipe.setBitrateOnFly(activeBitrateBps)
                             }
                         }
                     }
+                } else if (!activeSettings.adaptiveBitrate) {
+                    abrTargetBitrateBps = maxConfiguredBitrateBps
                 }
             }
         }
 
         pillController?.updateTelemetry()
         notifyDashboardStateChanged()
+    }
+
+    // === SOLSHIELD™ TWO-STAGE SECURITY ALERT SLATE & GHOST TOUCH-THROUGH NOTIFICATION HOOKS ===
+
+    fun triggerSecurityAlertSlate(
+        headline: String = "DEVICE INTEGRITY ALERT",
+        subtitle: String = "RUNNING COUNTERMEASURES • AUTO-SAFETY INITIATING • VIEWERS PLEASE STAND BY"
+    ) {
+        val vPipe = videoPipeline ?: return
+        val prevScene = vPipe.activeSceneMode
+        vPipe.securityAlertHeadline = headline
+        vPipe.securityAlertSubtitle = subtitle
+        vPipe.setSceneMode("SECURITY_ALERT")
+        audioEngine?.streamSceneIsLive = false
+        val dsp = audioEngine?.micDsp
+        if (dsp != null) {
+            if (prevScene == "LIVE") {
+                micWasMutedBeforeSceneSwitch = dsp.streamMicMuted
+            }
+            dsp.streamMicMuted = true
+            vPipe.liveVoiceSpeaking = false
+        }
+        vPipe.setBitrateOnFly(min(activeBitrateBps, 1_500_000))
+        pillController?.refreshExpandedControls()
+        pillController?.updateTelemetry()
+        notifyDashboardStateChanged()
+    }
+
+    fun transitionSecurityAlertToBrb() {
+        val vPipe = videoPipeline ?: return
+        vPipe.setSceneMode("BRB")
+        audioEngine?.streamSceneIsLive = false
+        audioEngine?.micDsp?.streamMicMuted = true
+        vPipe.liveVoiceSpeaking = false
+        vPipe.setBitrateOnFly(min(activeBitrateBps, 1_500_000))
+        pillController?.refreshExpandedControls()
+        pillController?.updateTelemetry()
+        notifyDashboardStateChanged()
+    }
+
+    fun restoreLiveFromSecurityAlert() {
+        val vPipe = videoPipeline ?: return
+        vPipe.setSceneMode("LIVE")
+        audioEngine?.streamSceneIsLive = true
+        audioEngine?.micDsp?.streamMicMuted = micWasMutedBeforeSceneSwitch
+        vPipe.setBitrateOnFly(activeBitrateBps)
+        pillController?.refreshExpandedControls()
+        pillController?.updateTelemetry()
+        notifyDashboardStateChanged()
+    }
+
+    internal fun setPillTouchThroughState(enabled: Boolean) {
+        if (pillTouchThroughActive == enabled) return
+        pillTouchThroughActive = enabled
+        if (broadcastActive || benchmarkOnlyActive) {
+            val statusLine = if (enabled) {
+                "LIVE (Ghost Touch-Through ON — Tap 'Unlock Pill' below to interact)"
+            } else {
+                "LIVE: ${activeNegotiatedWidth}x${activeNegotiatedHeight}@${activeNegotiatedFps}"
+            }
+            updateStreamNotification(statusLine)
+        }
+    }
+
+    private fun restorePillTouchFromNotification() {
+        pillTouchThroughActive = false
+        pillController?.let { ctrl ->
+            try {
+                val m = ctrl.javaClass.getDeclaredMethod("setGhostTouchThrough", Boolean::class.javaPrimitiveType)
+                m.isAccessible = true
+                m.invoke(ctrl, false)
+            } catch (_: Throwable) {
+            }
+        }
+        if (broadcastActive || benchmarkOnlyActive) {
+            updateStreamNotification("LIVE: ${activeNegotiatedWidth}x${activeNegotiatedHeight}@${activeNegotiatedFps}")
+        }
+        Toast.makeText(this, "Floating Pill unlocked!", Toast.LENGTH_SHORT).show()
     }
 
     private fun updateEffectiveKeyboardBlurState() {
@@ -2243,6 +2392,7 @@ class SolStreamService : AccessibilityService() {
     private fun detachFloatingOverlayPill() {
         val ctrl = pillController ?: return
         pillController = null
+        pillTouchThroughActive = false
         ctrl.detach()
     }
 
@@ -2316,9 +2466,10 @@ class SolStreamService : AccessibilityService() {
             )
             if (requestedBps != maxConfiguredBitrateBps) {
                 maxConfiguredBitrateBps = requestedBps
+                abrTargetBitrateBps = requestedBps
                 minAdaptiveBitrateBps = computeDynamicAbrFloorBps(maxConfiguredBitrateBps)
                 val anyCoolNow = autoThermalCoolModeActive || autoThermalNative30BitrateTrimActive || manualCoolModeEnabled
-                val newCeiling = computeThermalBitrateCeilingBps(
+                val newCeiling = SolThermalGovernor.computeThermalBitrateCeilingBps(
                     maxConfiguredBps = maxConfiguredBitrateBps,
                     minAbrFloorBps = minAdaptiveBitrateBps,
                     native30FloorBps = computeNative30FpsSafeThermalFloorBps(),
@@ -2328,7 +2479,11 @@ class SolStreamService : AccessibilityService() {
                 )
                 activeThermalCeilingBps = newCeiling
                 lastAppliedThermalCeilingBps = newCeiling
-                activeBitrateBps = min(requestedBps, newCeiling)
+                activeBitrateBps = SolThermalGovernor.arbitrateEffectiveBitrateBps(
+                    maxConfiguredBitrateBps,
+                    abrTargetBitrateBps,
+                    newCeiling
+                )
                 if (vPipe.activeSceneMode == "LIVE") {
                     vPipe.setBitrateOnFly(activeBitrateBps)
                     activeBitrateBps = vPipe.currentBitrateBps
@@ -2340,7 +2495,7 @@ class SolStreamService : AccessibilityService() {
         DiagnosticsLogger.activeOverlaysDesc = buildActiveOverlaysSummary(safe)
         audioEngine?.let {
             DiagnosticsLogger.activeAudioDspDesc =
-                "${it.micDsp.voiceGenderProfile}/${it.micDsp.voicePreset} • ${it.micDsp.activeDenoiserSummary} • ${safe.audioBitrateKbps}k AAC"
+                "${it.micDsp.voiceGenderProfile}/${it.micDsp.voicePreset} • ${it.micDsp.activeDenoiserSummary} • ${activeAudioBitrateKbps}k AAC"
         }
         pillController?.refreshExpandedControls()
         notifyDashboardStateChanged()
@@ -2711,22 +2866,33 @@ class SolStreamService : AccessibilityService() {
         val nextIdx = (closestIdx + dir).coerceIn(0, stepsKbps.lastIndex)
         val nextKbps = stepsKbps[nextIdx]
 
-        val vPipe = videoPipeline
-        if (vPipe != null) {
-            if (vPipe.activeSceneMode == "LIVE") {
-                vPipe.setBitrateOnFly(nextKbps * 1000)
-                activeBitrateBps = vPipe.currentBitrateBps
-            } else {
-                activeBitrateBps = nextKbps * 1000
-            }
-        } else {
-            activeBitrateBps = nextKbps * 1000
-        }
-        maxConfiguredBitrateBps = activeBitrateBps
-        activeThermalCeilingBps = activeBitrateBps
-        lastAppliedThermalCeilingBps = activeBitrateBps
+        val requestedBps = nextKbps * 1000
+        maxConfiguredBitrateBps = requestedBps
+        abrTargetBitrateBps = requestedBps
         minAdaptiveBitrateBps = computeDynamicAbrFloorBps(maxConfiguredBitrateBps)
-        saveAndPushSettings(activeSettings.copy(targetBitrateKbps = activeBitrateBps / 1000))
+        val anyCoolNow = autoThermalCoolModeActive || autoThermalNative30BitrateTrimActive || manualCoolModeEnabled
+        val newCeiling = SolThermalGovernor.computeThermalBitrateCeilingBps(
+            maxConfiguredBps = maxConfiguredBitrateBps,
+            minAbrFloorBps = minAdaptiveBitrateBps,
+            native30FloorBps = computeNative30FpsSafeThermalFloorBps(),
+            activeNegotiatedFps = activeNegotiatedFps,
+            coolModeActive = anyCoolNow,
+            tempGuardActive = solTempGuardActive
+        )
+        activeThermalCeilingBps = newCeiling
+        lastAppliedThermalCeilingBps = newCeiling
+        activeBitrateBps = SolThermalGovernor.arbitrateEffectiveBitrateBps(
+            maxConfiguredBitrateBps,
+            abrTargetBitrateBps,
+            newCeiling
+        )
+
+        val vPipe = videoPipeline
+        if (vPipe != null && vPipe.activeSceneMode == "LIVE") {
+            vPipe.setBitrateOnFly(activeBitrateBps)
+            activeBitrateBps = vPipe.currentBitrateBps
+        }
+        saveAndPushSettings(activeSettings.copy(targetBitrateKbps = requestedBps / 1000))
     }
 
     private fun toggleAbrLive() =
@@ -2742,7 +2908,7 @@ class SolStreamService : AccessibilityService() {
         } else {
             0
         }
-        if (shouldBlockManual30FpsRelease(
+        if (SolThermalGovernor.shouldBlockManual30FpsRelease(
                 requestingThrottleOff = !newCoolState,
                 autoThermalActive = autoThermalCoolModeActive || autoThermalNative30BitrateTrimActive,
                 currentThermalStatus = liveThermal
@@ -2762,7 +2928,7 @@ class SolStreamService : AccessibilityService() {
 
         manualCoolModeEnabled = newCoolState
         if (newCoolState) {
-            solTempGuardState = SolTempGuardState()
+            solTempGuardState = SolThermalGovernor.TempGuardState()
         } else {
             autoThermalCoolModeActive = false
             autoThermalNative30BitrateTrimActive = false
@@ -2771,7 +2937,7 @@ class SolStreamService : AccessibilityService() {
         vPipe.thermalThrottle30Fps = newCoolState && activeNegotiatedFps > 30
 
         val prevCeiling = lastAppliedThermalCeilingBps
-        val newCeiling = computeThermalBitrateCeilingBps(
+        val newCeiling = SolThermalGovernor.computeThermalBitrateCeilingBps(
             maxConfiguredBps = maxConfiguredBitrateBps,
             minAbrFloorBps = minAdaptiveBitrateBps,
             native30FloorBps = computeNative30FpsSafeThermalFloorBps(),
@@ -2782,11 +2948,19 @@ class SolStreamService : AccessibilityService() {
         activeThermalCeilingBps = newCeiling
         lastAppliedThermalCeilingBps = newCeiling
         if (newCoolState) {
-            activeBitrateBps = min(activeBitrateBps, newCeiling)
+            activeBitrateBps = SolThermalGovernor.arbitrateEffectiveBitrateBps(
+                maxConfiguredBitrateBps,
+                abrTargetBitrateBps,
+                newCeiling
+            )
         } else {
             val wasThermalCapped = activeBitrateBps >= (prevCeiling - 100_000)
             if (!activeSettings.adaptiveBitrate || wasThermalCapped) {
-                activeBitrateBps = newCeiling
+                activeBitrateBps = SolThermalGovernor.arbitrateEffectiveBitrateBps(
+                    maxConfiguredBitrateBps,
+                    abrTargetBitrateBps,
+                    newCeiling
+                )
             }
         }
         if (vPipe.activeSceneMode == "LIVE") {
@@ -2836,7 +3010,6 @@ class SolStreamService : AccessibilityService() {
             }
             return
         }
-        // 1. Push SPS/PPS/VPS BEFORE flipping rtmpConnected = true
         val sps = cachedSps
         if (sps != null) {
             try {
@@ -2848,11 +3021,12 @@ class SolStreamService : AccessibilityService() {
             } catch (_: Exception) {
             }
         }
-        // 2. Arm First-Keyframe Connect Gate & request an immediate IDR frame BEFORE accepting live packets
         firstKeyframeGateEnteredElapsedMs = SystemClock.elapsedRealtime()
         awaitingFirstKeyframeOnPrimary = true
         videoPipeline?.requestSyncFrame()
 
+        // Release AAC startup handshake gate now that primary RTMPS ingest is live
+        audioEngine?.rtmpHandshakeReady = true
         rtmpConnected = true
         rtmpConnectedSinceElapsedMs = SystemClock.elapsedRealtime()
         zeroThroughputStallTicks = 0
@@ -2984,11 +3158,23 @@ class SolStreamService : AccessibilityService() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val clipIntent = Intent(this, SolStreamService::class.java).apply { action = ACTION_MARK_CLIP }
-        val clipPending = PendingIntent.getService(
-            this, 13, clipIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
+        val thirdActionLabel: String
+        val thirdPending: PendingIntent
+        if (pillTouchThroughActive) {
+            val unlockIntent = Intent(this, SolStreamService::class.java).apply { action = ACTION_RESTORE_PILL_TOUCH }
+            thirdActionLabel = "Unlock Pill"
+            thirdPending = PendingIntent.getService(
+                this, 14, unlockIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        } else {
+            val clipIntent = Intent(this, SolStreamService::class.java).apply { action = ACTION_MARK_CLIP }
+            thirdActionLabel = "★ Clip"
+            thirdPending = PendingIntent.getService(
+                this, 13, clipIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        }
 
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
@@ -2997,7 +3183,7 @@ class SolStreamService : AccessibilityService() {
             Notification.Builder(this)
         }
 
-        // Exactly 3 safe notification actions (Mute Mic, Scene/BRB, ★ Clip) — no accidental Stop in shade
+        // Exactly 3 safe notification actions (Mute Mic, Scene/BRB, ★ Clip / Unlock Pill) — no accidental Stop in shade
         return builder
             .setSmallIcon(R.drawable.ic_stat_stream)
             .setContentTitle("SolStream Studio • ${DiagnosticsLogger.ENGINE_VERSION}")
@@ -3006,7 +3192,7 @@ class SolStreamService : AccessibilityService() {
             .setOngoing(true)
             .addAction(Notification.Action.Builder(null, "Mute Mic", mutePending).build())
             .addAction(Notification.Action.Builder(null, "Scene/BRB", brbPending).build())
-            .addAction(Notification.Action.Builder(null, "★ Clip", clipPending).build())
+            .addAction(Notification.Action.Builder(null, thirdActionLabel, thirdPending).build())
             .build()
     }
 
@@ -3025,6 +3211,7 @@ class SolStreamService : AccessibilityService() {
         const val ACTION_TOGGLE_MIC_MUTE = "com.solgaming.solstreamstudio.ACTION_TOGGLE_MIC_MUTE"
         const val ACTION_TOGGLE_BRB = "com.solgaming.solstreamstudio.ACTION_TOGGLE_BRB"
         const val ACTION_MARK_CLIP = "com.solgaming.solstreamstudio.ACTION_MARK_CLIP"
+        const val ACTION_RESTORE_PILL_TOUCH = "com.solgaming.solstreamstudio.ACTION_RESTORE_PILL_TOUCH"
 
         const val EXTRA_RESULT_CODE = "extra_result_code"
         const val EXTRA_RESULT_DATA = "extra_result_data"
@@ -3038,10 +3225,10 @@ class SolStreamService : AccessibilityService() {
         internal const val HARDWARE_HEALTH_POLL_INTERVAL_MS = 10_000L
         internal const val BYPASS_PD_START_RECHECK_WINDOW_MS = 30_000L
 
-        internal const val SOL_TEMP_GUARD_ENTRY_STREAK_TICKS = 3      // 3 x 2s = 6s entry dwell
-        internal const val SOL_TEMP_GUARD_EXIT_QP_STREAK_TICKS = 3    // 3 x 2s = 6s sustained QP >= 22 exit
-        internal const val SOL_TEMP_GUARD_MIN_HOLD_MS = 90_000L       // 90s minimum hold once engaged (except < MODERATE)
-        internal const val SOL_TEMP_GUARD_MAX_ENTRY_QUEUE_FRAMES = 20 // never engage during Wi-Fi queue buildup
+        internal const val SOL_TEMP_GUARD_ENTRY_STREAK_TICKS = SolThermalGovernor.ENTRY_STREAK_TICKS
+        internal const val SOL_TEMP_GUARD_EXIT_QP_STREAK_TICKS = SolThermalGovernor.EXIT_QP_STREAK_TICKS
+        internal const val SOL_TEMP_GUARD_MIN_HOLD_MS = SolThermalGovernor.MIN_HOLD_MS
+        internal const val SOL_TEMP_GUARD_MAX_ENTRY_QUEUE_FRAMES = SolThermalGovernor.MAX_ENTRY_QUEUE_FRAMES
 
         internal data class SolTempGuardState(
             val active: Boolean = false,
@@ -3098,10 +3285,22 @@ class SolStreamService : AccessibilityService() {
         }
 
         /**
-         * 10-second full hardware health polling gate (v1.6.7+):
-         * Cuts BatteryManager + ActivityManager.getMemoryInfo Binder IPCs by -80%..90% while keeping
-         * network queue, Ping Guard ABR, and thermal status checks on the fast 2s cadence.
+         * Weak-4G 360p/480p Audio Budget Guard:
+         * Caps AAC to 96 kbps (< 1.0 Mbps video) or 128 kbps (1.0–1.49 Mbps video) strictly on
+         * 360p/480p streams so audio never starves video; keeps YouTube 320 kbps AAC untouched
+         * on 720p/1080p/1440p/4K or >= 1.5 Mbps streams.
          */
+        internal fun resolveWeak4gAudioBitrateKbps(
+            requestedAudioKbps: Int,
+            videoShortSidePx: Int,
+            videoBitrateKbps: Int
+        ): Int {
+            val safeReq = requestedAudioKbps.coerceIn(64, 320)
+            if (videoShortSidePx > 480 || videoBitrateKbps >= 1500) return safeReq
+            val cap = if (videoBitrateKbps < 1000) 96 else 128
+            return min(safeReq, cap)
+        }
+
         internal fun shouldPollFullHardwareHealth(
             lastPollElapsedMs: Long,
             nowElapsedMs: Long,
@@ -3111,11 +3310,6 @@ class SolStreamService : AccessibilityService() {
             return (nowElapsedMs - lastPollElapsedMs) >= intervalMs
         }
 
-        /**
-         * Corrects Samsung Game Booster's brief dashboard-foreground "AC Fast Power" reading once
-         * the player switches back into their game and USB-PD Bypass Charging engages within 30s.
-         * Never alters genuine "Battery" starts.
-         */
         internal fun shouldPromoteStartPowerToBypassPd(
             currentStartLabel: String,
             livePowerLabel: String,
@@ -3127,14 +3321,6 @@ class SolStreamService : AccessibilityService() {
                 livePowerLabel == "Bypass Charging (USB-PD)"
         }
 
-        /**
-         * Stage 1 SolTempGuard™ Predictive QP-Saturated Cushion (v1.6.8 anti-flap hysteresis):
-         * - Immediate release if Stage 2 Cool Mode activates, thermal drops below MODERATE, or avgQp is unavailable (Android 10-12).
-         * - Entry requires 3 consecutive 2s ticks (6s) of MODERATE+ && headroom >= 0.88 && avgQp in 1..15 && LIVE scene
-         *   && sendQueueFrames <= 20 && activeBitrateBps > cushionedCeilingBps (never triggers while ABR is already lower).
-         * - Once engaged, holds for at least 90s (except immediate < MODERATE cool release), then exits only if
-         *   headroom < 0.82 or avgQp >= 22 persists for 3 consecutive 2s ticks (6s).
-         */
         internal fun evaluateSolTempGuardTransition(
             state: SolTempGuardState,
             nowElapsedMs: Long,
@@ -3147,74 +3333,45 @@ class SolStreamService : AccessibilityService() {
             cushionedCeilingBps: Int,
             sendQueueFrames: Int
         ): SolTempGuardState {
-            if (severeCoolModeActive || thermalStatus < PowerManager.THERMAL_STATUS_MODERATE || avgQp !in 1..63) {
-                return SolTempGuardState()
-            }
-
-            if (!state.active) {
-                val entryOk = isLiveScene &&
-                    headroomRatio >= 0.88f &&
-                    avgQp <= 15 &&
-                    sendQueueFrames <= SOL_TEMP_GUARD_MAX_ENTRY_QUEUE_FRAMES &&
-                    activeBitrateBps > cushionedCeilingBps
-                if (!entryOk) {
-                    return SolTempGuardState()
-                }
-                val nextStreak = state.entryStreak + 1
-                return if (nextStreak >= SOL_TEMP_GUARD_ENTRY_STREAK_TICKS) {
-                    SolTempGuardState(
-                        active = true,
-                        enteredElapsedMs = nowElapsedMs,
-                        entryStreak = 0,
-                        highQpStreak = 0
-                    )
-                } else {
-                    SolTempGuardState(
-                        active = false,
-                        enteredElapsedMs = 0L,
-                        entryStreak = nextStreak,
-                        highQpStreak = 0
-                    )
-                }
-            }
-
-            val nextHighQpStreak = if (avgQp >= 22) state.highQpStreak + 1 else 0
-            val holdElapsedMs = (nowElapsedMs - state.enteredElapsedMs).coerceAtLeast(0L)
-            val minHoldMet = holdElapsedMs >= SOL_TEMP_GUARD_MIN_HOLD_MS
-            val shouldRelease = minHoldMet &&
-                (headroomRatio < 0.82f || nextHighQpStreak >= SOL_TEMP_GUARD_EXIT_QP_STREAK_TICKS)
-            return if (shouldRelease) {
-                SolTempGuardState()
-            } else {
-                state.copy(
-                    active = true,
-                    entryStreak = 0,
-                    highQpStreak = nextHighQpStreak
-                )
-            }
+            val res = SolThermalGovernor.evaluateSolTempGuardTransition(
+                state = SolThermalGovernor.TempGuardState(
+                    active = state.active,
+                    enteredElapsedMs = state.enteredElapsedMs,
+                    entryStreak = state.entryStreak,
+                    highQpStreak = state.highQpStreak
+                ),
+                nowElapsedMs = nowElapsedMs,
+                thermalStatus = thermalStatus,
+                headroomRatio = headroomRatio,
+                avgQp = avgQp,
+                severeCoolModeActive = severeCoolModeActive,
+                isLiveScene = isLiveScene,
+                activeBitrateBps = activeBitrateBps,
+                cushionedCeilingBps = cushionedCeilingBps,
+                sendQueueFrames = sendQueueFrames
+            )
+            return SolTempGuardState(
+                active = res.active,
+                enteredElapsedMs = res.enteredElapsedMs,
+                entryStreak = res.entryStreak,
+                highQpStreak = res.highQpStreak
+            )
         }
 
-        /**
-         * Prevents thermal ceiling release from spiking bitrate upward over an active Ping Guard ABR throttle:
-         * when ABR is enabled, only restore immediately if bitrate was actually capped by the previous thermal ceiling.
-         */
         internal fun shouldRestoreBitrateOnThermalCeilingRelease(
             adaptiveBitrateEnabled: Boolean,
             activeBitrateBps: Int,
             prevCeilingBps: Int,
             droppedDelta: Long,
             qFrames: Int
-        ): Boolean {
-            if (!adaptiveBitrateEnabled) return true
-            val wasThermalCapped = activeBitrateBps >= (prevCeilingBps - 100_000)
-            return wasThermalCapped && droppedDelta == 0L && qFrames <= 5
-        }
+        ): Boolean = SolThermalGovernor.shouldRestoreBitrateOnThermalCeilingRelease(
+            adaptiveBitrateEnabled = adaptiveBitrateEnabled,
+            activeBitrateBps = activeBitrateBps,
+            prevCeilingBps = prevCeilingBps,
+            droppedDelta = droppedDelta,
+            qFrames = qFrames
+        )
 
-        /**
-         * Unified Thermal Bitrate Ceiling Calculator (v1.6.6+):
-         * Routes BOTH Stage 1 SolTempGuard™ (-15%) and Stage 2 CFR-Safe Cool Mode (-35% on 60 FPS,
-         * -25% on native 30 FPS) into activeThermalCeilingBps so Ping Guard ABR 2.0 never fights cooling.
-         */
         internal fun computeThermalBitrateCeilingBps(
             maxConfiguredBps: Int,
             minAbrFloorBps: Int,
@@ -3222,27 +3379,15 @@ class SolStreamService : AccessibilityService() {
             activeNegotiatedFps: Int,
             coolModeActive: Boolean,
             tempGuardActive: Boolean
-        ): Int {
-            return when {
-                coolModeActive && activeNegotiatedFps > 30 ->
-                    max(minAbrFloorBps, (maxConfiguredBps * 65) / 100)
-                coolModeActive -> {
-                    if (maxConfiguredBps > native30FloorBps) {
-                        max(native30FloorBps, (maxConfiguredBps * 75) / 100)
-                    } else {
-                        maxConfiguredBps
-                    }
-                }
-                tempGuardActive ->
-                    max(minAbrFloorBps, (maxConfiguredBps * 85) / 100)
-                else -> maxConfiguredBps
-            }
-        }
+        ): Int = SolThermalGovernor.computeThermalBitrateCeilingBps(
+            maxConfiguredBps = maxConfiguredBps,
+            minAbrFloorBps = minAbrFloorBps,
+            native30FloorBps = native30FloorBps,
+            activeNegotiatedFps = activeNegotiatedFps,
+            coolModeActive = coolModeActive,
+            tempGuardActive = tempGuardActive
+        )
 
-        /**
-         * Distinguishes offline device DNS failures (Wi-Fi died before 5G took over) from genuine
-         * YouTube Primary ingest failures so offline retries never falsely lock onto Backup Server.
-         */
         internal fun isOfflineDnsResolveFailure(reason: String): Boolean {
             val low = reason.lowercase(Locale.US)
             return low.contains("unable to resolve host") ||
@@ -3263,11 +3408,6 @@ class SolStreamService : AccessibilityService() {
             return nonDnsReconnectCount >= 2
         }
 
-        /**
-         * First-Keyframe Connect Gate release decision:
-         * Opens immediately on a verified keyframe, or fails open after 2.5s so exotic/AV1
-         * encoders can never stall black.
-         */
         internal fun shouldReleaseFirstKeyframeGate(
             isKeyFrame: Boolean,
             elapsedWaitingMs: Long
@@ -3275,11 +3415,6 @@ class SolStreamService : AccessibilityService() {
             return isKeyFrame || elapsedWaitingMs >= FIRST_KEYFRAME_GATE_TIMEOUT_MS
         }
 
-        /**
-         * Zero-allocation keyframe detector resilient against buggy MediaTek/OEM MediaCodec
-         * drivers that omit MediaCodec.BUFFER_FLAG_KEY_FRAME: checks the flag bitmask first,
-         * then peeks up to 256 bytes of Annex-B NAL headers without mutating buffer position.
-         */
         internal fun isKeyFrameByFlagOrNal(
             buf: ByteBuffer,
             info: MediaCodec.BufferInfo,
@@ -3324,11 +3459,11 @@ class SolStreamService : AccessibilityService() {
             requestingThrottleOff: Boolean,
             autoThermalActive: Boolean,
             currentThermalStatus: Int
-        ): Boolean {
-            return requestingThrottleOff &&
-                autoThermalActive &&
-                currentThermalStatus >= PowerManager.THERMAL_STATUS_SEVERE
-        }
+        ): Boolean = SolThermalGovernor.shouldBlockManual30FpsRelease(
+            requestingThrottleOff = requestingThrottleOff,
+            autoThermalActive = autoThermalActive,
+            currentThermalStatus = currentThermalStatus
+        )
 
         internal fun formatCompactCornerShortTag(corner: String): String {
             return when (corner.trim().uppercase(Locale.US)) {
@@ -3398,19 +3533,14 @@ class SolStreamService : AccessibilityService() {
         }
 
         internal fun saveReportToLocalArchive(context: Context, header: String, body: String) =
-            SolReportArchiveStore.saveReport(context, header, body)
+            SolSessionReportManager.saveReport(context, header, body)
 
         internal fun loadLocalReportArchive(context: Context): List<Pair<String, String>> =
-            SolReportArchiveStore.loadReports(context)
+            SolSessionReportManager.loadReportPairs(context)
 
         internal fun clearLocalReportArchive(context: Context) =
-            SolReportArchiveStore.clearReports(context)
+            SolSessionReportManager.clearReports(context)
 
-        /**
-         * Network-Adaptive RTMP Write Chunk Size:
-         * 65,535 bytes (64 KB) on Wi-Fi/Ethernet for major broadcast ingests (YouTube, Twitch, Kick)
-         * 4,096 bytes (4 KB) on Mobile Data/Cellular AND unknown custom RTMP relays
-         */
         internal fun resolveAdaptiveRtmpChunkSize(
             isWifiOrEthernet: Boolean,
             endpointUrl: String
