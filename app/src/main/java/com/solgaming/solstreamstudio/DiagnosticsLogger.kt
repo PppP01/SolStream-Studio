@@ -19,6 +19,7 @@ import android.os.Build
 import android.os.Debug
 import android.os.PowerManager
 import android.os.SystemClock
+import com.solgaming.solstreamstudio.diagnostics.SolSessionReportManager
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -92,6 +93,7 @@ data class BenchmarkSnapshot(
 
 object DiagnosticsLogger {
 
+    // Synchronized to v1.7.0 in Batch 4 alongside app/build.gradle.kts & legacy test assertions
     const val ENGINE_VERSION = "v1.6.8"
     const val RECONNECT_FRESH_WINDOW_MS = 180_000L // 3 minutes (60s checkpoint + OS restart headroom)
 
@@ -112,6 +114,7 @@ object DiagnosticsLogger {
     internal const val EXIT_REASON_FREEZER = 14
     internal const val EXIT_REASON_PACKAGE_STATE_CHANGE = 15
     internal const val EXIT_REASON_PACKAGE_UPDATED = 16
+    internal const val EXIT_REASON_MEMORY_LIMITER = SolSessionReportManager.EXIT_REASON_MEMORY_LIMITER // 17 (SDK 37.2 / Android 18)
     internal const val EXIT_REASON_ANOMALY = 18
 
     private const val MAX_EVENTS = 160
@@ -122,7 +125,7 @@ object DiagnosticsLogger {
     private const val KEY_LAST_CRASH = "last_uncaught_exception"
     private const val KEY_SAVED_CLIPS_JSON = "saved_stream_clips_json"
 
-    // Dedicated single-slot 60-second storage checkpoint (never pollutes the 9-slot session history)
+    // Legacy SharedPreferences checkpoint keys (read-fallback & cleanup only; v1.7.0 writes atomically via SolSessionReportManager)
     private const val KEY_LIVE_CHECKPOINT_ACTIVE = "live_checkpoint_active"
     private const val KEY_LIVE_CHECKPOINT_REPORT = "live_checkpoint_report_text"
     private const val KEY_LIVE_CHECKPOINT_LABEL = "live_checkpoint_label"
@@ -141,7 +144,6 @@ object DiagnosticsLogger {
     @Volatile private var lastAiClutchRealtimeMs: Long = 0L
     @Volatile private var finalMicStatusSnapshot: String = ""
 
-    // Cached sysfs SoC thermal zone indices (avoids repeating 26 SELinux-blocked stat() syscalls on Main Thread)
     @Volatile private var cachedSocThermalZones: IntArray = IntArray(0)
     @Volatile private var socThermalZonesProbed: Boolean = false
     @Volatile private var lastSocTempPollRealtimeMs: Long = 0L
@@ -150,8 +152,9 @@ object DiagnosticsLogger {
     @Volatile var sessionStartMs: Long = 0L
     @Volatile var sessionEndMs: Long = 0L
     @Volatile var isSessionFinalized: Boolean = false
+    @Volatile var activeSessionModeLabel: String = "Live Broadcast"
     @Volatile var activePipelineDesc: String = "Idle (Not Streaming)"
-    @Volatile var activeAudioDspDesc: String = "SolLuxe™ 3.0 Pure 32-Bit Float + Native C RNNoise"
+    @Volatile var activeAudioDspDesc: String = "SolLuxe™ 3.2 Pure 32-Bit Float + Native C RNNoise"
     @Volatile var activeSimulcastDesc: String = "Primary Only"
     @Volatile var activeOverlaysDesc: String = "None"
     @Volatile var startTempC: Float = 0f
@@ -174,6 +177,12 @@ object DiagnosticsLogger {
     @Volatile private var bitrateSamplesSumKbps: Long = 0L
     @Volatile private var bitrateSamplesCount: Long = 0L
     @Volatile var lastEncodedFps: Int = 0
+    @Volatile private var fpsSamplesSum: Long = 0L
+    @Volatile private var fpsSamplesCount: Long = 0L
+    @Volatile var lastOnePercentLowFps: Int = -1
+    @Volatile var lastPowerWatts: Float = -1f
+    @Volatile private var powerWattsSum: Double = 0.0
+    @Volatile private var powerWattsCount: Long = 0L
     @Volatile var freshCaptureFps: Int = 0
     @Volatile var repeatedFramesCount: Long = 0L
     @Volatile var lastAverageQp: Int = -1
@@ -205,18 +214,10 @@ object DiagnosticsLogger {
         return if (tempC > 0f) String.format(Locale.US, "%.1f°C", tempC) else "N/A"
     }
 
-    /**
-     * Prevents idle post-stop report views from overwriting locked end-of-stream power,
-     * thermal headroom, battery %, and heap metrics.
-     */
     internal fun shouldSampleHealthOnReport(isLive: Boolean): Boolean {
         return isLive || sessionStartMs == 0L || !isSessionFinalized
     }
 
-    /**
-     * Shows "COMPETITOR vs. SOLSTREAM" only when a competitor benchmark actually exists;
-     * otherwise labels the saved SolStream entry clearly as a previous SolStream session.
-     */
     internal fun resolveBenchmarkSectionHeader(hasCompetitorBenchmark: Boolean): String {
         return if (hasCompetitorBenchmark) {
             "--- COMPETITOR vs. SOLSTREAM BENCHMARK COMPARISON ---"
@@ -225,10 +226,6 @@ object DiagnosticsLogger {
         }
     }
 
-    /**
-     * Returns true when an unfinished live checkpoint was written recently enough to warrant
-     * showing the over-game Reconnect banner (allows a -15s guard for minor NTP clock syncs).
-     */
     internal fun isCheckpointFreshForReconnect(
         savedMs: Long,
         nowMs: Long,
@@ -240,8 +237,8 @@ object DiagnosticsLogger {
     }
 
     /**
-     * Translates an Android 11–17 ApplicationExitInfo record into a plain-English diagnostic verdict
-     * showing the exact kernel/OS kill reason, memory footprint at death, and 12-hour timestamp.
+     * Translates an Android 11–18 ApplicationExitInfo record into a plain-English diagnostic verdict
+     * including Android 17 QPR2 / 18 REASON_MEMORY_LIMITER (17) and One UI 9 <100 MB RSS LMKD analysis.
      */
     internal fun formatApplicationExitSummary(
         reason: Int,
@@ -255,6 +252,8 @@ object DiagnosticsLogger {
         val reasonText = when (reason) {
             EXIT_REASON_LOW_MEMORY ->
                 "Killed by Android Low Memory Killer (LMKD) — Game + OS filled device RAM"
+            EXIT_REASON_MEMORY_LIMITER ->
+                "Killed by Android 17/18 Memory Limiter (REASON_MEMORY_LIMITER — per-process RAM cap exceeded)"
             EXIT_REASON_SIGNALED -> {
                 if (status == 9) {
                     "Terminated by OS kernel signal SIGKILL (9) — Memory (LMKD) or OEM thermal/battery reaper"
@@ -308,12 +307,14 @@ object DiagnosticsLogger {
         val cleanDesc = redactSecrets(description?.trim().orEmpty()).take(120)
         val descStr = if (cleanDesc.isNotEmpty()) " | OS Detail: $cleanDesc" else ""
         val timeStr = if (timestampMs > 0L) " at ${formatWallClock12Hour(timestampMs, timeZone)}" else ""
-        return "$reasonText$timeStr$memStr$descStr"
+        val smartHint = if (reason == EXIT_REASON_LOW_MEMORY || reason == EXIT_REASON_MEMORY_LIMITER) {
+            SolSessionReportManager.buildLowFootprintLmkdHint(reason, rssKb, description)
+        } else {
+            ""
+        }
+        return "$reasonText$timeStr$memStr$descStr$smartHint"
     }
 
-    /**
-     * Compact 2–4 word kill cause label for the floating over-game Reconnect banner.
-     */
     internal fun formatShortKillReasonBannerHint(
         reason: Int,
         status: Int,
@@ -321,7 +322,7 @@ object DiagnosticsLogger {
     ): String {
         val descLow = description?.lowercase(Locale.US).orEmpty()
         return when {
-            descLow.contains("memorylimiter") -> "Android 17 RAM Limit"
+            reason == EXIT_REASON_MEMORY_LIMITER || descLow.contains("memorylimiter") -> "Android 17 RAM Limit"
             reason == EXIT_REASON_LOW_MEMORY || descLow.contains("lmk") -> "Low RAM (LMKD)"
             reason == EXIT_REASON_SIGNALED && status == 9 -> "OS SIGKILL / RAM"
             reason == EXIT_REASON_EXCESSIVE_RESOURCE_USAGE || descLow.contains("therm") -> "Thermal / CPU Limit"
@@ -335,10 +336,6 @@ object DiagnosticsLogger {
         }
     }
 
-    /**
-     * Reads the most recent Android 11+ ApplicationExitInfo record for this package.
-     * Safe no-op (returns null) on Android 10 (API 29) and requires zero permissions.
-     */
     fun readLastOsKillDiagnosis(context: Context): String? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
         return try {
@@ -359,9 +356,6 @@ object DiagnosticsLogger {
         }
     }
 
-    /**
-     * Reads a compact kill cause hint from Android 11+ ApplicationExitInfo for the over-game banner.
-     */
     fun readShortOsKillBannerHint(context: Context): String? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
         return try {
@@ -374,10 +368,6 @@ object DiagnosticsLogger {
         }
     }
 
-    /**
-     * Verifies a sysfs /sys/class/thermal/thermal_zoneN/type string represents a real CPU/SoC/GPU
-     * silicon sensor and explicitly rejects battery, charger, USB, skin, and RF sensors.
-     */
     internal fun isVerifiedSocThermalZoneType(rawType: String): Boolean {
         val t = rawType.trim().lowercase(Locale.US)
         if (t.isEmpty()) return false
@@ -387,11 +377,6 @@ object DiagnosticsLogger {
         return socMarkers.any { t.contains(it) }
     }
 
-    /**
-     * Parses sysfs thermal_zone temp readings reported in millidegrees (42500 -> 42.5°C),
-     * decidegrees (425 -> 42.5°C, up to 1150 -> 115.0°C), or whole degrees (42 -> 42.0°C).
-     * Returns -1f if out of range.
-     */
     internal fun parseThermalZoneTempC(rawValue: Long): Float {
         val degC = when {
             rawValue >= 10_000L -> rawValue / 1000.0f
@@ -406,6 +391,7 @@ object DiagnosticsLogger {
         sessionStartMs = 0L
         sessionEndMs = 0L
         isSessionFinalized = false
+        activeSessionModeLabel = "Live Broadcast"
         activeOverlaysDesc = "None"
         startTempC = 0f
         peakTempC = 0f
@@ -421,6 +407,13 @@ object DiagnosticsLogger {
         lastBitrateKbps = 0
         bitrateSamplesSumKbps = 0L
         bitrateSamplesCount = 0L
+        lastEncodedFps = 0
+        fpsSamplesSum = 0L
+        fpsSamplesCount = 0L
+        lastOnePercentLowFps = -1
+        lastPowerWatts = -1f
+        powerWattsSum = 0.0
+        powerWattsCount = 0L
         lastRttMs = -1L
         lastRttSourceLabel = ""
         events.clear()
@@ -467,6 +460,47 @@ object DiagnosticsLogger {
             bitrateSamplesSumKbps += kbps.toLong()
             bitrateSamplesCount++
         }
+        val fpsNow = lastEncodedFps
+        if (fpsNow > 0) {
+            fpsSamplesSum += fpsNow.toLong()
+            fpsSamplesCount++
+        }
+    }
+
+    @Synchronized
+    fun recordFpsSample(fps: Int) {
+        if (fps > 0) {
+            lastEncodedFps = fps
+            fpsSamplesSum += fps.toLong()
+            fpsSamplesCount++
+        }
+    }
+
+    @Synchronized
+    fun getSessionAverageFps(): Int {
+        return if (fpsSamplesCount > 0L) {
+            (fpsSamplesSum / fpsSamplesCount).toInt()
+        } else {
+            lastEncodedFps
+        }
+    }
+
+    @Synchronized
+    fun recordPowerWattsSample(watts: Float) {
+        if (watts.isFinite() && watts in 0.1f..30.0f) {
+            lastPowerWatts = watts
+            powerWattsSum += watts.toDouble()
+            powerWattsCount++
+        }
+    }
+
+    @Synchronized
+    fun getSessionAveragePowerWatts(): Float {
+        return if (powerWattsCount > 0L) {
+            (powerWattsSum / powerWattsCount.toDouble()).toFloat()
+        } else {
+            lastPowerWatts
+        }
     }
 
     @Synchronized
@@ -478,10 +512,6 @@ object DiagnosticsLogger {
         }
     }
 
-    /**
-     * Snapshots the live active microphone status right BEFORE cleanupResources() stops the audio
-     * engine so the final Session Report header always shows the true active mic status instead of "MIC STOPPED".
-     */
     @Synchronized
     fun lockFinalMicStatusBeforeStop() {
         val current = micStatusLabel.trim()
@@ -596,13 +626,15 @@ object DiagnosticsLogger {
         }
     }
 
-    // === 60-SECOND SINGLE-SLOT STORAGE AUTO-CHECKPOINT (SURVIVES SUDDEN OS MEMORY/THERMAL KILLS) ===
+    // === ATOMIC 60-SECOND STORAGE AUTO-CHECKPOINT (SURVIVES SUDDEN OS LMKD KILLS MID-WRITE) ===
 
     @Synchronized
     fun saveLiveCheckpoint(context: Context, skipHealthResample: Boolean = true) {
         if (sessionStartMs <= 0L || isSessionFinalized) return
         try {
-            persistSavedClips(context)
+            if (clipHighlights.isNotEmpty()) {
+                persistSavedClips(context)
+            }
             val durMin = max(1, ((System.currentTimeMillis() - sessionStartMs) / 60_000L).toInt())
             val label = "SolStream (${durMin}m • Peak ${formatTempOrNa(peakTempC)} • LIVE / INCOMPLETE)"
             val reportText = buildShareableReportInternal(
@@ -610,19 +642,19 @@ object DiagnosticsLogger {
                 isLiveCheckpoint = true,
                 skipHealthResample = skipHealthResample
             )
-            (context.applicationContext ?: context).getSharedPreferences(PREFS_BENCH, Context.MODE_PRIVATE)
-                .edit()
-                .putBoolean(KEY_LIVE_CHECKPOINT_ACTIVE, true)
-                .putString(KEY_LIVE_CHECKPOINT_LABEL, label)
-                .putString(KEY_LIVE_CHECKPOINT_REPORT, reportText)
-                .putLong(KEY_LIVE_CHECKPOINT_SAVED_MS, System.currentTimeMillis())
-                .apply()
+            SolSessionReportManager.saveLiveCheckpointAtomically(
+                context = context,
+                label = label,
+                reportText = reportText,
+                savedAtMs = System.currentTimeMillis()
+            )
         } catch (_: Exception) {
         }
     }
 
     @Synchronized
     fun clearLiveCheckpoint(context: Context) {
+        SolSessionReportManager.clearLiveCheckpointAtomically(context)
         try {
             (context.applicationContext ?: context).getSharedPreferences(PREFS_BENCH, Context.MODE_PRIVATE)
                 .edit()
@@ -635,56 +667,49 @@ object DiagnosticsLogger {
         }
     }
 
-    fun hasUnfinishedLiveCheckpoint(context: Context): Boolean {
+    private fun readCheckpointUnified(context: Context): SolSessionReportManager.LiveCheckpointRecord? {
+        SolSessionReportManager.loadLiveCheckpointAtomically(context)?.let { return it }
         return try {
             val prefs = (context.applicationContext ?: context).getSharedPreferences(PREFS_BENCH, Context.MODE_PRIVATE)
-            prefs.getBoolean(KEY_LIVE_CHECKPOINT_ACTIVE, false) &&
-                !prefs.getString(KEY_LIVE_CHECKPOINT_REPORT, null).isNullOrBlank()
+            if (!prefs.getBoolean(KEY_LIVE_CHECKPOINT_ACTIVE, false)) return null
+            val rep = prefs.getString(KEY_LIVE_CHECKPOINT_REPORT, null)?.takeIf { it.isNotBlank() } ?: return null
+            val lbl = prefs.getString(KEY_LIVE_CHECKPOINT_LABEL, null)?.takeIf { it.isNotBlank() }
+                ?: "SolStream (LIVE / INCOMPLETE)"
+            SolSessionReportManager.LiveCheckpointRecord(
+                label = lbl,
+                reportText = rep,
+                savedAtMs = prefs.getLong(KEY_LIVE_CHECKPOINT_SAVED_MS, 0L)
+            )
         } catch (_: Exception) {
-            false
+            null
         }
+    }
+
+    fun hasUnfinishedLiveCheckpoint(context: Context): Boolean {
+        return readCheckpointUnified(context) != null
     }
 
     fun hasFreshUnfinishedLiveCheckpoint(
         context: Context,
         maxAgeMs: Long = RECONNECT_FRESH_WINDOW_MS
     ): Boolean {
-        return try {
-            val prefs = (context.applicationContext ?: context).getSharedPreferences(PREFS_BENCH, Context.MODE_PRIVATE)
-            if (!prefs.getBoolean(KEY_LIVE_CHECKPOINT_ACTIVE, false)) return false
-            if (prefs.getString(KEY_LIVE_CHECKPOINT_REPORT, null).isNullOrBlank()) return false
-            val savedMs = prefs.getLong(KEY_LIVE_CHECKPOINT_SAVED_MS, 0L)
-            isCheckpointFreshForReconnect(savedMs, System.currentTimeMillis(), maxAgeMs)
-        } catch (_: Exception) {
-            false
-        }
+        val cp = readCheckpointUnified(context) ?: return false
+        return isCheckpointFreshForReconnect(cp.savedAtMs, System.currentTimeMillis(), maxAgeMs)
     }
 
     fun getRecoveredLiveCheckpointSummaryLabel(context: Context): String? {
-        return try {
-            val prefs = (context.applicationContext ?: context).getSharedPreferences(PREFS_BENCH, Context.MODE_PRIVATE)
-            if (!prefs.getBoolean(KEY_LIVE_CHECKPOINT_ACTIVE, false)) return null
-            prefs.getString(KEY_LIVE_CHECKPOINT_LABEL, null)?.takeIf { it.isNotBlank() }
-        } catch (_: Exception) {
-            null
-        }
+        return readCheckpointUnified(context)?.label
     }
 
     fun getRecoveredLiveCheckpointReport(context: Context): String? {
-        return try {
-            val prefs = (context.applicationContext ?: context).getSharedPreferences(PREFS_BENCH, Context.MODE_PRIVATE)
-            if (!prefs.getBoolean(KEY_LIVE_CHECKPOINT_ACTIVE, false)) return null
-            val raw = prefs.getString(KEY_LIVE_CHECKPOINT_REPORT, null)?.takeIf { it.isNotBlank() } ?: return null
-            val exitVerdict = readLastOsKillDiagnosis(context)
-            val exitLine = if (!exitVerdict.isNullOrBlank()) {
-                "OS Kill Verdict (Android ApplicationExitInfo): $exitVerdict\n"
-            } else {
-                ""
-            }
-            "=== RECOVERED 60s LIVE CHECKPOINT (Session Ended Unexpectedly by OS) ===\n$exitLine$raw"
-        } catch (_: Exception) {
-            null
+        val cp = readCheckpointUnified(context) ?: return null
+        val exitVerdict = readLastOsKillDiagnosis(context)
+        val exitLine = if (!exitVerdict.isNullOrBlank()) {
+            "OS Kill Verdict (Android ApplicationExitInfo): $exitVerdict\n"
+        } else {
+            ""
         }
+        return "=== RECOVERED 60s LIVE CHECKPOINT (Session Ended Unexpectedly by OS) ===\n$exitLine${cp.reportText}"
     }
 
     @Synchronized
@@ -703,6 +728,7 @@ object DiagnosticsLogger {
         sessionStartMs = System.currentTimeMillis()
         sessionEndMs = 0L
         isSessionFinalized = false
+        activeSessionModeLabel = modeTitle.ifBlank { "Live Broadcast" }
         activePipelineDesc = pipelineDesc
         activeOverlaysDesc = "None"
 
@@ -730,6 +756,12 @@ object DiagnosticsLogger {
         bitrateSamplesSumKbps = 0L
         bitrateSamplesCount = 0L
         lastEncodedFps = 0
+        fpsSamplesSum = 0L
+        fpsSamplesCount = 0L
+        lastOnePercentLowFps = -1
+        lastPowerWatts = -1f
+        powerWattsSum = 0.0
+        powerWattsCount = 0L
         freshCaptureFps = 0
         repeatedFramesCount = 0L
         lastAverageQp = -1
@@ -752,10 +784,6 @@ object DiagnosticsLogger {
         }
     }
 
-    /**
-     * Updates the negotiated hardware pipeline summary after video/audio initialization succeeds
-     * without clearing early [GL_INIT], [VIDEO_FMT], [GAME_AUDIO], or [AUDIO_ENC] startup events.
-     */
     @Synchronized
     fun updateActivePipelineAndCheckpoint(context: Context, pipelineDesc: String) {
         activePipelineDesc = pipelineDesc
@@ -799,11 +827,6 @@ object DiagnosticsLogger {
         }
     }
 
-    /**
-     * Records thermal, power, battery, and memory telemetry from an already-fetched [LiveHardwareHealth]
-     * snapshot (v1.6.7). Eliminates duplicate Main-Thread hardware scans and redundant 2s AudioManager
-     * Binder IPCs (audio policy snapshots are captured strictly on audio lifecycle events & checkpoints).
-     */
     fun recordDeviceHealthFromSnapshot(
         context: Context,
         health: LiveHardwareHealth
@@ -856,12 +879,13 @@ object DiagnosticsLogger {
 
     @Synchronized
     fun finishAndSaveBenchmark(context: Context, isGlipBaseline: Boolean): BenchmarkSnapshot {
-        // Capture exact end-of-stream health BEFORE freezing session telemetry
         sampleDeviceHealth(context)
         val nowMs = System.currentTimeMillis()
         sessionEndMs = nowMs
         isSessionFinalized = true
-        persistSavedClips(context)
+        if (clipHighlights.isNotEmpty()) {
+            persistSavedClips(context)
+        }
 
         val durMin = if (sessionStartMs > 0L) {
             max(1, ((nowMs - sessionStartMs) / 60_000L).toInt())
@@ -896,11 +920,6 @@ object DiagnosticsLogger {
         }
     }
 
-    /**
-     * Reads peak temperature across verified CPU/SoC/GPU thermal zones only (probed once per process
-     * to avoid repeated SELinux-blocked stat() syscalls on Main Thread, and rate-limited to every 10s
-     * when readable). Returns -1f if SELinux blocks /sys/class/thermal.
-     */
     private fun readOptionalSocTempC(force: Boolean = false): Float {
         if (!socThermalZonesProbed) {
             val verified = ArrayList<Int>(6)
@@ -1049,12 +1068,12 @@ object DiagnosticsLogger {
             micStatusLabel
         }
 
+        val endMs = if (isSessionFinalized && sessionEndMs >= sessionStartMs) {
+            sessionEndMs
+        } else {
+            System.currentTimeMillis()
+        }
         val durationSuffix = if (sessionStartMs > 0L) {
-            val endMs = if (isSessionFinalized && sessionEndMs >= sessionStartMs) {
-                sessionEndMs
-            } else {
-                System.currentTimeMillis()
-            }
             val totalSec = max(0L, (endMs - sessionStartMs) / 1000L)
             val hh = totalSec / 3600L
             val mm = (totalSec % 3600L) / 60L
@@ -1064,12 +1083,43 @@ object DiagnosticsLogger {
             ""
         }
 
+        val avgBitrateMbpsFloat = getSessionAverageBitrateKbps() / 1000.0f
+        val powerSummary = if (startPowerSourceLabel == lastPowerSourceLabel) {
+            lastPowerSourceLabel
+        } else {
+            "$startPowerSourceLabel -> $lastPowerSourceLabel"
+        }
+
         val sb = StringBuilder()
         sb.appendLine("=== SOLSTREAM STUDIO ULTRA $ENGINE_VERSION (SolApex™ HyperStream Engine) — AUTOMATIC SESSION REPORT ===")
+        if (sessionStartMs > 0L) {
+            val execCard = SolSessionReportManager.buildExecutiveCard(
+                SolSessionReportManager.ExecutiveCardInput(
+                    appOrModeLabel = activeSessionModeLabel,
+                    startMs = sessionStartMs,
+                    endMs = endMs,
+                    isIncompleteOrKilled = isLiveCheckpoint,
+                    avgFps = getSessionAverageFps(),
+                    onePercentLowFps = lastOnePercentLowFps,
+                    avgBitrateMbps = avgBitrateMbpsFloat,
+                    avgPowerWatts = getSessionAveragePowerWatts(),
+                    powerSourceSummary = powerSummary,
+                    startTempC = startTempC,
+                    peakTempC = peakTempC,
+                    worstThermalStatus = worstThermalState,
+                    peakPssMb = peakTotalPssMb,
+                    senderDrops = droppedVideoFrames,
+                    audioDrops = droppedAudioFrames,
+                    reconnects = reconnectAttempts
+                )
+            )
+            sb.appendLine(execCard)
+            sb.appendLine()
+        }
         if (isLiveCheckpoint) {
             sb.appendLine("Checkpoint Status: LIVE / INCOMPLETE (Auto-saved at ${formatWallClockNow()} — survives sudden OS memory/thermal kills)")
         }
-        sb.appendLine("Engine Architecture: SolApex™ HyperStream (Video: SolClarity™ Ultra 2.1 | Audio: SolLuxe™ 3.0 Pure | Broadcast: SolRelay Omega | Silicon: SolCodec)")
+        sb.appendLine("Engine Architecture: SolApex™ HyperStream (Video: SolClarity™ Ultra 2.2 | Audio: SolLuxe™ 3.2 Pure | Broadcast: SolRelay Omega | Silicon: SolCodec)")
         sb.appendLine("Privacy Guarantee: Stream keys, notifications, and voice audio are NEVER included.")
         sb.appendLine(
             "Device: ${scan.friendlyHardwareLine()} | RAM: ${scan.totalRamGb}GB | Display: ${scan.maxDisplayHz}Hz | GL: ${scan.maxGlEsVersion}"
@@ -1080,7 +1130,7 @@ object DiagnosticsLogger {
         sb.appendLine("Active Pipeline: $activePipelineDesc | Audio DSP: $activeAudioDspDesc | Overlays: $activeOverlaysDesc")
 
         val latestMbps = String.format(Locale.US, "%.2f Mbps", lastBitrateKbps / 1000.0)
-        val avgMbps = String.format(Locale.US, "%.2f Mbps", getSessionAverageBitrateKbps() / 1000.0)
+        val avgMbps = String.format(Locale.US, "%.2f Mbps", avgBitrateMbpsFloat.toDouble())
         val safeQFrames = max(0, lastQueueFrames)
         val safeQCap = max(30, lastQueueCapacity)
         val safeEnqueueMs = max(0L, lastSendLatencyMs)
@@ -1095,7 +1145,7 @@ object DiagnosticsLogger {
         val audioDropStr = if (droppedAudioFrames > 0) " | Audio Drops: $droppedAudioFrames" else ""
 
         sb.appendLine(
-            "Latest Live Metrics: $latestMbps (Session Avg: $avgMbps) | Out FPS: $lastEncodedFps (Fresh Game FPS: $freshCaptureFps, Repeat Paced: $repeatedFramesCount, Avg QP: $qpStr) | Media Queue (A+V): $queueStr | $rttLabel: $rttStr | A/V Sync Offset: ${avDriftMs} ms$audioDropStr | Mic: $effectiveMicLabel"
+            "Latest Live Metrics: $latestMbps (Session Avg: $avgMbps) | Out FPS: $lastEncodedFps (Session Avg FPS: ${getSessionAverageFps()}, Fresh Game FPS: $freshCaptureFps, Repeat Paced: $repeatedFramesCount, Avg QP: $qpStr) | Media Queue (A+V): $queueStr | $rttLabel: $rttStr | A/V Sync Offset: ${avDriftMs} ms$audioDropStr | Mic: $effectiveMicLabel"
         )
 
         val headroomStr = if (lastThermalHeadroom > 0f) {
