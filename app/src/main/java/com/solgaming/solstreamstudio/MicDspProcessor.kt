@@ -990,10 +990,10 @@ class MicDspProcessor(private val sampleRate: Int = 48000) {
 
         val frameHadImpulse = clampedImpulseSamples > (count / 12)
 
-        // Prevent loud unvoiced breath inhales (high 2.5-8 kHz, negligible 100-900 Hz) from falsely opening speech VAD
+        // Prevent loud unvoiced breath inhales (high 2.5-8 kHz, low 100-900 Hz) from falsely opening speech VAD
         val unvoicedBreathPreGuard = useExpander &&
             (neuralVadProb < BREATH_MAX_VAD_PROB) &&
-            (breathLowEnergy < BREATH_UNVOICED_LOW_ENERGY_CEILING) &&
+            (expanderHoldRemaining <= 0) &&
             isBreathSuppressTriggered(breathHighEnergy, breathLowEnergy, max(0.0f, neuralVadProb))
 
         // Stage 3b: Hybrid 16 kHz-Safe Neural-VAD Trigger + Double-Talk-Safe Speakerphone Reference
