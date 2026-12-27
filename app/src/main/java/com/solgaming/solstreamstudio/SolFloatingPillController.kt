@@ -30,6 +30,7 @@ import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
@@ -126,9 +127,8 @@ internal interface PillActions {
 }
 
 /**
- * Self-contained 3-tab Accessibility Ghost Floating Pill, IME Keyboard Blur detector,
- * and Over-Game OS-Kill / Capture-Stop Reconnect Banner.
- * Keeps SolStreamService focused purely on broadcast lifecycle, networking, ABR, and thermal control.
+ * Self-contained 3-tab Accessibility Ghost Floating Pill (v1.7.0), IME Keyboard Blur detector,
+ * Ghost Touch-Through mode (FLAG_NOT_TOUCHABLE + notification restore), and Over-Game Reconnect Banner.
  */
 internal class SolFloatingPillController(
     private val context: Context,
@@ -146,6 +146,7 @@ internal class SolFloatingPillController(
     private var pillLayoutParams: WindowManager.LayoutParams? = null
     private var expandedPanelWidthPx: Int = 0
     private var pillExpanded = false
+    private var ghostTouchThroughEnabled = false
     private var activePillTab = 0 // 0 = Audio, 1 = Video, 2 = Bitrate/Net
     private var lastStopConfirmTapMs = 0L
     @Volatile private var lastObservedImeVisible = false
@@ -182,7 +183,7 @@ internal class SolFloatingPillController(
     private var btnOvDucking: TextView? = null
     private var btnOvMicRoute: TextView? = null
 
-    // Tab 1 (Video, SolClarity™ Ultra 2.0, SolShorts™ Studio & Pro Overlays) live buttons
+    // Tab 1 (Video, SolClarity™ Ultra 2.2, SolShorts™ Studio & Pro Overlays) live buttons
     private var btnOvSceneSelect: TextView? = null
     private var btnOvUpscaler: TextView? = null
     private var btnOvFraming: TextView? = null
@@ -208,10 +209,11 @@ internal class SolFloatingPillController(
     private var btnOvMinimapShield: TextView? = null
     private var btnOvKeyboardBlur: TextView? = null
 
-    // Tab 2 (Bitrate / Net / Honest App CPU & Thermal Pressure Split)
+    // Tab 2 (Bitrate / Net / Ghost Touch-Through / Honest App CPU & Thermal Pressure Split)
     private var tvOvBitrateReadout: TextView? = null
     private var btnOvAbrToggle: TextView? = null
     private var btnOvThermal30Saver: TextView? = null
+    private var btnOvGhostTouch: TextView? = null
     private var tvOvFpsAndThermalReadout: TextView? = null
     private var tvOvQueueAndRttReadout: TextView? = null
     private var tvOvHeatSplitReadout: TextView? = null
@@ -221,7 +223,8 @@ internal class SolFloatingPillController(
 
     private val ghostAlphaRunnable = Runnable {
         if (!pillExpanded) {
-            pillRootView?.animate()?.alpha(0.38f)?.setDuration(300)?.start()
+            val targetAlpha = if (ghostTouchThroughEnabled) 0.32f else 0.38f
+            pillRootView?.animate()?.alpha(targetAlpha)?.setDuration(260)?.start()
         }
     }
 
@@ -262,10 +265,48 @@ internal class SolFloatingPillController(
     }
 
     /**
-     * Shows a compact top-center floating reconnect prompt directly over the game when Android
-     * unexpectedly killed SolStream or revoked Single-App capture mid-match.
-     * Auto-dismisses after 90 seconds if ignored so it never lingers over gameplay.
+     * Toggles kernel-level Ghost Touch-Through (WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
+     * so 100% of screen touches pass straight into the game with zero dead zone or swallowed first taps.
+     * Restorable in 1 tap via the ongoing stream notification's "Unlock Pill" action.
      */
+    internal fun setGhostTouchThrough(enabled: Boolean) {
+        ghostTouchThroughEnabled = enabled
+        val root = pillRootView
+        val lp = pillLayoutParams
+        if (root != null && lp != null) {
+            if (enabled && pillExpanded) {
+                pillExpanded = false
+                pillDrawerContainer?.visibility = View.GONE
+                ensurePillWithinCurrentScreenBounds(useExpandedWidth = false)
+            }
+            lp.flags = resolvePillWindowFlags(ghostTouchThrough = enabled)
+            try {
+                windowManager.updateViewLayout(root, lp)
+            } catch (_: Exception) {
+            }
+            if (enabled) {
+                mainHandler.removeCallbacks(ghostAlphaRunnable)
+                root.animate().cancel()
+                root.alpha = 0.32f
+            } else {
+                root.animate().cancel()
+                root.alpha = clampCollapsedPillAlpha(0.75f)
+                scheduleGhostFade()
+            }
+        }
+        (context as? SolStreamService)?.setPillTouchThroughState(enabled)
+        if (enabled) {
+            Toast.makeText(
+                context,
+                "Ghost Touch-Through ON (0% dead zone) — tap 'Unlock Pill' in notification to interact!",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+        if (pillExpanded) {
+            refreshExpandedControls()
+        }
+    }
+
     fun showKillRecoveryBanner(
         killReasonHint: String?,
         onReconnectYes: () -> Unit,
@@ -335,10 +376,7 @@ internal class SolFloatingPillController(
             bannerWidthPx,
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                WindowManager.LayoutParams.FLAG_SPLIT_TOUCH or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            resolvePillWindowFlags(ghostTouchThrough = false),
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
@@ -373,8 +411,10 @@ internal class SolFloatingPillController(
         dismissKillRecoveryBanner()
         if (!SolStreamService.isAccessibilityEnabled(context) || pillRootView != null) return
 
-        val screenMinPx = min(context.resources.displayMetrics.widthPixels, context.resources.displayMetrics.heightPixels)
+        val dm = context.resources.displayMetrics
+        val screenMinPx = min(dm.widthPixels, dm.heightPixels)
         expandedPanelWidthPx = min(dp(344), (screenMinPx * 0.93f).roundToInt().coerceAtLeast(dp(280)))
+        val drawerScrollHeightPx = min(dp(188), (dm.heightPixels * 0.38f).roundToInt().coerceAtLeast(dp(136)))
 
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -386,7 +426,8 @@ internal class SolFloatingPillController(
                 setStroke(dp(1), Color.parseColor("#7300E5FF"))
             }
             setPadding(dp(10), dp(6), dp(10), dp(6))
-            alpha = 0.95f
+            // Keep collapsed pill <= 0.75f to stay strictly under Android 12–18's 0.80f obscuring opacity cap
+            alpha = clampCollapsedPillAlpha(0.75f)
         }
 
         val header = LinearLayout(context).apply {
@@ -419,7 +460,6 @@ internal class SolFloatingPillController(
             layoutParams = LinearLayout.LayoutParams(expandedPanelWidthPx, LinearLayout.LayoutParams.WRAP_CONTENT)
         }
 
-        // Top Quick-Action Bar: 4 weighted buttons + compact fixed-width ✕ button
         btnQuickMicMute = makePillMiniBtn("Mic:ON", "#00E5FF", padHdp = 4, textSp = 9.5f) { actions.onToggleMicMute() }
         btnQuickGameMute = makePillMiniBtn("Game:ON", "#00E5FF", padHdp = 4, textSp = 9.5f) { actions.onToggleGameMute() }
         btnQuickScene = makePillMiniBtn("LIVE", "#00E5FF", padHdp = 4, textSp = 9.5f) { actions.onCycleScene() }
@@ -466,7 +506,7 @@ internal class SolFloatingPillController(
             orientation = LinearLayout.VERTICAL
             visibility = View.VISIBLE
         }
-        audioPane.addView(makePillSectionMicroHeader("SOLLUXE™ 3.0 PURE VOICE & DENOISER"))
+        audioPane.addView(makePillSectionMicroHeader("SOLLUXE™ 3.2 PURE VOICE & DENOISER"))
         btnOvGender = makePillMiniBtn("Voice:NEUTRAL", "#00E5FF") { actions.onCycleVoiceGender() }
         btnOvVoiceType = makePillMiniBtn("Type:SOL_LUXE", "#00E5FF") { actions.onCycleVoicePreset() }
         audioPane.addView(makeAlignedGridRow(btnOvGender!!, btnOvVoiceType!!))
@@ -504,7 +544,7 @@ internal class SolFloatingPillController(
         btnOvMicRoute = makePillMiniBtn("Mic:Phone Studio", "#38BDF8") { actions.onCycleMicHardware() }
         audioPane.addView(makeAlignedGridRow(btnOvBlastTamer!!, btnOvDucking!!, btnOvMicRoute!!))
 
-        // === TAB 1: 🎬 VIDEO, SOLCLARITY™ ULTRA 2.0, SOLSHORTS™ STUDIO, PRO OVERLAYS & DUAL PRIVACY BLUR ===
+        // === TAB 1: 🎬 VIDEO, SOLCLARITY™ ULTRA 2.2, SOLSHORTS™ STUDIO, PRO OVERLAYS & DUAL PRIVACY BLUR ===
         val videoPane = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
@@ -520,7 +560,6 @@ internal class SolFloatingPillController(
         btnOvFlip180 = makePillMiniBtn("Rot:0°", "#38BDF8") { actions.onToggleLandscapeFlip() }
         videoPane.addView(makeAlignedGridRow(btnOvUpscaler!!, btnOvSharpen!!, btnOvFlip180!!))
 
-        // SolShorts™ Studio live controls (auto-shown for 9:16 Shorts & Dual-Format Companion)
         val shortsSection = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
@@ -537,7 +576,7 @@ internal class SolFloatingPillController(
         shortsStudioSection = shortsSection
         videoPane.addView(shortsSection)
 
-        videoPane.addView(makePillSectionMicroHeader("SOLCLARITY™ ULTRA 2.0 FILTERS"))
+        videoPane.addView(makePillSectionMicroHeader("SOLCLARITY™ ULTRA 2.2 FILTERS"))
         btnOvFilmic = makePillMiniBtn("Grade:OFF", "#94A3B8") { actions.onToggleCinematicFilmic() }
         btnOvVivid = makePillMiniBtn("Vivid:OFF", "#94A3B8") { actions.onToggleAmoledVivid() }
         btnOvShadowBoost = makePillMiniBtn("Shadow+:OFF", "#94A3B8") { actions.onToggleShadowBoost() }
@@ -560,7 +599,7 @@ internal class SolFloatingPillController(
         btnOvKeyboardBlur = makePillMiniBtn("KeyBlur:AUTO", "#00E5FF") { actions.onToggleManualKeyboardBlur() }
         videoPane.addView(makeAlignedGridRow(btnOvMinimapShield!!, btnOvKeyboardBlur!!))
 
-        // === TAB 2: 📡 BITRATE / NET / HONEST CPU & THERMAL PRESSURE SPLIT / STOP ===
+        // === TAB 2: 📡 BITRATE / NET / GHOST TOUCH-THROUGH / TELEMETRY / STOP ===
         val netPane = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
@@ -573,7 +612,8 @@ internal class SolFloatingPillController(
 
         btnOvAbrToggle = makePillMiniBtn("ABR:ON", "#00E5FF") { actions.onToggleAbr() }
         btnOvThermal30Saver = makePillMiniBtn("Cool Mode:AUTO", "#00E5FF") { actions.onToggleThermal30FpsSaver() }
-        netPane.addView(makeAlignedGridRow(btnOvAbrToggle!!, btnOvThermal30Saver!!))
+        btnOvGhostTouch = makePillMiniBtn("👻 Ghost:OFF", "#38BDF8") { setGhostTouchThrough(!ghostTouchThroughEnabled) }
+        netPane.addView(makeAlignedGridRow(btnOvAbrToggle!!, btnOvThermal30Saver!!, btnOvGhostTouch!!))
 
         netPane.addView(makePillSectionMicroHeader("LIVE STREAM & HARDWARE TELEMETRY"))
         tvOvFpsAndThermalReadout = makePillMiniBtn("🎥 Stream: 60fps (Game: 60) • Thermal: 50%", "#E2E8F0") {}
@@ -597,7 +637,7 @@ internal class SolFloatingPillController(
         panesHolder.addView(videoPane)
         panesHolder.addView(netPane)
         vScroll.addView(panesHolder)
-        drawer.addView(vScroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(168)))
+        drawer.addView(vScroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, drawerScrollHeightPx))
 
         root.addView(drawer)
 
@@ -614,10 +654,7 @@ internal class SolFloatingPillController(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                WindowManager.LayoutParams.FLAG_SPLIT_TOUCH or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            resolvePillWindowFlags(ghostTouchThrough = false),
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
@@ -638,7 +675,7 @@ internal class SolFloatingPillController(
                 MotionEvent.ACTION_DOWN -> {
                     mainHandler.removeCallbacks(ghostAlphaRunnable)
                     root.animate().cancel()
-                    root.alpha = 0.97f
+                    root.alpha = if (pillExpanded) 0.96f else clampCollapsedPillAlpha(0.75f)
                     downRawX = ev.rawX
                     downRawY = ev.rawY
                     startWinX = lp.x
@@ -660,6 +697,7 @@ internal class SolFloatingPillController(
                 }
                 MotionEvent.ACTION_UP -> {
                     if (dragging) {
+                        dragging = false
                         saveOverlayPositionPrefs(lp.x, lp.y)
                         scheduleGhostFade()
                     } else {
@@ -675,6 +713,14 @@ internal class SolFloatingPillController(
                     }
                     true
                 }
+                MotionEvent.ACTION_CANCEL -> {
+                    if (dragging) {
+                        dragging = false
+                        saveOverlayPositionPrefs(lp.x, lp.y)
+                    }
+                    scheduleGhostFade()
+                    true
+                }
                 else -> false
             }
         }
@@ -687,6 +733,7 @@ internal class SolFloatingPillController(
             pillStatusText = statusTv
             pillDrawerContainer = drawer
             pillLayoutParams = lp
+            ghostTouchThroughEnabled = false
             lastObservedImeVisible = false
             attachInvisibleImeDetectorView()
             refreshExpandedControls()
@@ -706,11 +753,6 @@ internal class SolFloatingPillController(
         }
     }
 
-    /**
-     * Orientation-safe IME keyboard detector:
-     * - Android 11+ (API 30+): strictly uses WindowInsets.Type.ime() (never false-triggers on screen rotation).
-     * - Android 10 (API 29): tracks max viewport height separately per portrait/landscape orientation.
-     */
     private fun attachInvisibleImeDetectorView() {
         if (imeDetectorView != null) return
         try {
@@ -765,6 +807,7 @@ internal class SolFloatingPillController(
         mainHandler.removeCallbacks(ghostAlphaRunnable)
         mainHandler.removeCallbacks(stopConfirmResetRunnable)
         pillExpanded = false
+        ghostTouchThroughEnabled = false
         lastStopConfirmTapMs = 0L
         lastObservedImeVisible = false
 
@@ -781,7 +824,6 @@ internal class SolFloatingPillController(
             try { windowManager.removeView(view) } catch (_: Exception) {}
         }
 
-        // Release all detached view references cleanly so zero UI memory lingers between sessions
         pillHeaderRow = null; pillStatusDot = null; pillStatusText = null
         pillDrawerContainer = null; pillLayoutParams = null
         tabBtnAudio = null; tabBtnVideo = null; tabBtnNet = null
@@ -801,6 +843,7 @@ internal class SolFloatingPillController(
         btnOvCleanShot = null; btnOvHudTelemetry = null; btnOvQrOverlay = null; btnOvPngTuber = null
         btnOvMinimapShield = null; btnOvKeyboardBlur = null
         tvOvBitrateReadout = null; btnOvAbrToggle = null; btnOvThermal30Saver = null
+        btnOvGhostTouch = null
         tvOvFpsAndThermalReadout = null; tvOvQueueAndRttReadout = null
         tvOvHeatSplitReadout = null; tvOvRamSplitReadout = null
         tvOvSimulcastStatus = null; btnOvStopConfirm = null
@@ -826,8 +869,10 @@ internal class SolFloatingPillController(
         val mbps = snap.encodedBitrateBps / 1_000_000.0
         val micShort = if (snap.micMuted) "Mic:MUTE" else "Mic:ON"
         val sceneTag = if (snap.sceneMode != "LIVE") " [${snap.sceneMode}]" else ""
+        val ghostTag = if (ghostTouchThroughEnabled) " 👻" else ""
 
         val dotColor = when {
+            snap.sceneMode == "SECURITY_ALERT" -> "#FF1744"
             !snap.rtmpConnected -> "#F59E0B"
             snap.worstThermalState >= PowerManager.THERMAL_STATUS_SEVERE -> "#FF1744"
             else -> "#00E5FF"
@@ -839,7 +884,7 @@ internal class SolFloatingPillController(
         } else {
             "RECONN"
         }
-        val summaryLine = "$timeStr | $netState | ${snap.encodedFps}fps | $micShort | $tempStr$sceneTag"
+        val summaryLine = "$timeStr | $netState | ${snap.encodedFps}fps | $micShort | $tempStr$sceneTag$ghostTag"
         statusTv.text = summaryLine
         actions.onLiveStateLabelChanged("LIVE ($summaryLine)")
 
@@ -867,13 +912,27 @@ internal class SolFloatingPillController(
             isDanger = snap.gameMuted
         )
 
+        val isSecurityScene = (snap.sceneMode == "SECURITY_ALERT")
         val sceneShort = when (snap.sceneMode) {
             "STARTING_SOON" -> "START"
             "BRB" -> "BRB"
+            "SECURITY_ALERT" -> "SHIELD"
             else -> "LIVE"
         }
-        stylePillControlBtn(btnQuickScene, sceneShort, isOn = (snap.sceneMode == "LIVE"), isSelector = (snap.sceneMode != "LIVE"))
-        stylePillControlBtn(btnOvSceneSelect, "Scene:${snap.sceneMode}", isOn = (snap.sceneMode == "LIVE"), isSelector = (snap.sceneMode != "LIVE"))
+        stylePillControlBtn(
+            btnQuickScene,
+            sceneShort,
+            isOn = (snap.sceneMode == "LIVE"),
+            isSelector = (snap.sceneMode != "LIVE" && !isSecurityScene),
+            isDanger = isSecurityScene
+        )
+        stylePillControlBtn(
+            btnOvSceneSelect,
+            "Scene:${snap.sceneMode}",
+            isOn = (snap.sceneMode == "LIVE"),
+            isSelector = (snap.sceneMode != "LIVE" && !isSecurityScene),
+            isDanger = isSecurityScene
+        )
 
         stylePillControlBtn(
             btnQuickMarkClip,
@@ -921,7 +980,7 @@ internal class SolFloatingPillController(
         )
         stylePillControlBtn(btnOvMicRoute, "Mic:${snap.shortMicPillLabel}", isOn = false, isSelector = true)
 
-        // Tab 1 (Video, SolClarity™ Ultra 2.0, SolShorts™ Studio & Phase 1 Pro Overlays)
+        // Tab 1 (Video, SolClarity™ Ultra 2.2, SolShorts™ Studio & Pro Overlays)
         stylePillControlBtn(btnOvUpscaler, "Scale:${s.upscalerMode}", isOn = s.upscalerMode != "BILINEAR", isSelector = true)
         stylePillControlBtn(btnOvFraming, "Frame:${s.framingMode}", isOn = s.framingMode != "FIT", isSelector = true)
         stylePillControlBtn(btnOvZoom, "Zoom:${s.smartZoomPercent}%", isOn = s.framingMode == "SMART" && s.smartZoomPercent > 100, isSelector = true)
@@ -1032,7 +1091,7 @@ internal class SolFloatingPillController(
         }
         stylePillControlBtn(btnOvKeyboardBlur, kbLabel, isOn = snap.keyboardBlurActive || s.autoBlurKeyboard)
 
-        // Tab 2 (Net / Bitrate / Honest Separated CPU & Thermal Pressure Readouts)
+        // Tab 2 (Net / Bitrate / Ghost Touch-Through / Honest Separated CPU & Thermal Pressure Readouts)
         stylePillControlBtn(
             tvOvBitrateReadout,
             String.format(Locale.US, "📡 %.1f Mbps", snap.activeBitrateBps / 1_000_000.0),
@@ -1042,12 +1101,18 @@ internal class SolFloatingPillController(
 
         val coolActive = snap.thermalThrottle30Fps || snap.manual30FpsSaverEnabled || snap.autoThermalNative30BitrateTrimActive
         val coolLabel = when {
-            snap.manual30FpsSaverEnabled -> "Cool Mode:ON"
-            snap.thermalThrottle30Fps -> "Cool Mode:CFR"
-            coolActive -> "Cool Mode:GUARD"
-            else -> "Cool Mode:AUTO"
+            snap.manual30FpsSaverEnabled -> "Cool:ON"
+            snap.thermalThrottle30Fps -> "Cool:CFR"
+            coolActive -> "Cool:GUARD"
+            else -> "Cool:AUTO"
         }
         stylePillControlBtn(btnOvThermal30Saver, coolLabel, isOn = coolActive, isSelector = !coolActive)
+        stylePillControlBtn(
+            btnOvGhostTouch,
+            if (ghostTouchThroughEnabled) "👻 Ghost:ON" else "👻 Ghost:OFF",
+            isOn = ghostTouchThroughEnabled,
+            isSelector = !ghostTouchThroughEnabled
+        )
 
         tvOvFpsAndThermalReadout?.text =
             "🎥 Stream: ${snap.encodedFps}fps (Game: ${snap.freshCaptureFps}) • Thermal: ${snap.thermalPressurePercent}%"
@@ -1086,10 +1151,12 @@ internal class SolFloatingPillController(
         if (expand) {
             mainHandler.removeCallbacks(ghostAlphaRunnable)
             pillRootView?.animate()?.cancel()
-            pillRootView?.alpha = 0.98f
+            pillRootView?.alpha = 0.96f
             ensurePillWithinCurrentScreenBounds(useExpandedWidth = true)
             refreshExpandedControls()
         } else {
+            pillRootView?.animate()?.cancel()
+            pillRootView?.alpha = clampCollapsedPillAlpha(0.75f)
             ensurePillWithinCurrentScreenBounds(useExpandedWidth = false)
             scheduleGhostFade()
         }
@@ -1098,7 +1165,7 @@ internal class SolFloatingPillController(
     private fun scheduleGhostFade() {
         mainHandler.removeCallbacks(ghostAlphaRunnable)
         if (!pillExpanded) {
-            mainHandler.postDelayed(ghostAlphaRunnable, 3200L)
+            mainHandler.postDelayed(ghostAlphaRunnable, 2200L)
         }
     }
 
@@ -1261,6 +1328,31 @@ internal class SolFloatingPillController(
         private const val OVERLAY_PREFS = "solstream_overlay_ui_prefs"
         private const val KEY_OV_X = "ov_pos_x"
         private const val KEY_OV_Y = "ov_pos_y"
+        internal const val MAX_COLLAPSED_SAFE_OPACITY = 0.75f
+
+        /**
+         * Resolves strict zero-wasted-tap WindowManager flags for the Floating Pill across Android 10–18.
+         * Adds FLAG_NOT_TOUCHABLE when Ghost Touch-Through is active so 100% of touches pass to the game.
+         */
+        internal fun resolvePillWindowFlags(ghostTouchThrough: Boolean): Int {
+            val base = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_SPLIT_TOUCH or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+            return if (ghostTouchThrough) {
+                base or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            } else {
+                base
+            }
+        }
+
+        /**
+         * Clamps collapsed pill opacity strictly <= 0.75f so Android 12–18's 0.80f touch-obscuring rule
+         * and strict FPS anti-cheats never drop gameplay taps near the floating pill.
+         */
+        internal fun clampCollapsedPillAlpha(requestedAlpha: Float): Float {
+            return requestedAlpha.coerceIn(0.25f, MAX_COLLAPSED_SAFE_OPACITY)
+        }
 
         internal fun formatCompactCinemaGradeTag(mode: String): String =
             when (KeystoreVault.sanitizeCinemaGradeMode(mode)) {
