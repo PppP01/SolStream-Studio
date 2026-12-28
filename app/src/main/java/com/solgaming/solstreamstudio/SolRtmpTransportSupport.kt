@@ -1,21 +1,18 @@
 /*
-- ॐ नमः शिवाय (Om Namah Shivaya)
-- SolStream Studio — Ultra-Lightweight Mobile Gaming Broadcast Engine
-- Copyright (c) 2026 Sol (@Sol_CODM / github.com/PppP01). All rights reserved.
-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-- Commercial redistribution, rebranding, or app-store monetization prohibited without written license.
+ * ॐ नमः शिवाय (Om Namah Shivaya)
+ * SolStream Studio — Ultra-Lightweight Mobile Gaming Broadcast Engine
+ * Copyright (c) 2026 Sol (@Sol_CODM / github.com/PppP01). All rights reserved.
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * Commercial redistribution, rebranding, or app-store monetization prohibited without written license.
  */
 
 package com.solgaming.solstreamstudio
 
-import android.content.Context
 import android.media.MediaCodec
 import android.os.SystemClock
 import com.pedro.common.ConnectChecker
 import com.pedro.common.VideoCodec
 import com.pedro.rtmp.rtmp.RtmpClient
-import org.json.JSONArray
-import org.json.JSONObject
 import java.lang.reflect.Method
 import java.nio.ByteBuffer
 import java.util.concurrent.ArrayBlockingQueue
@@ -24,11 +21,12 @@ import java.util.concurrent.ThreadFactory
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.math.min
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.max
 
 /**
-- Reflection bridge for Pedro RootEncoder 2.8.x RtmpClient security, adaptive chunking,
-- ping RTT, and send-queue telemetry.
+ * Reflection bridge for Pedro RootEncoder 2.8.x RtmpClient security, adaptive chunking,
+ * ping RTT, and send-queue telemetry.
  */
 internal object SolRtmpTelemetryBridge {
     private var resolved = false
@@ -108,8 +106,8 @@ internal object SolRtmpTelemetryBridge {
     }
 
     /**
-- Enables TLS Hostname Verification, active RTMP Ping RTT measurement, and
-- Network-Adaptive RTMP Write Chunk Sizing (65535 Wi-Fi / 4096 Cellular & Custom) before connect().
+     * Enables TLS Hostname Verification, active RTMP Ping RTT measurement, and
+     * Network-Adaptive RTMP Write Chunk Sizing (65535 Wi-Fi / 4096 Cellular & Custom) before connect().
      */
     fun configureClientSecurityPingsAndChunkSize(client: RtmpClient, writeChunkSize: Int) {
         ensureResolved(client)
@@ -191,12 +189,11 @@ internal object SolRtmpTelemetryBridge {
 }
 
 /**
-- Bounded leased-slot pooled Simulcast & Companion RTMP sender:
-- - Exclusively leased PacketSlots (24 video + 32 audio) returned on completion or discard
-- - Per-client callback identity guard, atomic SPS/PPS/VPS header triple & pre-swap connected = false reset
-- - Guarantees SPS/PPS/VPS headers are applied on sendExecutor BEFORE connected flips true
-- - Auto-reconnects cleanly on both onConnectionFailed, onDisconnect, and sync connect errors (unless auth rejected)
-- - Interrupts stalled handshakes & drains queued slots immediately on stop()
+ * Bounded leased-slot pooled Simulcast & Companion RTMP sender (v1.7.0):
+ * - Adaptive lean DirectByteBuffer slots (128 KB <=1080p, 256 KB >1080p; auto-grows on giant keyframes, -6 MiB native RAM)
+ * - First-Keyframe Connect Gate (2.5s fail-open) eliminates green-screen mosaic P-frames on reconnect
+ * - Per-attempt connectGen prevents stale 4s retry timers from clobbering 5G handover sockets
+ * - Guarantees SPS/PPS/VPS headers are applied on sendExecutor BEFORE connected flips true
  */
 internal class SolAuxRtmpTarget(
     val name: String,
@@ -254,15 +251,19 @@ internal class SolAuxRtmpTarget(
     @Volatile var connected = false
     @Volatile var stopped = false
     @Volatile private var authRejected = false
+    @Volatile private var awaitingFirstKeyframe = false
+    @Volatile private var firstKeyframeGateEnteredMs = 0L
     private val reconnecting = AtomicBoolean(false)
+    private val connectGen = AtomicLong(0L)
 
     // Single atomic reference so SPS/PPS/VPS can never tear across threads
     @Volatile private var lastHeaders: Triple<ByteArray, ByteArray?, ByteArray?>? = null
 
     private val videoPoolCap = 24
     private val audioPoolCap = 32
+    private val initialVideoSlotBytes = if (max(videoWidth, videoHeight) <= 1920) 131_072 else 262_144
     private val videoFreeSlots = ArrayBlockingQueue<PacketSlot>(videoPoolCap).apply {
-        repeat(videoPoolCap) { add(PacketSlot(393_216)) }
+        repeat(videoPoolCap) { add(PacketSlot(initialVideoSlotBytes)) }
     }
     private val audioFreeSlots = ArrayBlockingQueue<PacketSlot>(audioPoolCap).apply {
         repeat(audioPoolCap) { add(PacketSlot(4096)) }
@@ -287,6 +288,12 @@ internal class SolAuxRtmpTarget(
             }
         }
     )
+
+    private fun resolveVideoCodecEnum(): VideoCodec = when (codecKey) {
+        "HEVC" -> VideoCodec.H265
+        "AV1" -> VideoCodec.AV1
+        else -> VideoCodec.H264
+    }
 
     fun updateNegotiatedFormat(
         width: Int,
@@ -317,10 +324,14 @@ internal class SolAuxRtmpTarget(
     private fun scheduleAuxReconnect(reason: String) {
         if (authRejected || stopped || !isSessionStillValid(sessionGen, stopped)) return
         if (reconnecting.compareAndSet(false, true)) {
+            val scheduledGen = connectGen.get()
             DiagnosticsLogger.log("AUX_WARN", "$name target disconnected ($reason); retrying in 4s...")
             postDelayedOnMain(4000L) {
                 reconnecting.set(false)
-                if (!authRejected && isSessionStillValid(sessionGen, stopped)) {
+                if (!authRejected &&
+                    connectGen.get() == scheduledGen &&
+                    isSessionStillValid(sessionGen, stopped)
+                ) {
                     startAsync()
                 }
             }
@@ -330,12 +341,14 @@ internal class SolAuxRtmpTarget(
     fun startAsync() {
         stopped = false
         authRejected = false
+        val myConnectGen = connectGen.incrementAndGet()
+        reconnecting.set(false)
         executeControlSafely {
-            if (stopped || authRejected || !isSessionStillValid(sessionGen, stopped)) {
+            if (stopped || authRejected || myConnectGen != connectGen.get() || !isSessionStillValid(sessionGen, stopped)) {
                 return@executeControlSafely
             }
-            // Reset connected BEFORE swapping/disconnecting previous client so no packets race
             connected = false
+            awaitingFirstKeyframe = false
             val prevClient = client
 
             val cb = AuxRtmpCallback(this)
@@ -361,12 +374,7 @@ internal class SolAuxRtmpTarget(
                 SolRtmpTelemetryBridge.configureClientSecurityPingsAndChunkSize(freshClient, chunkSize)
                 try { freshClient.resizeCache(90) } catch (_: Throwable) {}
                 SolRtmpTelemetryBridge.clearCacheSafely(freshClient)
-                val vCodec = when (codecKey) {
-                    "HEVC" -> VideoCodec.H265
-                    "AV1" -> VideoCodec.AV1
-                    else -> VideoCodec.H264
-                }
-                freshClient.setVideoCodec(vCodec)
+                freshClient.setVideoCodec(resolveVideoCodecEnum())
                 freshClient.setVideoResolution(videoWidth, videoHeight)
                 freshClient.setFps(videoFps)
                 freshClient.setAudioInfo(SolDualAudioEngine.SAMPLE_RATE, true)
@@ -423,7 +431,25 @@ internal class SolAuxRtmpTarget(
             override fun run() {
                 try {
                     if (connected && !stopped) {
-                        client?.sendVideo(slot.buffer.duplicate(), slot.info)
+                        val gateOpen = if (!awaitingFirstKeyframe) {
+                            true
+                        } else {
+                            val isKey = SolStreamService.isKeyFrameByFlagOrNal(
+                                slot.buffer,
+                                slot.info,
+                                resolveVideoCodecEnum()
+                            )
+                            val waitedMs = SystemClock.elapsedRealtime() - firstKeyframeGateEnteredMs
+                            if (SolStreamService.shouldReleaseFirstKeyframeGate(isKey, waitedMs)) {
+                                awaitingFirstKeyframe = false
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        if (gateOpen) {
+                            client?.sendVideo(slot.buffer.duplicate(), slot.info)
+                        }
                     }
                 } catch (_: Exception) {
                 } finally {
@@ -439,7 +465,7 @@ internal class SolAuxRtmpTarget(
     }
 
     fun sendAudioBuffer(srcBuf: ByteBuffer, info: MediaCodec.BufferInfo) {
-        if (!connected || stopped || info.size <= 0 || sendExecutor.isShutdown) return
+        if (!connected || awaitingFirstKeyframe || stopped || info.size <= 0 || sendExecutor.isShutdown) return
         val slot = audioFreeSlots.poll() ?: return
         try {
             slot.loadFrom(srcBuf, info)
@@ -457,7 +483,7 @@ internal class SolAuxRtmpTarget(
 
             override fun run() {
                 try {
-                    if (connected && !stopped) {
+                    if (connected && !awaitingFirstKeyframe && !stopped) {
                         client?.sendAudio(slot.buffer.duplicate(), slot.info)
                     }
                 } catch (_: Exception) {
@@ -476,6 +502,8 @@ internal class SolAuxRtmpTarget(
     fun stop() {
         stopped = true
         connected = false
+        awaitingFirstKeyframe = false
+        connectGen.incrementAndGet()
         val clientToClose = client
         client = null
 
@@ -515,7 +543,6 @@ internal class SolAuxRtmpTarget(
             "AUX_LIVE",
             "$name target connected and live (${videoWidth}x${videoHeight}@${videoFps}fps $codecKey)."
         )
-        // Push SPS/PPS/VPS on sendExecutor BEFORE flipping connected = true so no video frame precedes headers
         executeControlSafely {
             if (stopped || sourceClient !== client || !isSessionStillValid(sessionGen, stopped)) {
                 return@executeControlSafely
@@ -544,6 +571,8 @@ internal class SolAuxRtmpTarget(
                 }
             }
             if (!stopped && sourceClient === client && isSessionStillValid(sessionGen, stopped)) {
+                firstKeyframeGateEnteredMs = SystemClock.elapsedRealtime()
+                awaitingFirstKeyframe = true
                 connected = true
                 postOnMain { onStateChanged() }
             }
@@ -555,6 +584,7 @@ internal class SolAuxRtmpTarget(
             return
         }
         connected = false
+        awaitingFirstKeyframe = false
         postOnMain { onStateChanged() }
         scheduleAuxReconnect(reason)
     }
@@ -562,6 +592,7 @@ internal class SolAuxRtmpTarget(
     internal fun onAuxDisconnect(sourceClient: RtmpClient?) {
         if (sourceClient !== client) return
         connected = false
+        awaitingFirstKeyframe = false
         postOnMain { onStateChanged() }
         if (!authRejected && isSessionStillValid(sessionGen, stopped)) {
             scheduleAuxReconnect("server closed connection")
@@ -574,66 +605,8 @@ internal class SolAuxRtmpTarget(
         }
         authRejected = true
         connected = false
+        awaitingFirstKeyframe = false
         DiagnosticsLogger.log("AUX_AUTH_ERR", "$name stream key rejected by server.")
         postOnMain { onStateChanged() }
-    }
-}
-
-/**
-- Local 9-slot Session Report Archive store (uses applicationContext and self-healing JSON parsing).
- */
-internal object SolReportArchiveStore {
-    private const val PREFS_NAME = "solstream_overlay_ui_prefs"
-    private const val KEY_ARCHIVE_JSON = "archived_session_reports_json"
-
-    fun saveReport(context: Context, header: String, body: String) {
-        try {
-            val prefs = (context.applicationContext ?: context).getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val arr = try {
-                val raw = prefs.getString(KEY_ARCHIVE_JSON, null)
-                if (raw.isNullOrBlank()) JSONArray() else JSONArray(raw)
-            } catch (_: Exception) {
-                JSONArray()
-            }
-            val entry = JSONObject().apply {
-                put("header", header)
-                put("body", body)
-            }
-            val updated = JSONArray()
-            updated.put(entry)
-            for (i in 0 until min(9, arr.length())) {
-                arr.optJSONObject(i)?.let { updated.put(it) }
-            }
-            prefs.edit().putString(KEY_ARCHIVE_JSON, updated.toString()).apply()
-        } catch (_: Exception) {
-        }
-    }
-
-    fun loadReports(context: Context): List<Pair<String, String>> {
-        return try {
-            val prefs = (context.applicationContext ?: context).getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val raw = prefs.getString(KEY_ARCHIVE_JSON, null)
-            if (raw.isNullOrBlank()) return emptyList()
-            val arr = JSONArray(raw)
-            val out = mutableListOf<Pair<String, String>>()
-            for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
-                out.add(obj.optString("header", "Session") to obj.optString("body", ""))
-            }
-            out
-        } catch (_: Exception) {
-            emptyList()
-        }
-    }
-
-    fun clearReports(context: Context) {
-        try {
-            (context.applicationContext ?: context)
-                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .remove(KEY_ARCHIVE_JSON)
-                .apply()
-        } catch (_: Exception) {
-        }
     }
 }
