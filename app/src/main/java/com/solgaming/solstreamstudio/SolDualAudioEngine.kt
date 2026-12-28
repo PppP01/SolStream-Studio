@@ -266,7 +266,7 @@ class SolDualAudioEngine(private val context: Context) {
     @Volatile var isRunning = false
         private set
 
-    // Optional startup handshake gate (default true for backwards compatibility; Batch 2 Service toggles around RTMPS connect)
+    // Optional startup handshake gate (default true for backwards compatibility; Service toggles around RTMPS connect)
     @Volatile var rtmpHandshakeReady = true
 
     // Live-adjustable mixer & game soundstage states (Up to 250% Game & Mic Boost)
@@ -323,6 +323,11 @@ class SolDualAudioEngine(private val context: Context) {
     private var mixerThread: Thread? = null
     private var drainThread: Thread? = null
     private var audioDeviceCallback: AudioDeviceCallback? = null
+    private var audioRecordingCallback: AudioManager.AudioRecordingCallback? = null
+
+    // Event-driven live HAL sample-rate & OS-silence states from AudioManager.AudioRecordingCallback
+    @Volatile private var lastLoggedMicHalRate: Int = -1
+    @Volatile private var liveCallbackSilenced: Boolean? = null
 
     // State deduplication for [MIC_OK] logging (zero 60-second reopen loops on 16 kHz HAL match locks)
     private var lastLoggedMicSessionId: Int = -1
@@ -500,6 +505,8 @@ class SolDualAudioEngine(private val context: Context) {
         lastLoggedMicSessionId = -1
         lastLoggedMicRoute = ""
         lastLoggedMicSilenced = null
+        lastLoggedMicHalRate = -1
+        liveCallbackSilenced = null
         didClearPreferredDeviceForHalRate = false
         micDsp.activeHalSampleRateHz = SAMPLE_RATE
 
@@ -530,6 +537,7 @@ class SolDualAudioEngine(private val context: Context) {
         }
         micSession = openedMic
         micDsp.activeHalSampleRateHz = openedMic.sampleRateHz
+        lastLoggedMicHalRate = openedMic.sampleRateHz
         effectiveSpeakerAecActive = computeEffectiveSpeakerAec(
             context,
             activeSpeakerAecEnabled,
@@ -571,6 +579,7 @@ class SolDualAudioEngine(private val context: Context) {
         activeWorkerBarrier = sessionBarrier
         isRunning = true
         registerDynamicAudioRouteWatcher()
+        registerLiveRecordingConfigCallback()
 
         sessionBarrier.registerWorker()
         drainThread = Thread({
@@ -589,6 +598,68 @@ class SolDualAudioEngine(private val context: Context) {
         }, "SolFloatAudioMixer").apply { start() }
 
         return true
+    }
+
+    /**
+     * Event-driven live AudioRecordingCallback (API 24+, zero polling):
+     * Detects mid-match 48 kHz <-> 16 kHz HAL shifts (e.g., when CODM team voice chat opens)
+     * in 0 ms so SolLuxe™ 3.2's Auto 16 kHz Harmonic Air Restorer engages & releases immediately,
+     * and feeds OS silence flips straight into Startup Fast Mic-Reclaim.
+     */
+    private fun registerLiveRecordingConfigCallback() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+        unregisterLiveRecordingConfigCallback()
+        try {
+            val am = (context.applicationContext ?: context).getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val cb = object : AudioManager.AudioRecordingCallback() {
+                override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>?) {
+                    if (!isRunning || configs.isNullOrEmpty()) return
+                    val activeSess = micSession ?: return
+                    val mySessionId = try { activeSess.record.audioSessionId } catch (_: Exception) { return }
+                    val mine = configs.firstOrNull { it.clientAudioSessionId == mySessionId } ?: return
+                    liveCallbackSilenced = mine.isClientSilenced
+                    val reportedHalRate = try { mine.format.sampleRate } catch (_: Exception) { 0 }
+                    val effectiveHal = resolveEffectiveHalSampleRateHz(reportedHalRate, activeSess.sampleRateHz)
+                    applyLiveHalSampleRateUpdate(effectiveHal)
+                }
+            }
+            audioRecordingCallback = cb
+            am.registerAudioRecordingCallback(cb, Handler(Looper.getMainLooper()))
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun unregisterLiveRecordingConfigCallback() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+        val cb = audioRecordingCallback ?: return
+        audioRecordingCallback = null
+        try {
+            val am = (context.applicationContext ?: context).getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            am.unregisterAudioRecordingCallback(cb)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun applyLiveHalSampleRateUpdate(effectiveHalRateHz: Int) {
+        if (effectiveHalRateHz <= 0) return
+        micDsp.activeHalSampleRateHz = effectiveHalRateHz
+        val prevRate = lastLoggedMicHalRate
+        if (prevRate > 0 && prevRate != effectiveHalRateHz) {
+            lastLoggedMicHalRate = effectiveHalRateHz
+            if (effectiveHalRateHz in 8000..24000) {
+                DiagnosticsLogger.log(
+                    "MIC_HAL",
+                    "Android audio HAL shifted to ${effectiveHalRateHz} Hz (concurrent voice chat) — Auto 16 kHz Harmonic Air Restorer armed."
+                )
+            } else if (prevRate in 8000..24000 && effectiveHalRateHz >= 44100) {
+                DiagnosticsLogger.log(
+                    "MIC_HAL",
+                    "Android audio HAL restored to ${effectiveHalRateHz} Hz — full native wideband active."
+                )
+            }
+        } else if (prevRate <= 0) {
+            lastLoggedMicHalRate = effectiveHalRateHz
+        }
     }
 
     /**
@@ -648,12 +719,6 @@ class SolDualAudioEngine(private val context: Context) {
         }
     }
 
-    /**
-     * Universal 2-Pass AAC-LC Encoder Configurator:
-     * Attempt 1 configures with explicit KEY_MAX_INPUT_SIZE = 32768 and requested bitrate;
-     * Attempt 2 falls back to a bare-metal AAC-LC format (without KEY_MAX_INPUT_SIZE and clamped
-     * to <= 192 kbps) so older Android 10/11 MediaTek/Unisoc audio codecs never fail initialization.
-     */
     private fun createAndConfigureAacEncoder(bitrateBps: Int): MediaCodec? {
         val hwAacName = try {
             MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.firstOrNull { info ->
@@ -707,15 +772,15 @@ class SolDualAudioEngine(private val context: Context) {
     }
 
     fun stopStreamingAudio() {
-        // Snapshot the true active mic status BEFORE tearing down audio so Session Reports never say "MIC STOPPED"
         DiagnosticsLogger.lockFinalMicStatusBeforeStop()
         isRunning = false
         rtmpHandshakeReady = true
         pendingMicRouteRefresh = false
         fastBtEscapeReverifyRequested = false
+        liveCallbackSilenced = null
+        unregisterLiveRecordingConfigCallback()
         unregisterDynamicAudioRouteWatcher()
 
-        // Stop micRecord & gameRecord FIRST to immediately unblock any blocking AudioRecord.read() call
         try { micSession?.record?.stop() } catch (_: Exception) {}
         try { gameRecord?.stop() } catch (_: Exception) {}
 
@@ -744,6 +809,7 @@ class SolDualAudioEngine(private val context: Context) {
             )
         }
         micDsp.activeHalSampleRateHz = SAMPLE_RATE
+        lastLoggedMicHalRate = -1
         micStatusText = "MIC STOPPED"
         DiagnosticsLogger.micStatusLabel = micStatusText
     }
@@ -769,6 +835,7 @@ class SolDualAudioEngine(private val context: Context) {
     private fun releaseMicSafely() {
         val sess = micSession
         micSession = null
+        liveCallbackSilenced = null
         micDsp.platformHwNsAttached = false
         sess?.release()
     }
@@ -848,8 +915,6 @@ class SolDualAudioEngine(private val context: Context) {
         sessionBarrier: AudioWorkerBarrier,
         onStatusChanged: (() -> Unit)?
     ) {
-        // THREAD_PRIORITY_AUDIO (-16) gives high priority over background apps while NEVER
-        // preempting Android's InputDispatcher or the game's -19 audio mixer.
         Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
 
         val appCtx = context.applicationContext ?: context
@@ -882,7 +947,6 @@ class SolDualAudioEngine(private val context: Context) {
         val mixedOutBytes = ByteArray(STEREO_SAMPLES_PER_10MS * 2)
         val mixedOutByteBuf = ByteBuffer.wrap(mixedOutBytes).order(ByteOrder.LITTLE_ENDIAN)
 
-        // 160 ms stereo circular ring buffer (16 frames * 960 stereo floats) for drift-free game audio
         val ringCap = STEREO_SAMPLES_PER_10MS * 16
         val gameRing = FloatArray(ringCap)
         var ringReadPos = 0
@@ -894,7 +958,6 @@ class SolDualAudioEngine(private val context: Context) {
         var delayWriteIdx = 0
         var lastAppliedDelayFrames = 0
 
-        // Reset all game soundstage, SolPocket™, SolLUFS™, limiter & SolSync™ states cleanly on start
         gameSubBandExtractor.reset()
         gameFootstepLowThumpFilter.reset()
         gameFootstepBandExtractor.reset()
@@ -919,12 +982,10 @@ class SolDualAudioEngine(private val context: Context) {
         var gameMuteSmooth = 1.0f
         var wasPocketActive = false
 
-        // SolLUFS™ 3-second sliding K-weighted energy tracker & ±4 dB gentle servo
-        var lufsEnergyWindow = 0.0467 // seeded at -14.0 LUFS
+        var lufsEnergyWindow = 0.0467
         var solLufsGainDb = 0.0f
         var solLufsGainSmooth = 1.0f
 
-        // Startup Fast Mic-Reclaim & Anti-Raktabija 3-strike Circuit Breaker state
         val sessionStartMonoMs = SystemClock.elapsedRealtime()
         var hasReceivedRealMicAudio = false
         var startupReclaimAttempts = 0
@@ -939,6 +1000,7 @@ class SolDualAudioEngine(private val context: Context) {
 
         var totalInputFramesProcessed = 0L
         var totalMasterFramesEmitted = 0L
+        var handshakeGateFrames = 0L
         var smoothedWallDriftUs = 0.0
         var lastQueuedInputPtsUs = -FRAME_DURATION_US
         var inputTransientCodecErrors = 0
@@ -959,7 +1021,6 @@ class SolDualAudioEngine(private val context: Context) {
                 val workStartNs = System.nanoTime()
                 val nowMonoMs = SystemClock.elapsedRealtime()
 
-                // Incoming Phone Call / SIM Ring Privacy Shield + 1.5s Post-Call BT/HAL Settle Window
                 val callMode = try { audioManager?.mode ?: AudioManager.MODE_NORMAL } catch (_: Exception) { AudioManager.MODE_NORMAL }
                 val inPhoneCall = (callMode == AudioManager.MODE_IN_CALL || callMode == AudioManager.MODE_RINGTONE)
                 if (inPhoneCall && !wasInPhoneCallInterruption) {
@@ -992,6 +1053,8 @@ class SolDualAudioEngine(private val context: Context) {
                     consecutiveReadErrors = 0
                     consecutiveExactZeroFrames = 0
                     cachedOsSilencedFlag = null
+                    liveCallbackSilenced = null
+                    lastLoggedMicHalRate = -1
                     releaseMicSafely()
                     if (!isRunning) break
                     val desiredEffectiveAec = computeEffectiveSpeakerAec(context, activeSpeakerAecEnabled, activeMicDeviceId)
@@ -1010,6 +1073,7 @@ class SolDualAudioEngine(private val context: Context) {
                     if (reopened != null) {
                         micSession = reopened
                         micDsp.activeHalSampleRateHz = reopened.sampleRateHz
+                        lastLoggedMicHalRate = reopened.sampleRateHz
                         effectiveSpeakerAecActive = computeEffectiveSpeakerAec(
                             context,
                             activeSpeakerAecEnabled,
@@ -1033,7 +1097,7 @@ class SolDualAudioEngine(private val context: Context) {
                     onStatusChanged?.invoke()
                 }
 
-                // 1. Read 10 ms mono 48 kHz 32-bit float frame from microphone (supports PCM_FLOAT, PCM_16BIT & resampled rates)
+                // 1. Read 10 ms mono 48 kHz 32-bit float frame from microphone
                 val activeMic = micSession
                 val micRead = if (micHoldSilent) {
                     try { Thread.sleep(10) } catch (_: InterruptedException) { break }
@@ -1054,7 +1118,7 @@ class SolDualAudioEngine(private val context: Context) {
                     micMonoBuf.fill(0f)
                 }
 
-                // Smart Mic Recovery Guard + Startup Fast Mic-Reclaim Probe (fixes 36s/103s post-LMKD mic delays)
+                // Smart Mic Recovery Guard + Startup Fast Mic-Reclaim Probe (event-driven + fallback probe)
                 if (!micHoldSilent && isRunning) {
                     val elapsedSinceStartMs = nowMonoMs - sessionStartMonoMs
                     if (micRead <= 0) {
@@ -1065,17 +1129,22 @@ class SolDualAudioEngine(private val context: Context) {
                     } else if (micPeakRaw == 0.0f) {
                         consecutiveReadErrors = 0
                         consecutiveExactZeroFrames++
-                        val probeEveryFrames = if (!hasReceivedRealMicAudio && elapsedSinceStartMs <= STARTUP_FAST_RECLAIM_WINDOW_MS) {
-                            50
+                        val cbSilenced = liveCallbackSilenced
+                        if (cbSilenced != null) {
+                            cachedOsSilencedFlag = cbSilenced
                         } else {
-                            100
-                        }
-                        if (consecutiveExactZeroFrames % probeEveryFrames == 0) {
-                            val rec = activeMic?.record
-                            cachedOsSilencedFlag = if (rec != null) {
-                                findOurRecordingConfiguration(rec)?.isClientSilenced
+                            val probeEveryFrames = if (!hasReceivedRealMicAudio && elapsedSinceStartMs <= STARTUP_FAST_RECLAIM_WINDOW_MS) {
+                                50
                             } else {
-                                null
+                                100
+                            }
+                            if (consecutiveExactZeroFrames % probeEveryFrames == 0) {
+                                val rec = activeMic?.record
+                                cachedOsSilencedFlag = if (rec != null) {
+                                    findOurRecordingConfiguration(rec)?.isClientSilenced
+                                } else {
+                                    null
+                                }
                             }
                         }
                     } else {
@@ -1084,6 +1153,7 @@ class SolDualAudioEngine(private val context: Context) {
                         consecutiveReadErrors = 0
                         consecutiveExactZeroFrames = 0
                         cachedOsSilencedFlag = false
+                        liveCallbackSilenced = false
                         if (micStatusText != "MIC OK") {
                             micStatusText = "MIC OK"
                             DiagnosticsLogger.micStatusLabel = "MIC OK ($routedMicLabel)"
@@ -1150,7 +1220,6 @@ class SolDualAudioEngine(private val context: Context) {
                     }
                 }
 
-                // Feed speaker-bleed reference ONLY when SPEAKER_AEC is genuinely active (never on earphones!)
                 micDsp.speakerBleedLevel = if (effectiveSpeakerAecActive && !gameStreamMuted) {
                     (rawGameBlastEnv * 1.4f).coerceIn(0f, 1f)
                 } else {
@@ -1160,7 +1229,7 @@ class SolDualAudioEngine(private val context: Context) {
                 // 2. Run 6-Stage 32-bit Float / 64-bit Double SolLuxe™ 3.2 Voice DSP + C 48kHz RNNoise on Mic ONLY
                 micDsp.processMonoFrameInPlace(micMonoBuf, MONO_SAMPLES_PER_10MS)
 
-                // 3. Apply Bluetooth / Facecam Mic Sync Delay Ring Buffer (0 - 200 ms) with clean zeroing on change
+                // 3. Apply Bluetooth / Facecam Mic Sync Delay Ring Buffer (0 - 200 ms)
                 val delayFrames = (micSyncDelayMs / 10).coerceIn(0, maxDelayFrames - 1)
                 if (delayFrames != lastAppliedDelayFrames) {
                     for (slot in delayRing) slot.fill(0f)
@@ -1184,24 +1253,12 @@ class SolDualAudioEngine(private val context: Context) {
                     var gameDeadError = false
                     while (pullLoops < 3) {
                         val pulled = if (!gameRecordIsPcm16) {
-                            activeGame.read(
-                                gamePullBuf,
-                                0,
-                                gamePullBuf.size,
-                                AudioRecord.READ_NON_BLOCKING
-                            )
+                            activeGame.read(gamePullBuf, 0, gamePullBuf.size, AudioRecord.READ_NON_BLOCKING)
                         } else {
-                            val n = activeGame.read(
-                                gamePullShortBuf,
-                                0,
-                                gamePullShortBuf.size,
-                                AudioRecord.READ_NON_BLOCKING
-                            )
+                            val n = activeGame.read(gamePullShortBuf, 0, gamePullShortBuf.size, AudioRecord.READ_NON_BLOCKING)
                             if (n > 0) {
                                 val invScale = 1.0f / 32768.0f
-                                for (i in 0 until n) {
-                                    gamePullBuf[i] = gamePullShortBuf[i] * invScale
-                                }
+                                for (i in 0 until n) gamePullBuf[i] = gamePullShortBuf[i] * invScale
                             }
                             n
                         }
@@ -1230,7 +1287,6 @@ class SolDualAudioEngine(private val context: Context) {
                         releaseGameSafely()
                         gameFrameBuf.fill(0f)
                     } else {
-                        // Seamless fractional 1-stereo-pair slip if game capture ring buffer drifts >90ms
                         if (ringAvailable >= STEREO_SAMPLES_PER_10MS * 9 &&
                             totalInputFramesProcessed - lastDriftCorrectionFrame > 25L
                         ) {
@@ -1305,9 +1361,7 @@ class SolDualAudioEngine(private val context: Context) {
                 pocketDuckSmooth += pocketCoeff * (targetPocketCut - pocketDuckSmooth)
 
                 val pocketActiveNow = vocalPocketCutFactor > 0.001f || pocketDuckSmooth > 0.001f
-                if (wasPocketActive && !pocketActiveNow) {
-                    gameVocalPocketExtractor.reset()
-                }
+                if (wasPocketActive && !pocketActiveNow) gameVocalPocketExtractor.reset()
                 wasPocketActive = pocketActiveNow
 
                 val targetGameMute = if (gameStreamMuted) 0.0f else 1.0f
@@ -1329,9 +1383,7 @@ class SolDualAudioEngine(private val context: Context) {
                 wasFootstepOn = footOn
 
                 val subFilterActiveNow = subOn || subPunchVoiceGainSmooth > 0.001f
-                if (wasSubFilterActive && !subFilterActiveNow) {
-                    gameSubBandExtractor.reset()
-                }
+                if (wasSubFilterActive && !subFilterActiveNow) gameSubBandExtractor.reset()
                 wasSubFilterActive = subFilterActiveNow
 
                 val targetSubVoiceGain = if (!subOn || speechNow) 0.0f else 0.42f
@@ -1357,21 +1409,16 @@ class SolDualAudioEngine(private val context: Context) {
                     var gL = rawGL * effectiveGameGain
                     var gR = rawGR * effectiveGameGain
 
-                    // SolPocket™: carves a gentle -5 dB 450..2800 Hz vocal pocket in game audio while keeping bass & footsteps crisp
                     if (pocketActiveNow) {
-                        val pocketL = gameVocalPocketExtractor.processL(gL)
-                        val pocketR = gameVocalPocketExtractor.processR(gR)
-                        gL -= pocketL * pocketDuckSmooth
-                        gR -= pocketR * pocketDuckSmooth
+                        gL -= gameVocalPocketExtractor.processL(gL) * pocketDuckSmooth
+                        gR -= gameVocalPocketExtractor.processR(gR) * pocketDuckSmooth
                     }
 
                     val subRate = if (targetSubVoiceGain < subPunchVoiceGainSmooth) 0.015f else 0.0025f
                     subPunchVoiceGainSmooth += subRate * (targetSubVoiceGain - subPunchVoiceGainSmooth)
                     if (subOn || subPunchVoiceGainSmooth > 0.001f) {
-                        val subBandL = gameSubBandExtractor.processL(gL)
-                        val subBandR = gameSubBandExtractor.processR(gR)
-                        gL += subBandL * subPunchVoiceGainSmooth
-                        gR += subBandR * subPunchVoiceGainSmooth
+                        gL += gameSubBandExtractor.processL(gL) * subPunchVoiceGainSmooth
+                        gR += gameSubBandExtractor.processR(gR) * subPunchVoiceGainSmooth
                     }
 
                     if (footOn) {
@@ -1383,7 +1430,6 @@ class SolDualAudioEngine(private val context: Context) {
                         val totalCrunchLift = 0.29f + sonarFootstepExtraLiftSmooth
                         val footBandL = gameFootstepBandExtractor.processL(gL)
                         val footBandR = gameFootstepBandExtractor.processR(gR)
-                        // Side-weighted 2.45 kHz crunch: pops L/R directional footsteps without making centered teammates shrill
                         val footMid = 0.5f * (footBandL + footBandR) * (0.55f * totalCrunchLift)
                         val footSide = 0.5f * (footBandL - footBandR) * (1.20f * totalCrunchLift)
                         gL += footMid + footSide
@@ -1391,7 +1437,6 @@ class SolDualAudioEngine(private val context: Context) {
                     }
 
                     if (wideOn) {
-                        // Center-Locked M/S Widener: Mid stays exact 1.00x (100% safe for CODM teammates & story narrators)
                         val mid = 0.5f * (gL + gR)
                         val side = 0.5f * (gL - gR)
                         sideLowPassState += 0.026f * (side - sideLowPassState)
@@ -1420,7 +1465,6 @@ class SolDualAudioEngine(private val context: Context) {
                     val cleanL = if (sumL.isFinite()) sumL else 0.0f
                     val cleanR = if (sumR.isFinite()) sumR else 0.0f
 
-                    // Measure ITU-R BS.1770-5 K-weighted energy before applying gentle SolLUFS™ master trim
                     val kwL = kWeightRlbHpf.processL(kWeightPreShelf.processL(cleanL))
                     val kwR = kWeightRlbHpf.processR(kWeightPreShelf.processR(cleanR))
                     kWeightSumSqL += kwL.toDouble() * kwL.toDouble()
@@ -1436,7 +1480,7 @@ class SolDualAudioEngine(private val context: Context) {
                     prevSampleR0 = prevSampleR1; prevSampleR1 = prevSampleR2; prevSampleR2 = inR
 
                     val incomingPeak = max(truePeakL, truePeakR)
-                    val ceiling = 0.875f // -1.16 dBTP broadcast peak ceiling
+                    val ceiling = 0.875f
                     val reqGain = if (incomingPeak > ceiling) {
                         (ceiling / incomingPeak).coerceIn(0.15f, 1.0f)
                     } else {
@@ -1457,7 +1501,6 @@ class SolDualAudioEngine(private val context: Context) {
                     lookAheadIdx = (lookAheadIdx + 1) % lookAheadFrames
                 }
 
-                // Update silence-gated SolLUFS™ 3-second servo toward -14.0 LUFS (±4 dB max, never boosts lobby silence)
                 val instMeanSq = (kWeightSumSqL + kWeightSumSqR) / MONO_SAMPLES_PER_10MS.toDouble()
                 val instLufs = computeKWeightedLufsDb(instMeanSq)
                 val programActiveForLufs = (instLufs > LUFS_SILENCE_GATE_DB) && (speechNow || gameAudioReceivingSignal)
@@ -1469,13 +1512,12 @@ class SolDualAudioEngine(private val context: Context) {
                     solLufsGainDb += 0.02f * (errorDb - solLufsGainDb)
                 }
 
-                // AI Auto-Clutch Highlight Detector: gated strictly to LIVE scene & unmuted game audio
                 if (streamSceneIsLive && !gameStreamMuted && !micDsp.streamMicMuted &&
                     rawGameBlastEnv > 0.26f && micDsp.excitedCalloutActive
                 ) {
                     consecutiveClutchFrames++
                     if (consecutiveClutchFrames == 35) {
-                        val elapsedSec = max(1L, totalMasterFramesEmitted / 100L)
+                        val elapsedSec = max(1L, totalInputFramesProcessed / 100L)
                         DiagnosticsLogger.markAiClutchHighlight(
                             elapsedStreamSec = elapsedSec,
                             detail = "🤖 AI Auto-Clutch (Intense Gunfight + Callout)",
@@ -1486,12 +1528,18 @@ class SolDualAudioEngine(private val context: Context) {
                     consecutiveClutchFrames = max(0, consecutiveClutchFrames - 1)
                 }
 
-                // 7. SolSync™ Master Audio PLL + 480-Sample Ring FIFO (fixes 67–83 ms marathon quartz drift)
+                // 7. SolSync™ Master Audio PLL + 480-Sample Ring FIFO (seeded to wall clock on Frame #0 for 0ms startup step)
                 val nowWallUs = max(0L, (System.nanoTime() / 1000L) - originTimeUs)
+                if (totalInputFramesProcessed == 0L) {
+                    val initIdx = computeInitialAudioFrameIndex(nowWallUs)
+                    totalMasterFramesEmitted = initIdx
+                    lastQueuedInputPtsUs = (initIdx - 1L) * FRAME_DURATION_US
+                    smoothedWallDriftUs = 0.0
+                }
                 val currentAudioPtsUs = totalMasterFramesEmitted * FRAME_DURATION_US
                 val rawWallDriftUs = nowWallUs - currentAudioPtsUs
                 smoothedWallDriftUs = if (totalInputFramesProcessed == 0L) {
-                    rawWallDriftUs.toDouble()
+                    0.0
                 } else {
                     0.95 * smoothedWallDriftUs + 0.05 * rawWallDriftUs.toDouble()
                 }
@@ -1503,8 +1551,7 @@ class SolDualAudioEngine(private val context: Context) {
                 masterSyncFifo.pushBlockWithSlip(masterLimitedL, masterLimitedR, MONO_SAMPLES_PER_10MS, pllDelta)
                 totalInputFramesProcessed++
 
-                // Extreme OS-pause / phone-call hard-resync safety valve (>250 ms)
-                if (abs(rawWallDriftUs) > MASTER_HARD_RESYNC_DRIFT_US && totalMasterFramesEmitted > 20L) {
+                if (abs(rawWallDriftUs) > MASTER_HARD_RESYNC_DRIFT_US && totalInputFramesProcessed > 20L) {
                     totalMasterFramesEmitted = max(totalMasterFramesEmitted, nowWallUs / FRAME_DURATION_US)
                     smoothedWallDriftUs = 0.0
                 }
@@ -1517,8 +1564,8 @@ class SolDualAudioEngine(private val context: Context) {
                     lastQueuedInputPtsUs = ptsUs
                     totalMasterFramesEmitted++
 
-                    // Optional RTMPS handshake gate (prevents pre-connect buffer waste when toggled by Service)
-                    if (!rtmpHandshakeReady && totalMasterFramesEmitted < 250L) {
+                    if (!rtmpHandshakeReady && handshakeGateFrames < 250L) {
+                        handshakeGateFrames++
                         continue
                     }
 
@@ -1530,8 +1577,7 @@ class SolDualAudioEngine(private val context: Context) {
 
                     try {
                         var inIdx = codec.dequeueInputBuffer(15_000L)
-                        if (inIdx < 0 && totalMasterFramesEmitted <= 15L && isRunning) {
-                            // One gentle warm-up retry during initial 150 ms AAC startup handshake
+                        if (inIdx < 0 && totalInputFramesProcessed <= 15L && isRunning) {
                             inIdx = codec.dequeueInputBuffer(10_000L)
                         }
                         if (inIdx >= 0) {
@@ -1663,6 +1709,7 @@ class SolDualAudioEngine(private val context: Context) {
             }
             val desiredEffectiveAec = computeEffectiveSpeakerAec(context, activeSpeakerAecEnabled, activeMicDeviceId)
             effectiveSpeakerAecActive = desiredEffectiveAec
+            lastLoggedMicHalRate = -1
             val reopened = buildMicAudioRecord(
                 context = context,
                 requestedSource = fallbackSrc,
@@ -1677,6 +1724,7 @@ class SolDualAudioEngine(private val context: Context) {
             if (reopened != null) {
                 micSession = reopened
                 micDsp.activeHalSampleRateHz = reopened.sampleRateHz
+                lastLoggedMicHalRate = reopened.sampleRateHz
                 effectiveSpeakerAecActive = computeEffectiveSpeakerAec(
                     context,
                     activeSpeakerAecEnabled,
@@ -1706,10 +1754,6 @@ class SolDualAudioEngine(private val context: Context) {
         }
     }
 
-    /**
-     * Strictly matches ONLY our own AudioRecord.audioSessionId so another app's in-game voice chat
-     * session never triggers false [MIC_OK] or silence events.
-     */
     private fun findOurRecordingConfiguration(rec: AudioRecord): AudioRecordingConfiguration? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return null
         return try {
@@ -1771,10 +1815,8 @@ class SolDualAudioEngine(private val context: Context) {
                     val halRate = actualFmt.sampleRate
                     val clientRate = clientFmt.sampleRate
 
-                    // Feed true effective HAL bandwidth directly into MicDspProcessor for Auto 16 kHz Air Restoration
-                    if (halRate > 0) {
-                        micDsp.activeHalSampleRateHz = min(halRate, session.sampleRateHz)
-                    }
+                    val effectiveHal = resolveEffectiveHalSampleRateHz(halRate, session.sampleRateHz)
+                    applyLiveHalSampleRateUpdate(effectiveHal)
 
                     val isBuiltInOrWired = routedDev == null || (
                         routedDev.type != AudioDeviceInfo.TYPE_BLUETOOTH_SCO &&
@@ -1933,11 +1975,6 @@ class SolDualAudioEngine(private val context: Context) {
         }
     }
 
-    /**
-     * Wraps an active microphone AudioRecord across 48 kHz PCM_FLOAT, 48 kHz PCM_16BIT,
-     * and alternate-sample-rate PCM_16BIT fallbacks, always delivering exact 480-sample / 48 kHz
-     * mono float frames with zero per-frame allocations.
-     */
     private class OpenedMicSession(
         val record: AudioRecord,
         val sampleRateHz: Int,
@@ -2017,26 +2054,34 @@ class SolDualAudioEngine(private val context: Context) {
         internal const val MIC_RECOVERY_SILENCED_FRAMES = 150
         internal const val MIC_RECOVERY_UNKNOWN_ZERO_FRAMES = 800
 
-        // Startup Fast Mic-Reclaim Probe + 3-Strike Anti-Raktabija Circuit Breaker
         internal const val STARTUP_FAST_RECLAIM_WINDOW_MS = 12_000L
         internal const val STARTUP_FAST_RECLAIM_COOLDOWN_MS = 2_000L
         internal const val STARTUP_FAST_RECLAIM_MAX_STRIKES = 3
 
-        // SolSync™ PLL & SolLUFS™ Master Constants
         internal const val MASTER_PLL_DEADBAND_US = 15_000L
         internal const val MASTER_HARD_RESYNC_DRIFT_US = 250_000L
         internal const val LUFS_TARGET_DB = -14.0f
         internal const val LUFS_SILENCE_GATE_DB = -45.0f
         internal const val LUFS_MAX_TRIM_DB = 4.0f
-        private const val SOFT_KNEE_THRESH = 0.7079458f // -3.0 dBFS
-        private const val SOFT_KNEE_CEIL = 0.875f       // -1.16 dBTP
+        private const val SOFT_KNEE_THRESH = 0.7079458f
+        private const val SOFT_KNEE_CEIL = 0.875f
 
-        /**
-         * SolSync™ Master Audio PLL slip selector:
-         * - Positive wallDriftUs (audio PTS behind wall clock) -> +1 sample every 2 frames (pulls PTS forward).
-         * - Negative wallDriftUs (audio PTS ahead of wall clock) -> -1 sample every 2 frames (pulls PTS back).
-         * - Deadband <= 15 ms -> exact 0 (bit-identical passthrough).
-         */
+        internal fun resolveEffectiveHalSampleRateHz(
+            reportedHalRateHz: Int,
+            captureSampleRateHz: Int
+        ): Int {
+            val safeCap = if (captureSampleRateHz > 0) captureSampleRateHz else SAMPLE_RATE
+            return if (reportedHalRateHz > 0) min(reportedHalRateHz, safeCap) else safeCap
+        }
+
+        internal fun computeInitialAudioFrameIndex(
+            nowWallUs: Long,
+            frameDurationUs: Long = FRAME_DURATION_US
+        ): Long {
+            if (nowWallUs <= 0L || frameDurationUs <= 0L) return 0L
+            return nowWallUs / frameDurationUs
+        }
+
         internal fun computeMasterPllDeltaSamples(
             smoothedWallDriftUs: Long,
             inputFrameIndex: Long
@@ -2046,11 +2091,6 @@ class SolDualAudioEngine(private val context: Context) {
             return if (smoothedWallDriftUs > 0L) 1 else -1
         }
 
-        /**
-         * SolPocket™ User-Scaled Vocal-Pocket Ducking parameters:
-         * - Respects user's vadDuckingPercent == 0 (returns 0, 0 -> 100% bypassed).
-         * - Replaces heavy broadband crushing with half-depth broadband duck + -5 dB 450..2800 Hz vocal carve.
-         */
         internal fun computeSolPocketDuckParams(vadDuckingAmount: Float): Pair<Float, Float> {
             val d = vadDuckingAmount.coerceIn(0.0f, 0.80f)
             if (d <= 0.01f) return 0.0f to 0.0f
@@ -2060,10 +2100,6 @@ class SolDualAudioEngine(private val context: Context) {
             return broadbandDuck to pocketSubFactor
         }
 
-        /**
-         * C1-smooth -3 dBFS soft-knee tanh warm saturation right ahead of the 64-sample 4x peak limiter.
-         * Exact linear passthrough for |x| <= 0.7079 (-3 dBFS).
-         */
         internal fun applySoftKneeTanh(x: Float): Float {
             if (!x.isFinite()) return 0.0f
             val ax = abs(x)
@@ -2073,20 +2109,11 @@ class SolDualAudioEngine(private val context: Context) {
             return if (x >= 0f) shaped else -shaped
         }
 
-        /**
-         * Official ITU-R BS.1770-4 / BS.1770-5 stereo loudness calculation:
-         * LUFS = -0.691 + 10 * log10(zL + zR).
-         */
         internal fun computeKWeightedLufsDb(stereoMeanSquareSum: Double): Float {
             if (!stereoMeanSquareSum.isFinite() || stereoMeanSquareSum <= 1e-10) return -90.0f
             return (-0.691 + 10.0 * log10(stereoMeanSquareSum)).toFloat().coerceIn(-90.0f, 0.0f)
         }
 
-        /**
-         * Startup Fast Mic-Reclaim Probe (first 12s, 2s cooldown, 3-strike Anti-Raktabija Circuit Breaker):
-         * Resolves 36s/103s post-LMKD mic startup stalls when CODM already holds the mic HAL,
-         * while NEVER restarting a healthy quiet room (osReportedSilenced == false).
-         */
         internal fun shouldTriggerStartupFastMicReclaim(
             elapsedSinceStartMs: Long,
             hasReceivedRealAudio: Boolean,
@@ -2104,10 +2131,6 @@ class SolDualAudioEngine(private val context: Context) {
             return osReportedSilenced == true && consecutiveExactZeroFrames >= 100
         }
 
-        /**
-         * Cycles alternate Android AudioSource paths during recovery so SolStream never endlessly
-         * re-requests the exact VOICE_RECOGNITION source Android just silenced.
-         */
         internal fun resolveNextRecoveryAudioSource(
             requestedSource: Int,
             recoveryAttemptIndex: Int,
@@ -2142,26 +2165,14 @@ class SolDualAudioEngine(private val context: Context) {
         internal fun shouldDeferPostCallMicRestore(
             nowMonoMs: Long,
             settleUntilMonoMs: Long
-        ): Boolean {
-            return settleUntilMonoMs > 0L && nowMonoMs < settleUntilMonoMs
-        }
+        ): Boolean = settleUntilMonoMs > 0L && nowMonoMs < settleUntilMonoMs
 
         internal fun shouldRetryTransientAacException(
             isTransient: Boolean,
             isRunning: Boolean,
             consecutiveTransientErrors: Int
-        ): Boolean {
-            return isTransient && isRunning && consecutiveTransientErrors < MAX_TRANSIENT_AAC_RETRIES
-        }
+        ): Boolean = isTransient && isRunning && consecutiveTransientErrors < MAX_TRANSIENT_AAC_RETRIES
 
-        /**
-         * Guards automatic microphone rebuilds against false triggers on legitimate digital silence:
-         * - Enforces a strict 15-second cooldown between recovery attempts.
-         * - Recovers quickly (~300 ms) on real AudioRecord read errors.
-         * - Recovers after 1.5s of exact zeros ONLY when Android confirms isClientSilenced == true.
-         * - NEVER restarts a healthy silent mic when Android reports isClientSilenced == false.
-         * - Allows an 8-second exact-zero fallback only if recording configuration is unavailable (null).
-         */
         internal fun shouldTriggerMicRecovery(
             consecutiveReadErrors: Int,
             consecutiveExactZeroFrames: Int,
@@ -2423,10 +2434,7 @@ class SolDualAudioEngine(private val context: Context) {
                         rec = created
                         if (created.state == AudioRecord.STATE_INITIALIZED) {
                             if (targetDevice != null && shouldPinDeviceUpfront) {
-                                try {
-                                    created.setPreferredDevice(targetDevice)
-                                } catch (_: Exception) {
-                                }
+                                try { created.setPreferredDevice(targetDevice) } catch (_: Exception) {}
                             }
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
                                 targetDevice?.type == AudioDeviceInfo.TYPE_BUILTIN_MIC
@@ -2492,10 +2500,7 @@ class SolDualAudioEngine(private val context: Context) {
                                         routed.type == AudioDeviceInfo.TYPE_BLE_HEADSET
                                     )
                                 if (shouldPinDeviceUpfront || (!isExplicitBluetoothMic && routedToBtCallMic)) {
-                                    try {
-                                        created.setPreferredDevice(targetDevice)
-                                    } catch (_: Exception) {
-                                    }
+                                    try { created.setPreferredDevice(targetDevice) } catch (_: Exception) {}
                                 }
                             }
                             return OpenedMicSession(
@@ -2518,7 +2523,6 @@ class SolDualAudioEngine(private val context: Context) {
             return null
         }
 
-        // === 10-SECOND GUIDED GAMING GRIP CALIBRATOR & AUTO-ADVISOR (SYNCED WITH SOLLUXE™ 3.2 PURE) ===
         fun recordGuidedTenSecondMicTest(
             context: Context,
             settings: StreamSettings,
@@ -2591,7 +2595,7 @@ class SolDualAudioEngine(private val context: Context) {
                     var abortedEarly = false
 
                     FileOutputStream(outFile).use { fos ->
-                        val totalFrames = 1000 // 10.0 seconds (1000 * 10ms)
+                        val totalFrames = 1000
                         for (frame in 0 until totalFrames) {
                             if (calibrationRecordCancelRequested ||
                                 SolStreamService.isBroadcastLive ||
