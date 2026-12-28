@@ -22,6 +22,7 @@ import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.security.KeyStore
 import java.security.UnrecoverableKeyException
+import java.util.Arrays
 import java.util.Locale
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -54,16 +55,16 @@ data class StreamSettings(
     val framingMode: String = "FIT",              // "FIT", "STRETCH", "SMART", "FILL"
     val smartZoomPercent: Int = 108,              // 100..250% (10-step landscape & 9:16 center zoom)
 
-    // === OpenGL ES 3.0/2.0 SolClarity™ Ultra 2.0 Visual Engine, Stackable Filters & Scenes ===
+    // === OpenGL ES 3.0/2.0 SolClarity™ Ultra 2.2 Visual Engine, Stackable Filters & Scenes ===
     val glEngineMode: String = "AUTO",            // "AUTO", "ES30", "ES20"
     val upscalerMode: String = "BICUBIC",         // "BILINEAR", "BICUBIC" (Auto Crisp-RGSS), "LANCZOS" (Auto Crisp-RGSS)
-    val hdr10Enabled: Boolean = false,            // True 10-Bit BT.2020 HLG10 HDR (when HW Main10 supported)
+    val hdr10Enabled: Boolean = false,            // True 10-Bit BT.2020 HLG10 HDR (YouTube HEVC Main10 only)
     val cinematicFilmic: Boolean = false,         // Backwards-compatible mirror of (cinemaGradeMode != "OFF")
     val cinemaGradeMode: String = "OFF",          // "OFF", "SOL_CINEMA", "BLOCKBUSTER", "ESPORTS"
-    val amoledVivid: Boolean = false,             // Grade-Aware AMOLED Vivid 2.0 (Samsung S24/S25/S26 Ultra pop)
+    val amoledVivid: Boolean = false,             // Clamped Perceptual OKLab AMOLED Vivid 3.0
     val shadowBoost: Boolean = false,             // Stackable Adaptive Dark-Corner Enemy Clarifier
     val colorTempFilter: String = "NEUTRAL",      // 5-Step Kelvin: "ICY", "COOL", "NEUTRAL", "GOLDEN", "WARM"
-    val gpuSharpen: Boolean = false,              // Stackable Phase-Locked Luma-CAS (Y-only, halo-free)
+    val gpuSharpen: Boolean = false,              // Stackable SolPulse™ Phase-Locked Luma-CAS (Y-only, halo-free)
     val roiMode: String = "AUTO",                 // "OFF", "AUTO", "CENTER", "HUD"
     val keyframeIntervalSec: Int = 2,             // 1 or 2 seconds (locked to 2s on Twitch/Kick)
     val maxBFrames: Int = 0,                      // Locked to 0 (RootEncoder 2.8.2 RTMP packetizer writes CTS=0)
@@ -77,7 +78,7 @@ data class StreamSettings(
     val minimapShieldEnabled: Boolean = false,    // Stream-sniper / Privacy zone blur
     val minimapShieldCorner: String = "TOP_RIGHT",// "TOP_RIGHT", "TOP_RIGHT_SMALL", "TOP_RIGHT_LARGE", "TOP_LEFT", "BOTTOM_LEFT", "BOTTOM_RIGHT", "CENTER_BOX", "KEYBOARD"
 
-    // === 6-Stage Isolated 32-Bit Float / 64-Bit Double SolLuxe™ 3.0 Pure Voice + Stereo Game Soundstage ===
+    // === 6-Stage Isolated 32-Bit Float / 64-Bit Double SolLuxe™ 3.2 Pure Voice + Stereo Game Soundstage ===
     val micDeviceId: Int = -1,
     val micAudioSource: Int = 0,                  // 0 = AUTO, 1 = MIC, 6 = VOICE_RECOGNITION, 7 = VOICE_COMM
     val audioBitrateKbps: Int = 256,              // 64, 96, 128, 160, 192, 256, 320 kbps
@@ -88,21 +89,21 @@ data class StreamSettings(
     val hpfCutoffHz: Int = 68,                    // Auto (55M/68N/85F) or Manual: 0, 50, 55, 60, 65, 68, 70, 75, 85, 95, 105, 120 Hz
     val hpfAutoMode: Boolean = true,              // true = tracks profile/hardware default; false = preserves explicit manual HPF across preset switches
     val transientTamerEnabled: Boolean = true,    // Stage 2: Raised-Cosine Micro-Impulse Clamper (<0.6ms zap/pop guard)
-    val noiseGateEnabled: Boolean = true,         // Stage 3: Hybrid Neural-VAD Smooth Soft-Floor Expander (8ms attack / 220ms release)
-    val voiceEqEnabled: Boolean = true,           // Stage 5: 4-Gear × 3-Gender Condenser EQ (Chest, Mud, Anti-Nasal, Silk Presence, Air Shelf)
-    val deEsserEnabled: Boolean = true,           // Stage 6: Post-EQ/Post-Comp Dynamic Sibilance-Ratio De-Esser (6.2/6.7/7.2 kHz)
-    val velvetWarmthEnabled: Boolean = true,      // Stage 5: Low-Band Analog Warmth Shaper (clean sub-warmth; zero Neutral/Female 2f mud)
+    val noiseGateEnabled: Boolean = true,         // Stage 3: Hybrid Neural-VAD Smooth Soft-Floor Expander + Dual-Band Breath Suppressor
+    val voiceEqEnabled: Boolean = true,           // Stage 5: 4-Gear × 3-Gender Condenser EQ + Auto 16 kHz Air Restorer
+    val deEsserEnabled: Boolean = true,           // Stage 6: Level-Synced Dynamic Sibilance-Ratio De-Esser (6.2/6.7/7.2 kHz)
+    val velvetWarmthEnabled: Boolean = true,      // Stage 5: Low-Band Analog Warmth Shaper
     val compressorEnabled: Boolean = true,        // Stage 6: Gender-Sidechain Soft-Knee Broadcast Leveler (10ms/130ms, 2.5:1)
-    val whisperLiftEnabled: Boolean = true,       // Stage 6: Continuous VAD-Synced Quiet-Speech Upward Lift (0.25..0.55 ramp × expander gain)
+    val whisperLiftEnabled: Boolean = true,       // Stage 6: Continuous VAD-Synced Quiet-Speech Upward Lift
     val slowAgcEnabled: Boolean = true,           // Stage 6: Gentle Speech-Synced Broadcast Loudness Stabilization
-    val speakerAecEnabled: Boolean = false,       // Default OFF (Strictly disabled on earphones via effectiveSpeakerAec; double-talk safe on speakerphone)
+    val speakerAecEnabled: Boolean = false,       // Default OFF (Strictly disabled on earphones via effectiveSpeakerAec)
     val micGainPercent: Int = 130,                // Stage 6 Output: True Post-DSP Mic Boost (50..250%)
-    val gameGainPercent: Int = 100,               // 0..250% (Protected by 4x Cubic Look-Ahead Limiter)
-    val gameCinemaWideEnabled: Boolean = false,   // Stackable Game Bus: Loudness-normalized Mid-Side 3D widener
+    val gameGainPercent: Int = 100,               // 0..250% (Protected by SolLUFS™ + 4x Cubic Look-Ahead Limiter)
+    val gameCinemaWideEnabled: Boolean = false,   // Stackable Game Bus: Center-Locked Mid-Side 3D widener
     val gameSubPunchEnabled: Boolean = false,     // Stackable Game Bus: +3.0 dB @ 62 Hz theater sub-punch (Phase-safe voice duck)
-    val gameFootstepFocusEnabled: Boolean = false,// Stackable Game Bus: Dual-Band 250Hz Thump + 2450Hz Crunch + Sonar Lift
+    val gameFootstepFocusEnabled: Boolean = false,// Stackable Game Bus: Dual-Band 250Hz Thump + Side-Weighted 2450Hz Crunch + Sonar Lift
     val gameBlastTamerEnabled: Boolean = false,   // Stackable Game Bus: Smooth 35ms release explosion spike tamer
-    val vadDuckingPercent: Int = 0,               // 0, 10, 15, 20, 25, 30, 35, 40, 50, 60, 70%
+    val vadDuckingPercent: Int = 0,               // 0, 10, 15, 20, 25, 30, 35, 40, 50, 60, 70% (drives SolPocket™)
     val micSyncDelayMs: Int = 0,                  // 0, 15, 30, 45, 60, 80, 100, 120, 150, 180, 200 ms
 
     // === Survival, Privacy & Extensions ===
@@ -113,21 +114,25 @@ data class StreamSettings(
     val simulcastSplitEncode: Boolean = false,    // Mode 2: Uses secondary HW encoder for 1080p H.264 simulcast on Flagship/Ultra
 
     // === Pro Broadcast Overlays (Strictly Opt-In, 0 MB VRAM When OFF) ===
-    val hudTelemetryEnabled: Boolean = false,     // SolHUD™ Live GPU FPS • °C • Mbps badge (visible in Single-App Capture)
+    val hudTelemetryEnabled: Boolean = false,     // SolHUD™ Live GPU FPS • °C • Mbps badge
     val hudTelemetryCorner: String = "TOP_LEFT",  // "TOP_LEFT", "TOP_RIGHT", "BOTTOM_LEFT", "BOTTOM_RIGHT"
     val qrOverlayEnabled: Boolean = false,        // Pure-Kotlin offline Corner QR (YouTube / Discord / Creator Link)
     val qrOverlayText: String = "",               // Max 200 chars (QR Version 1..10 Level M safe)
     val qrOverlayCorner: String = "BOTTOM_RIGHT", // "TOP_LEFT", "TOP_RIGHT", "BOTTOM_LEFT", "BOTTOM_RIGHT"
-    val pngTuberEnabled: Boolean = false,         // Zero-Camera 2-PNG voice-reactive avatar (uses existing vadSpeechActive)
+    val pngTuberEnabled: Boolean = false,         // Zero-Camera 2-PNG voice-reactive avatar
     val pngTuberCorner: String = "BOTTOM_LEFT",   // "TOP_LEFT", "TOP_RIGHT", "BOTTOM_LEFT", "BOTTOM_RIGHT"
     val pngTuberSizePercent: Int = 18,            // 12..30% of output frame height
 
     // === SolShorts™ Studio Controls (All Freely Toggleable — Zero Locks/Caps) ===
-    val shortsVerticalAnchor: String = "CENTER",  // "CENTER" (0%) or "ABOVE_CHAT" (+10% upward shift above YouTube Shorts chat)
-    val shortsMinimapLoupe: String = "OFF",       // "OFF", "TOP_RIGHT", "TOP_LEFT" (0-copy GPU radar crop above gameplay)
-    val shortsScoreLoupe: String = "OFF",         // "OFF", "TOP_LEFT_FEED" (Score+Killfeed), "TOP_LEFT" (Score/Squad), "TOP_CENTER"
+    val shortsVerticalAnchor: String = "CENTER",  // "CENTER" (0%) or "ABOVE_CHAT" (+10% upward shift)
+    val shortsMinimapLoupe: String = "OFF",       // "OFF", "TOP_RIGHT", "TOP_LEFT"
+    val shortsScoreLoupe: String = "OFF",         // "OFF", "TOP_LEFT_FEED", "TOP_LEFT", "TOP_CENTER"
     val shortsHeaderLayout: Boolean = false,      // Docks SolHUD / QR / PNGTuber cleanly above gameplay in 9:16 mode
-    val shortsCaptureCooler: Boolean = true       // Toggleable 3-tier <=1080p 9:16 capture cooler (1600 / 1760 / 1920)
+    val shortsCaptureCooler: Boolean = true,      // Toggleable 3-tier <=1080p 9:16 capture cooler (1600 / 1760 / 1920)
+
+    // === SolShield™ Security & Optional Biometric Vault Lock (v1.7.0 Schema 9) ===
+    val solShieldEnabled: Boolean = true,         // Self-only integrity, MITM proxy & rogue mic monitor
+    val vaultBiometricLockEnabled: Boolean = false // Opt-in Fingerprint / Device-PIN lock for viewing/editing keys
 )
 
 data class StudioProfile(
@@ -168,7 +173,8 @@ object KeystoreVault {
     private const val KEY_PROFILE_SLOT_PREFIX = "studio_profile_slot_v1_"
 
     private val vaultLock = Any()
-    private val invisibleWhitespaceRegex = Regex("[\\s\\u200B\\u200C\\u200D\\uFEFF]+")
+    // Strips ALL whitespace, ASCII control chars (\p{Cc}), zero-width chars, BOM & BiDi spoofing controls (\p{Cf})
+    private val unsafeKeyCharsRegex = Regex("[\\s\\p{Cc}\\p{Cf}]+")
     private val validOverlayCorners = setOf("TOP_LEFT", "TOP_RIGHT", "BOTTOM_LEFT", "BOTTOM_RIGHT")
 
     @Volatile private var cachedSecurityLabel: String? = null
@@ -212,10 +218,6 @@ object KeystoreVault {
         return if (norm in COLOR_TEMP_ORDER) norm else "NEUTRAL"
     }
 
-    /**
-     * Non-blocking color-grading hint shown when a user stacks RRR Blockbuster (Gold & Teal)
-     * with COOL/ICY white balance or AMOLED Vivid 2.0 so they know why tones may intensify.
-     */
     fun resolveFilterClashTip(
         cinemaGradeMode: String,
         colorTempFilter: String,
@@ -242,7 +244,7 @@ object KeystoreVault {
         else -> DeviceTier.FLAGSHIP
     }
 
-    // === CENTRAL PLATFORM-COMPATIBILITY VALIDATOR (TWITCH / KICK / SINGLE-ENCODE SIMULCAST / B-FRAMES) ===
+    // === CENTRAL PLATFORM-COMPATIBILITY VALIDATOR (TWITCH / KICK / YOUTUBE HDR10 / SIMULCAST / B-FRAMES) ===
 
     fun isSingleEncodeSimulcast(settings: StreamSettings): Boolean {
         return (settings.simulcastTwitchEnabled || settings.simulcastKickEnabled) && !settings.simulcastSplitEncode
@@ -287,7 +289,7 @@ object KeystoreVault {
      * and immediately before encoder start:
      * - Twitch (primary or single-encode simulcast): H.264, CBR, <=1080p60, <=6,000 kbps, <=160 kbps AAC, 2s keyframe, HDR10 OFF.
      * - Kick (primary or single-encode simulcast): H.264, CBR, <=1080p60, <=8,000 kbps, <=160 kbps AAC, 2s keyframe, HDR10 OFF.
-     * - YouTube & Custom RTMP: Fully unlocked (360p..4K60, 0.5..100 Mbps, HEVC/H264/AV1, all SolShorts™ toggles free).
+     * - YouTube & Custom RTMP: Fully unlocked (360p..4K60, 0.5..100 Mbps, HEVC/H264/AV1), with AV1 + HDR10 auto-routed to HEVC Main10.
      * - All destinations: maxBFrames locked to 0 (RootEncoder 2.8.2 packetizer writes CTS=0).
      */
     fun enforcePlatformLimits(settings: StreamSettings): Pair<StreamSettings, Boolean> {
@@ -315,7 +317,13 @@ object KeystoreVault {
             "HEVC", "H264", "AV1" -> normalized.codec.trim().uppercase(Locale.US)
             else -> "HEVC"
         }
-        val finalCodec = if (strictDest) "H264" else normCodec
+        val finalHdr10 = if (strictDest) false else normalized.hdr10Enabled
+        // YouTube Live HDR10 requires HEVC Main10 (AV1 HDR is unsupported by ingest)
+        val finalCodec = when {
+            strictDest -> "H264"
+            finalHdr10 && normCodec == "AV1" -> "HEVC"
+            else -> normCodec
+        }
 
         var longDim = max(normalized.width, normalized.height).coerceIn(360, 3840)
         var shortDim = min(normalized.width, normalized.height).coerceIn(360, 2160)
@@ -329,7 +337,6 @@ object KeystoreVault {
         val finalBitrate = normalized.targetBitrateKbps.coerceIn(500, maxVideoBitrateKbpsForDestination(normalized))
         val finalAudioBitrate = normalized.audioBitrateKbps.coerceIn(64, maxAudioBitrateKbpsForDestination(normalized))
         val finalUseVbr = if (strictDest) false else normalized.useVbr
-        val finalHdr10 = if (strictDest) false else normalized.hdr10Enabled
         val finalKeyframe = if (strictDest) 2 else normalized.keyframeIntervalSec.coerceIn(1, 4)
         val finalBFrames = 0
 
@@ -349,7 +356,7 @@ object KeystoreVault {
     }
 
     /**
-     * Single shared coordinator for gender-matched High-Pass Filter cutoffs (SolLuxe™ 3.0 Pure):
+     * Single shared coordinator for gender-matched High-Pass Filter cutoffs (SolLuxe™ 3.2 Pure):
      * - MALE:    55 Hz (clears table taps & AC hum while preserving full 95 Hz baritone chest resonance)
      * - NEUTRAL: 68 Hz
      * - FEMALE:  85 Hz
@@ -363,23 +370,18 @@ object KeystoreVault {
     }
 
     /**
-     * Strips invisible spaces, newlines, tabs, and zero-width characters copied from mobile browsers.
+     * Strips invisible spaces, newlines, tabs, ASCII control characters, zero-width spaces,
+     * BOMs, and BiDi override characters copied from mobile browsers.
      */
     fun sanitizeStreamKeyInput(rawKey: String): String {
-        return rawKey.replace(invisibleWhitespaceRegex, "").trim().trimStart('/')
+        return rawKey.replace(unsafeKeyCharsRegex, "").trim().trimStart('/')
     }
 
-    /**
-     * Detects if a user accidentally copied an RTMP/RTMPS Server URL when tapping "Paste Key".
-     */
     fun isLikelyRtmpUrl(rawText: String): Boolean {
         val clean = rawText.trim().lowercase(Locale.US)
         return clean.startsWith("rtmp://") || clean.startsWith("rtmps://")
     }
 
-    /**
-     * Builds the Card 2 Key Vault Status Badge without exposing the full secret key.
-     */
     fun getMaskedKeyStatusBadge(rawKey: String): String {
         val clean = sanitizeStreamKeyInput(rawKey)
         if (clean.isEmpty()) return "⚠️ Empty"
@@ -388,7 +390,7 @@ object KeystoreVault {
     }
 
     fun normalizeIngestUrl(rawUrl: String): String {
-        val trimmed = rawUrl.replace(invisibleWhitespaceRegex, "").trim().trimEnd('/')
+        val trimmed = rawUrl.replace(unsafeKeyCharsRegex, "").trim().trimEnd('/')
         if (trimmed.isEmpty()) return DEFAULT_YOUTUBE_RTMPS
 
         val fixedHost = trimmed
@@ -545,10 +547,6 @@ object KeystoreVault {
         return joinUrlAndStreamKey(baseUrl, activeKey)
     }
 
-    /**
-     * Builds the secondary 9:16 companion endpoint ONLY when Slot #2 has a distinct non-blank
-     * stream key (prevents primary + companion encoders from colliding on the same YouTube key).
-     */
     fun buildCompanionVerticalEndpoint(context: Context): String? {
         val shortsKey = sanitizeStreamKeyInput(getShortsStreamKey(context))
         val primaryKey = sanitizeStreamKeyInput(getStreamKey(context))
@@ -661,7 +659,7 @@ object KeystoreVault {
             }
         }
 
-        // SolClarity™ Ultra 2.0 Pre-Selected Tier Visual Defaults (Zero-Darkening, Ready Out of the Box)
+        // SolClarity™ Ultra 2.2 Pre-Selected Tier Visual Defaults (Zero-Darkening, Ready Out of the Box)
         val tierUpscaler = when (tier) {
             DeviceTier.LITE -> "BILINEAR"
             DeviceTier.ULTRA -> "LANCZOS"
@@ -717,10 +715,6 @@ object KeystoreVault {
         return enforcePlatformLimits(built).first
     }
 
-    /**
-     * Smart Cross-Phone & Destination Preset Clamping: validates an imported JSON preset against both
-     * the receiving phone's hardware scan and the active destination's streaming limits (Twitch / Kick / Simulcast).
-     */
     fun clampImportedSettingsToHardware(
         imported: StreamSettings,
         scan: DeviceScanSummary
@@ -776,7 +770,8 @@ object KeystoreVault {
         val clampedBps = destClamped.targetBitrateKbps.coerceIn(500, effectiveMaxKbps)
         if (clampedBps != destClamped.targetBitrateKbps) changed = true
 
-        val hdrOk = destClamped.hdr10Enabled && (report?.supports10BitHdr == true)
+        // YouTube Live HDR10 requires HEVC Main10 strictly (never AV1/H.264)
+        val hdrOk = destClamped.hdr10Enabled && codec == "HEVC" && (report?.supports10BitHdr == true)
         if (hdrOk != destClamped.hdr10Enabled) changed = true
 
         val dualOk = destClamped.dualFormatCompanionEnabled && scan.supportsDualFormatCompanion(primaryCodec = codec)
@@ -956,7 +951,7 @@ object KeystoreVault {
         prefs(context).edit().remove("$KEY_PROFILE_SLOT_PREFIX$safeSlot").apply()
     }
 
-    // === HARDWARE KEYSTORE AES-256-GCM ===
+    // === HARDWARE KEYSTORE AES-256-GCM WITH EPHEMERAL BYTE-ARRAY ZEROING ===
     fun getKeySecurityDescription(): String {
         cachedSecurityLabel?.let { return it }
         return synchronized(vaultLock) {
@@ -981,6 +976,12 @@ object KeystoreVault {
             } catch (_: Exception) {
                 "Android Keystore Protected"
             }
+        }
+    }
+
+    internal fun wipeByteArray(buffer: ByteArray?) {
+        if (buffer != null && buffer.isNotEmpty()) {
+            Arrays.fill(buffer, 0.toByte())
         }
     }
 
@@ -1037,34 +1038,39 @@ object KeystoreVault {
     }
 
     private fun encryptSecret(context: Context, plain: String): String? = synchronized(vaultLock) {
-        for (attempt in 0..1) {
-            try {
-                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                cipher.init(Cipher.ENCRYPT_MODE, getOrCreateAesKey(context))
-                val iv = Base64.encodeToString(cipher.iv, Base64.NO_WRAP)
-                val ct = Base64.encodeToString(
-                    cipher.doFinal(plain.toByteArray(StandardCharsets.UTF_8)),
-                    Base64.NO_WRAP
-                )
-                return@synchronized "$iv:$ct"
-            } catch (e: Exception) {
-                // Non-Destructive Keystore Recovery: only delete/regenerate master key on permanent invalidation
-                if (attempt == 0 && isPermanentKeyInvalidation(e)) {
-                    try {
-                        val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-                        ks.deleteEntry(MASTER_KEY_ALIAS)
-                        cachedSecurityLabel = null
-                    } catch (_: Exception) {
+        val plainBytes = plain.toByteArray(StandardCharsets.UTF_8)
+        try {
+            for (attempt in 0..1) {
+                try {
+                    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                    cipher.init(Cipher.ENCRYPT_MODE, getOrCreateAesKey(context))
+                    val iv = Base64.encodeToString(cipher.iv, Base64.NO_WRAP)
+                    val ct = Base64.encodeToString(
+                        cipher.doFinal(plainBytes),
+                        Base64.NO_WRAP
+                    )
+                    return@synchronized "$iv:$ct"
+                } catch (e: Exception) {
+                    if (attempt == 0 && isPermanentKeyInvalidation(e)) {
+                        try {
+                            val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+                            ks.deleteEntry(MASTER_KEY_ALIAS)
+                            cachedSecurityLabel = null
+                        } catch (_: Exception) {
+                        }
+                    } else {
+                        return@synchronized null
                     }
-                } else {
-                    return@synchronized null
                 }
             }
+            null
+        } finally {
+            wipeByteArray(plainBytes)
         }
-        null
     }
 
     private fun decryptSecret(encodedBlob: String): String = synchronized(vaultLock) {
+        var decryptedBytes: ByteArray? = null
         try {
             val parts = encodedBlob.split(':')
             if (parts.size != 2) return@synchronized ""
@@ -1074,7 +1080,8 @@ object KeystoreVault {
             val key = (ks.getKey(MASTER_KEY_ALIAS, null) as? SecretKey) ?: return@synchronized ""
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
-            String(cipher.doFinal(ct), StandardCharsets.UTF_8)
+            decryptedBytes = cipher.doFinal(ct)
+            String(decryptedBytes, StandardCharsets.UTF_8)
         } catch (e: Throwable) {
             if (isPermanentKeyInvalidation(e)) {
                 try {
@@ -1085,6 +1092,8 @@ object KeystoreVault {
                 }
             }
             ""
+        } finally {
+            wipeByteArray(decryptedBytes)
         }
     }
 
@@ -1102,7 +1111,7 @@ object KeystoreVault {
     fun exportPresetJson(s: StreamSettings): String {
         val safe = enforcePlatformLimits(s).first
         return JSONObject().apply {
-            put("solPresetSchema", 8)
+            put("solPresetSchema", 9)
             put("deviceTier", safe.deviceTier)
             put("platformPreset", safe.platformPreset)
             put("useShortsKeySlot", safe.useShortsKeySlot)
@@ -1206,6 +1215,10 @@ object KeystoreVault {
             put("shortsScoreLoupe", sanitizeShortsScoreLoupe(safe.shortsScoreLoupe))
             put("shortsHeaderLayout", safe.shortsHeaderLayout)
             put("shortsCaptureCooler", safe.shortsCaptureCooler)
+
+            // SolShield™ & Vault Lock
+            put("solShieldEnabled", safe.solShieldEnabled)
+            put("vaultBiometricLockEnabled", safe.vaultBiometricLockEnabled)
         }.toString()
     }
 
@@ -1243,7 +1256,6 @@ object KeystoreVault {
                 else -> if (rawZoom > 237) 250 else rawZoom
             }.coerceIn(100, 250)
 
-            // Backwards-compatible migration: legacy cinematicFilmic=true or "AGX" maps cleanly to SOL_CINEMA
             val resolvedGrade = if (j.has("cinemaGradeMode")) {
                 sanitizeCinemaGradeMode(j.optString("cinemaGradeMode", fallback.cinemaGradeMode))
             } else if (j.has("cinematicFilmic")) {
@@ -1356,7 +1368,10 @@ object KeystoreVault {
                     j.optString("shortsScoreLoupe", fallback.shortsScoreLoupe)
                 ),
                 shortsHeaderLayout = j.optBoolean("shortsHeaderLayout", fallback.shortsHeaderLayout),
-                shortsCaptureCooler = j.optBoolean("shortsCaptureCooler", fallback.shortsCaptureCooler)
+                shortsCaptureCooler = j.optBoolean("shortsCaptureCooler", fallback.shortsCaptureCooler),
+
+                solShieldEnabled = j.optBoolean("solShieldEnabled", fallback.solShieldEnabled),
+                vaultBiometricLockEnabled = j.optBoolean("vaultBiometricLockEnabled", fallback.vaultBiometricLockEnabled)
             )
             enforcePlatformLimits(parsed).first
         } catch (_: Exception) {
