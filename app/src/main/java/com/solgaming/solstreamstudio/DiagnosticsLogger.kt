@@ -94,7 +94,7 @@ data class BenchmarkSnapshot(
 object DiagnosticsLogger {
 
     // Synchronized to v1.7.0 in Batch 4 alongside app/build.gradle.kts & legacy test assertions
-    const val ENGINE_VERSION = "v1.6.8"
+    const val ENGINE_VERSION = "v1.7.0"
     const val RECONNECT_FRESH_WINDOW_MS = 180_000L // 3 minutes (60s checkpoint + OS restart headroom)
 
     // Standard AOSP ApplicationExitInfo reason codes (kept as pure constants for Android 10 & JVM unit test safety)
