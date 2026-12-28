@@ -9,6 +9,8 @@
 package com.solgaming.solstreamstudio
 
 import android.graphics.Bitmap
+import android.media.MediaCodecInfo
+import android.media.MediaFormat
 import android.media.MediaRecorder
 import android.os.PowerManager
 import android.view.WindowManager
@@ -16,6 +18,9 @@ import com.solgaming.solstreamstudio.benchmark.SolAppBenchmarker
 import com.solgaming.solstreamstudio.diagnostics.SolSessionReportManager
 import com.solgaming.solstreamstudio.security.SolSecurityShield
 import com.solgaming.solstreamstudio.thermal.SolThermalGovernor
+import com.solgaming.solstreamstudio.ui.DashboardDialogs
+import com.solgaming.solstreamstudio.ui.DashboardSettingsHelper
+import com.solgaming.solstreamstudio.video.SolVideoEncoderHelper
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -825,5 +830,56 @@ class SolStreamV170Tests {
         val secretBuf = "secret-key-bytes".toByteArray(StandardCharsets.UTF_8)
         KeystoreVault.wipeByteArray(secretBuf)
         assertTrue(secretBuf.all { it == 0.toByte() })
+    }
+
+    // === BATCH 4 & VIDEO SPLIT: VERSION SYNC, CLIPBOARD GUARD, TIER CUSTOMIZATION & HDR10 PRE-FRAME-1 ===
+
+    @Test
+    fun batch4DashboardAndVersionSync_verifyClipboardGuardStorageTipTierLabelAndV170() {
+        assertEquals("v1.7.0", DiagnosticsLogger.ENGINE_VERSION)
+
+        // 1. Android Binder IPC clipboard safety guard (< 1 MB)
+        val shortText = "Short session report"
+        assertEquals(shortText, DashboardDialogs.truncateForClipboardSafely(shortText, maxChars = 2048))
+        val oversized = "A".repeat(4000)
+        val truncated = DashboardDialogs.truncateForClipboardSafely(oversized, maxChars = 1500)
+        assertTrue(truncated.length <= 1500)
+        assertTrue(truncated.contains("Truncated"))
+
+        // 2. Storage-aware Samsung RAM Plus / UFS >85% alert
+        val lowTip = DashboardDialogs.formatStorageAwareSamsungTip(storageFreePercent = 10, storageFreeGb = 12.4f)
+        assertTrue(lowTip.contains("Low-Storage Alert"))
+        val okTip = DashboardDialogs.formatStorageAwareSamsungTip(storageFreePercent = 30, storageFreeGb = 38.0f)
+        assertFalse(okTip.contains("Low-Storage Alert"))
+
+        // 3. Honest Active Tier "(Customized)" detection & AV1+HDR10 -> HEVC toggle routing
+        val flagshipBase = KeystoreVault.applyPlatformAndVoiceAwareTierPreset(
+            StreamSettings(),
+            DeviceTier.FLAGSHIP,
+            scan = null
+        )
+        assertFalse(DashboardSettingsHelper.isCustomizedFromTier(flagshipBase, DeviceTier.FLAGSHIP, scan = null))
+        assertEquals("Flagship", DashboardSettingsHelper.formatActiveTierLabel(DeviceTier.FLAGSHIP, isCustomized = false))
+
+        val customFlagship = flagshipBase.copy(fps = 30)
+        assertTrue(DashboardSettingsHelper.isCustomizedFromTier(customFlagship, DeviceTier.FLAGSHIP, scan = null))
+        assertEquals("Flagship (Customized)", DashboardSettingsHelper.formatActiveTierLabel(DeviceTier.FLAGSHIP, isCustomized = true))
+
+        val hdrFromAv1 = DashboardSettingsHelper.computeHdr10Toggle(
+            StreamSettings(platformPreset = "YOUTUBE", codec = "AV1", hdr10Enabled = false)
+        )
+        assertEquals("HEVC", hdrFromAv1.updated?.codec)
+        assertEquals(true, hdrFromAv1.updated?.hdr10Enabled)
+    }
+
+    @Test
+    fun solVideoEncoderHelper_resolveVerifiedHdr10Output_preservesHlgWhenOutputFormatOmitsKeysPreFrame1() {
+        // Pre-frame-1 Exynos/Snapdragon encoders omit keys (-1) until INFO_OUTPUT_FORMAT_CHANGED -> trust Main10 HLG config
+        assertTrue(SolVideoEncoderHelper.resolveVerifiedHdr10Output(tryHdrThisAttempt = true, reportedTransfer = -1, reportedProfile = -1))
+        assertTrue(SolVideoEncoderHelper.resolveVerifiedHdr10Output(true, MediaFormat.COLOR_TRANSFER_HLG, -1))
+        assertTrue(SolVideoEncoderHelper.resolveVerifiedHdr10Output(true, -1, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10))
+        // Explicit SDR / 8-bit fallback must cleanly disable HDR10 EGL
+        assertFalse(SolVideoEncoderHelper.resolveVerifiedHdr10Output(true, MediaFormat.COLOR_TRANSFER_SDR_VIDEO, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain))
+        assertFalse(SolVideoEncoderHelper.resolveVerifiedHdr10Output(false, MediaFormat.COLOR_TRANSFER_HLG, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10))
     }
 }
