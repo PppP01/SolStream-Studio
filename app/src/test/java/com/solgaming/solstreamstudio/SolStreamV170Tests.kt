@@ -882,4 +882,163 @@ class SolStreamV170Tests {
         assertFalse(SolVideoEncoderHelper.resolveVerifiedHdr10Output(true, MediaFormat.COLOR_TRANSFER_SDR_VIDEO, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain))
         assertFalse(SolVideoEncoderHelper.resolveVerifiedHdr10Output(false, MediaFormat.COLOR_TRANSFER_HLG, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10))
     }
+
+    // === POST-MARATHON LOG PATCH: 60s POST-RELEASE COOLDOWN, 5 MBPS FLOOR & LIVE 16 KHZ HAL HOT-SWITCH ===
+
+    @Test
+    fun solTempGuard20_enforces60sPostReleaseCooldownAnd5MbpsFloor() {
+        assertEquals(5_000_000, SolThermalGovernor.MIN_TEMP_GUARD_BITRATE_BPS)
+        assertEquals(60_000L, SolThermalGovernor.POST_RELEASE_COOLDOWN_MS)
+
+        // 1. Mobile-data bitrates below 5.0 Mbps never trigger Stage 1 -15% cushioning
+        val below5M = SolThermalGovernor.evaluateSolTempGuardTransition(
+            state = SolThermalGovernor.TempGuardState(entryStreak = 2),
+            nowElapsedMs = 20_000L,
+            thermalStatus = PowerManager.THERMAL_STATUS_MODERATE,
+            headroomRatio = 0.92f,
+            avgQp = 14,
+            severeCoolModeActive = false,
+            isLiveScene = true,
+            activeBitrateBps = 4_500_000,
+            cushionedCeilingBps = 3_825_000,
+            sendQueueFrames = 0
+        )
+        assertFalse("Bitrates below 5.0 Mbps must skip SolTempGuard cushioning", below5M.active)
+
+        // 2. Bitrates >= 5.0 Mbps engage normally
+        val engagedAt5M = SolThermalGovernor.evaluateSolTempGuardTransition(
+            state = SolThermalGovernor.TempGuardState(entryStreak = 2),
+            nowElapsedMs = 20_000L,
+            thermalStatus = PowerManager.THERMAL_STATUS_MODERATE,
+            headroomRatio = 0.92f,
+            avgQp = 14,
+            severeCoolModeActive = false,
+            isLiveScene = true,
+            activeBitrateBps = 5_000_000,
+            cushionedCeilingBps = 4_250_000,
+            sendQueueFrames = 0
+        )
+        assertTrue("Bitrates >= 5.0 Mbps must engage SolTempGuard normally", engagedAt5M.active)
+
+        // 3. Dropping bitrate manually below 5.0 Mbps while cushioned releases immediately and starts cooldown
+        val releasedByLowBitrate = SolThermalGovernor.evaluateSolTempGuardTransition(
+            state = engagedAt5M,
+            nowElapsedMs = 30_000L,
+            thermalStatus = PowerManager.THERMAL_STATUS_MODERATE,
+            headroomRatio = 0.92f,
+            avgQp = 14,
+            severeCoolModeActive = false,
+            isLiveScene = true,
+            activeBitrateBps = 1_000_000,
+            cushionedCeilingBps = 850_000,
+            sendQueueFrames = 0
+        )
+        assertFalse(releasedByLowBitrate.active)
+        assertEquals(30_000L, releasedByLowBitrate.lastReleasedElapsedMs)
+
+        // 4. After 90s hold release, 60s post-release cooldown blocks 6-8s flat-temp ping-pong
+        val releasedAfterHold = SolThermalGovernor.evaluateSolTempGuardTransition(
+            state = SolThermalGovernor.TempGuardState(active = true, enteredElapsedMs = 10_000L),
+            nowElapsedMs = 100_000L,
+            thermalStatus = PowerManager.THERMAL_STATUS_MODERATE,
+            headroomRatio = 0.80f,
+            avgQp = 14,
+            severeCoolModeActive = false,
+            isLiveScene = true,
+            activeBitrateBps = 11_900_000,
+            cushionedCeilingBps = 11_900_000,
+            sendQueueFrames = 0
+        )
+        assertFalse(releasedAfterHold.active)
+        assertEquals(100_000L, releasedAfterHold.lastReleasedElapsedMs)
+
+        // Multiple hot ticks inside 60s cooldown must stay blocked AND preserve lastReleasedElapsedMs
+        var blocked = releasedAfterHold
+        for (tickMs in listOf(106_000L, 108_000L, 110_000L, 158_000L)) {
+            blocked = SolThermalGovernor.evaluateSolTempGuardTransition(
+                state = blocked,
+                nowElapsedMs = tickMs,
+                thermalStatus = PowerManager.THERMAL_STATUS_MODERATE,
+                headroomRatio = 0.92f,
+                avgQp = 14,
+                severeCoolModeActive = false,
+                isLiveScene = true,
+                activeBitrateBps = 14_000_000,
+                cushionedCeilingBps = 11_900_000,
+                sendQueueFrames = 0
+            )
+            assertFalse("Re-entry must stay blocked during 60s cooldown at ${tickMs}ms", blocked.active)
+            assertEquals(0, blocked.entryStreak)
+            assertEquals(100_000L, blocked.lastReleasedElapsedMs)
+        }
+
+        // Once 60s cooldown elapses (t >= 160_000L), 3 consecutive hot ticks re-engage cleanly
+        val s1 = SolThermalGovernor.evaluateSolTempGuardTransition(
+            blocked, 160_000L, PowerManager.THERMAL_STATUS_MODERATE, 0.92f, 14, false, true, 14_000_000, 11_900_000, 0
+        )
+        val s2 = SolThermalGovernor.evaluateSolTempGuardTransition(
+            s1, 162_000L, PowerManager.THERMAL_STATUS_MODERATE, 0.92f, 14, false, true, 14_000_000, 11_900_000, 0
+        )
+        val s3 = SolThermalGovernor.evaluateSolTempGuardTransition(
+            s2, 164_000L, PowerManager.THERMAL_STATUS_MODERATE, 0.92f, 14, false, true, 14_000_000, 11_900_000, 0
+        )
+        assertFalse(s1.active)
+        assertFalse(s2.active)
+        assertTrue("SolTempGuard must re-engage cleanly after 60s cooldown", s3.active)
+        assertEquals(0L, s3.lastReleasedElapsedMs)
+    }
+
+    @Test
+    fun solDualAudioEngine_liveHalRateAndStartupPtsSeeding_hotSwitch16kHzAirRestorer() {
+        // 1. Live HAL sample-rate resolver clamps to capture rate and falls back safely on 0
+        assertEquals(16000, SolDualAudioEngine.resolveEffectiveHalSampleRateHz(reportedHalRateHz = 16000, captureSampleRateHz = 48000))
+        assertEquals(48000, SolDualAudioEngine.resolveEffectiveHalSampleRateHz(reportedHalRateHz = 48000, captureSampleRateHz = 48000))
+        assertEquals(16000, SolDualAudioEngine.resolveEffectiveHalSampleRateHz(reportedHalRateHz = 48000, captureSampleRateHz = 16000))
+        assertEquals(48000, SolDualAudioEngine.resolveEffectiveHalSampleRateHz(reportedHalRateHz = 0, captureSampleRateHz = 48000))
+
+        // 2. Frame #0 PTS seeding aligns audio origin with post-video startup wall time (zero 300ms hop)
+        assertEquals(0L, SolDualAudioEngine.computeInitialAudioFrameIndex(0L))
+        assertEquals(0L, SolDualAudioEngine.computeInitialAudioFrameIndex(-5_000L))
+        assertEquals(30L, SolDualAudioEngine.computeInitialAudioFrameIndex(300_000L))
+        assertEquals(31L, SolDualAudioEngine.computeInitialAudioFrameIndex(315_000L))
+
+        // 3. MicDspProcessor hot-switches Auto 16 kHz Air Restorer LIVE on 48k -> 16k -> 48k without re-applying settings
+        val dsp = MicDspProcessor(48000).apply {
+            activeHalSampleRateHz = 48000
+            applyHardwareAcousticMode(HardwareAcousticMode.PHONE_STUDIO)
+            applySettings(
+                StreamSettings(
+                    voiceGenderProfile = "MALE",
+                    voicePreset = "SOL_LUXE",
+                    noiseSuppressMode = "OFF",
+                    rnnoiseLevel = 0,
+                    voiceEqEnabled = true,
+                    micGainPercent = 100
+                )
+            )
+        }
+
+        fun feedThreeVoicedFrames(offsetIdx: Int) {
+            repeat(3) { f ->
+                val frame = FloatArray(480) { i ->
+                    val t = ((offsetIdx + f) * 480 + i).toDouble() / 48000.0
+                    (0.10 * sin(2.0 * PI * 180.0 * t) + 0.05 * sin(2.0 * PI * 4200.0 * t)).toFloat()
+                }
+                dsp.processMonoFrameInPlace(frame, frame.size)
+            }
+        }
+
+        feedThreeVoicedFrames(0)
+        assertFalse("Air restorer must stay OFF at 48 kHz HAL", dsp.airRestorerActive)
+
+        // Simulate mid-match CODM voice-chat HAL down-clock via AudioRecordingCallback
+        dsp.activeHalSampleRateHz = 16000
+        feedThreeVoicedFrames(3)
+        assertTrue("Air restorer must hot-switch ON live when HAL drops to 16 kHz", dsp.airRestorerActive)
+
+        // Simulate post-match HAL restore back to 48 kHz
+        dsp.activeHalSampleRateHz = 48000
+        feedThreeVoicedFrames(6)
+        assertFalse("Air restorer must hot-switch OFF live when HAL returns to 48 kHz", dsp.airRestorerActive)
+    }
 }
