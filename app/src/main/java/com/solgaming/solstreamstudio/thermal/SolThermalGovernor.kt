@@ -18,8 +18,8 @@ import kotlin.math.min
 
 /**
  * SolTempGuard™ 2.0 Unified Thermal Governor (v1.7.0):
- * - Stage 1 (SolTempGuard™ 2.0): Heating-velocity PID damping (dT/dt in °C/min over a 30s window)
- *   + API 35+ PowerManager.getThermalHeadroomThresholds() device-calibrated headroom bands.
+ * - Stage 1 (SolTempGuard™ 2.0): Heating-velocity PID damping (dT/dt in °C/min over a 30s window),
+ *   60s post-release cooldown, 5.0 Mbps minimum engagement floor, and API 35+ device-calibrated thresholds.
  * - Stage 2 & 3 (SEVERE / CRITICAL): CFR-Safe Cool Mode, 90s cooldown hold, sticky-SEVERE recovery
  *   guard, NaN-safe headroom checks, and Critical companion-pause arbitration.
  * - Single-owner bitrate arbitration: effectiveBps = max(400_000, min(userTarget, abrTarget, thermalTarget)).
@@ -28,10 +28,12 @@ import kotlin.math.min
 internal object SolThermalGovernor {
 
     const val MIN_SAFE_BITRATE_BPS = 400_000
+    const val MIN_TEMP_GUARD_BITRATE_BPS = 5_000_000 // Never squeeze <5 Mbps mobile-data streams by -15%
 
     const val ENTRY_STREAK_TICKS = 3            // 3 x 2s = 6s entry dwell
     const val EXIT_QP_STREAK_TICKS = 3          // 3 x 2s = 6s sustained QP >= 22 exit
     const val MIN_HOLD_MS = 90_000L             // 90s minimum hold once engaged (except < MODERATE)
+    const val POST_RELEASE_COOLDOWN_MS = 60_000L // 60s anti-flap cooldown after release
     const val MAX_ENTRY_QUEUE_FRAMES = 20       // never engage during Wi-Fi queue buildup
     const val STICKY_SEVERE_GRACE_MS = 60_000L
 
@@ -46,7 +48,8 @@ internal object SolThermalGovernor {
         val active: Boolean = false,
         val enteredElapsedMs: Long = 0L,
         val entryStreak: Int = 0,
-        val highQpStreak: Int = 0
+        val highQpStreak: Int = 0,
+        val lastReleasedElapsedMs: Long = 0L
     )
 
     data class Stage2ThermalState(
@@ -107,7 +110,6 @@ internal object SolThermalGovernor {
                     return lastVelocityCPerMin
                 }
                 if (prevDt > 50_000L) {
-                    // Long sensor gap: clear stale historical velocity before recording fresh baseline
                     lastVelocityCPerMin = 0.0f
                 }
             }
@@ -410,7 +412,9 @@ internal object SolThermalGovernor {
 
     /**
      * Stage 1 SolTempGuard™ 2.0 Predictive QP-Saturated Cushion with dT/dt PID Velocity Damping:
-     * - Never engages while the device is actively cooling (heatingVelocityCPerMin <= -0.15 °C/min).
+     * - Skips/releases immediately below 5.0 Mbps (never squeezes low-bitrate mobile-data streams).
+     * - Enforces a 60s post-release cooldown so flat-temp lobbies never ping-pong every 6-8 seconds.
+     * - Never engages while actively cooling (heatingVelocityCPerMin <= -0.15 °C/min).
      * - Anticipates rapid heating (heatingVelocityCPerMin >= +0.60 °C/min) by lowering entry headroom by 0.03.
      * - Preserves strict 6s dwell, 90s minimum hold, sustained QP >= 22 release, and ABR/queue safety.
      */
@@ -429,16 +433,26 @@ internal object SolThermalGovernor {
         entryHeadroomThreshold: Float = DEFAULT_ENTRY_HEADROOM,
         exitHeadroomThreshold: Float = DEFAULT_EXIT_HEADROOM
     ): TempGuardState {
-        if (severeCoolModeActive || thermalStatus < PowerManager.THERMAL_STATUS_MODERATE || avgQp !in 1..63) {
-            return TempGuardState()
+        if (severeCoolModeActive ||
+            thermalStatus < PowerManager.THERMAL_STATUS_MODERATE ||
+            avgQp !in 1..63 ||
+            activeBitrateBps < MIN_TEMP_GUARD_BITRATE_BPS
+        ) {
+            val nextReleasedMs = if (state.active) nowElapsedMs else state.lastReleasedElapsedMs
+            return TempGuardState(lastReleasedElapsedMs = nextReleasedMs)
         }
 
         if (!state.active) {
+            val inPostReleaseCooldown = state.lastReleasedElapsedMs > 0L &&
+                (nowElapsedMs - state.lastReleasedElapsedMs) in 0L until POST_RELEASE_COOLDOWN_MS
+            if (inPostReleaseCooldown) {
+                return TempGuardState(lastReleasedElapsedMs = state.lastReleasedElapsedMs)
+            }
             if (!headroomRatio.isFinite()) {
-                return TempGuardState()
+                return TempGuardState(lastReleasedElapsedMs = state.lastReleasedElapsedMs)
             }
             if (heatingVelocityCPerMin.isFinite() && heatingVelocityCPerMin <= COOLING_VELOCITY_BLOCK_C_PER_MIN) {
-                return TempGuardState()
+                return TempGuardState(lastReleasedElapsedMs = state.lastReleasedElapsedMs)
             }
             val effectiveEntryHeadroom = if (heatingVelocityCPerMin.isFinite() &&
                 heatingVelocityCPerMin >= RAPID_HEATING_VELOCITY_C_PER_MIN
@@ -454,7 +468,7 @@ internal object SolThermalGovernor {
                 sendQueueFrames <= MAX_ENTRY_QUEUE_FRAMES &&
                 activeBitrateBps > cushionedCeilingBps
             if (!entryOk) {
-                return TempGuardState()
+                return TempGuardState(lastReleasedElapsedMs = state.lastReleasedElapsedMs)
             }
             val nextStreak = state.entryStreak + 1
             return if (nextStreak >= ENTRY_STREAK_TICKS) {
@@ -462,14 +476,16 @@ internal object SolThermalGovernor {
                     active = true,
                     enteredElapsedMs = nowElapsedMs,
                     entryStreak = 0,
-                    highQpStreak = 0
+                    highQpStreak = 0,
+                    lastReleasedElapsedMs = 0L
                 )
             } else {
                 TempGuardState(
                     active = false,
                     enteredElapsedMs = 0L,
                     entryStreak = nextStreak,
-                    highQpStreak = 0
+                    highQpStreak = 0,
+                    lastReleasedElapsedMs = state.lastReleasedElapsedMs
                 )
             }
         }
@@ -484,7 +500,7 @@ internal object SolThermalGovernor {
         val shouldRelease = minHoldMet &&
             (headroomBelowExit || cooledByVelocity || nextHighQpStreak >= EXIT_QP_STREAK_TICKS)
         return if (shouldRelease) {
-            TempGuardState()
+            TempGuardState(lastReleasedElapsedMs = nowElapsedMs)
         } else {
             state.copy(
                 active = true,
