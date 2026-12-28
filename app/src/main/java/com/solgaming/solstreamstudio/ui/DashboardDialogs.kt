@@ -33,12 +33,15 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
+import com.solgaming.solstreamstudio.CodecCapabilityProbe
 import com.solgaming.solstreamstudio.DiagnosticsLogger
 import com.solgaming.solstreamstudio.KeystoreVault
 import com.solgaming.solstreamstudio.SolStreamService
 import com.solgaming.solstreamstudio.SolVideoPipeline
 import com.solgaming.solstreamstudio.StreamSettings
+import com.solgaming.solstreamstudio.diagnostics.SolSessionReportManager
 import com.solgaming.solstreamstudio.recorder.SolHudAndQrRenderer
+import com.solgaming.solstreamstudio.security.SolSecurityShield
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -55,15 +58,18 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Modular dashboard dialogs, visual user guide cards, YouTube Shorts 9:16 Safe-Zone Previewer,
- * Accessibility prominent disclosure, Session Reports / Saved Clips viewers,
- * and 5-Metric Network Analyzer.
+ * Modular dashboard dialogs (v1.7.0): visual user guide cards, YouTube Shorts 9:16 Safe-Zone Previewer,
+ * Accessibility prominent disclosure, 20-Session Selectable Executive Report Viewer,
+ * SolShield™ Local Step-by-Step Tactical Console, Saved Clips viewer, and 5-Metric Network Analyzer.
  */
 object DashboardDialogs {
 
-const val PRIVACY_POLICY_URL =
+    const val PRIVACY_POLICY_URL =
         "https://pppp01.github.io/SolStream-Studio-Releases/PRIVACY_POLICY.html"
-    
+
+    // Safe ceiling below Android's 1 MB shared Binder IPC transaction limit (prevents TransactionTooLargeException)
+    internal const val MAX_SAFE_CLIPBOARD_CHARS = 380_000
+
     private val netTestBusy = AtomicBoolean(false)
 
     val isNetworkTestRunning: Boolean
@@ -72,6 +78,30 @@ const val PRIVACY_POLICY_URL =
     internal fun buildPlayStoreListingUrls(packageName: String): Pair<String, String> {
         val cleanPkg = packageName.trim().ifBlank { "com.solgaming.solstreamstudio" }
         return "market://details?id=$cleanPkg" to "https://play.google.com/store/apps/details?id=$cleanPkg"
+    }
+
+    internal fun truncateForClipboardSafely(
+        text: String,
+        maxChars: Int = MAX_SAFE_CLIPBOARD_CHARS
+    ): String {
+        val safeMax = max(1024, maxChars)
+        if (text.length <= safeMax) return text
+        val footer = "\n\n... [Truncated to stay within Android clipboard IPC limit — copy individual sessions for full text]"
+        val keepLen = max(256, safeMax - footer.length)
+        return text.substring(0, keepLen) + footer
+    }
+
+    internal fun formatStorageAwareSamsungTip(storageFreePercent: Int, storageFreeGb: Float): String {
+        return if (storageFreePercent in 1 until CodecCapabilityProbe.LOW_STORAGE_WARN_PERCENT) {
+            String.format(
+                Locale.US,
+                "Samsung Low-Storage Alert (%.1f GB / %d%% free): Storage >85%% full slows UFS flash & triggers One UI LMKD kills! Free space below 85%%, keep RAM Plus OFF, and add SolStream + game to Device Care → Memory → Excluded apps.",
+                storageFreeGb,
+                storageFreePercent
+            )
+        } else {
+            "Samsung Tip: Set Battery → Unrestricted, add SolStream & your game to Device Care → Memory → Excluded apps, keep RAM Plus OFF, and keep internal storage <85% full."
+        }
     }
 
     fun openPrivacyPolicyUrl(activity: Activity) {
@@ -92,39 +122,50 @@ const val PRIVACY_POLICY_URL =
 
     fun copyPlainTextToClipboard(context: Context, label: String, text: String) {
         try {
+            val safeText = truncateForClipboardSafely(text)
             val appCtx = context.applicationContext ?: context
             val cm = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            val clip = ClipData.newPlainText(label, text)
+            val clip = ClipData.newPlainText(label, safeText)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 try {
                     clip.description.extras = PersistableBundle().apply {
                         putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, false)
                     }
-                } catch (_: Exception) {
+                } catch (_: Throwable) {
                 }
             }
             cm.setPrimaryClip(clip)
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
     }
 
-    fun buildBrandAntiKillOneLiner(): String {
+    fun buildBrandAntiKillOneLiner(
+        storageFreePercent: Int = 100,
+        storageFreeGb: Float = -1f
+    ): String {
         val mfr = "${Build.MANUFACTURER} ${Build.BRAND}".lowercase(Locale.US)
+        val lowStorage = storageFreePercent in 1 until CodecCapabilityProbe.LOW_STORAGE_WARN_PERCENT
+        if (mfr.contains("samsung")) {
+            return formatStorageAwareSamsungTip(storageFreePercent, max(0f, storageFreeGb))
+        }
+        val storageSuffix = if (lowStorage) {
+            " Also free internal storage (${storageFreePercent}% free — keep <85% used for smooth UFS & RAM)."
+        } else {
+            ""
+        }
         return when {
-            mfr.contains("samsung") ->
-                "Samsung Tip: Set Battery → Unrestricted, add SolStream & your game to Device Care → Memory → Excluded apps, and keep RAM Plus OFF."
             mfr.contains("xiaomi") || mfr.contains("redmi") || mfr.contains("poco") ->
-                "HyperOS/MIUI Tip: Set Battery → No restrictions, enable Autostart, and lock SolStream in Recents."
+                "HyperOS/MIUI Tip: Set Battery → No restrictions, enable Autostart, and lock SolStream in Recents.$storageSuffix"
             mfr.contains("oneplus") || mfr.contains("oppo") || mfr.contains("realme") ->
-                "ColorOS/OxygenOS Tip: Turn ON Allow Background Activity and lock SolStream in Recents."
+                "ColorOS/OxygenOS Tip: Turn ON Allow Background Activity and lock SolStream in Recents.$storageSuffix"
             mfr.contains("vivo") || mfr.contains("iqoo") ->
-                "Vivo/iQOO Tip: Allow High Background Power Consumption, lock in Recents, and keep Game Frame Interpolation OFF."
+                "Vivo/iQOO Tip: Allow High Background Power Consumption, lock in Recents, and keep Game Frame Interpolation OFF.$storageSuffix"
             mfr.contains("motorola") || mfr.contains("moto") ->
-                "Motorola Tip: Set Battery → Unrestricted, disable RAM Boost / Adaptive Battery throttling, and lock SolStream in Recents."
+                "Motorola Tip: Set Battery → Unrestricted, disable RAM Boost / Adaptive Battery throttling, and lock SolStream in Recents.$storageSuffix"
             mfr.contains("nothing") || mfr.contains("cmf") ->
-                "Nothing/CMF Tip: Set Battery → Unrestricted in App Info and keep RAM Booster OFF for smoother marathon streams."
+                "Nothing/CMF Tip: Set Battery → Unrestricted in App Info and keep RAM Booster OFF for smoother marathon streams.$storageSuffix"
             else ->
-                "Android Tip: Set Battery → Unrestricted in App Info so Android never cuts long broadcasts."
+                "Android Tip: Set Battery → Unrestricted in App Info so Android never cuts long broadcasts.$storageSuffix"
         }
     }
 
@@ -152,7 +193,7 @@ const val PRIVACY_POLICY_URL =
     }
 
     /**
-     * In-App 9:16 YouTube Shorts Safe-Zone Visual Previewer (v1.6.5 SolShorts™ Studio).
+     * In-App 9:16 YouTube Shorts Safe-Zone Visual Previewer (SolShorts™ Studio).
      * Mirrors SolHudAndQrRenderer.computeShortsTopLayout() and SolVideoPipeline.kt's exact 3-tier
      * Capture Cooler (1600 / 1760 / 1920) & NDC math across phones AND Android tablets.
      */
@@ -350,7 +391,6 @@ const val PRIVACY_POLICY_URL =
             val h = height.toFloat()
             if (w <= 4f || h <= 4f) return
 
-            // 1. Canvas Backdrop
             bgPaint.color = when (settings.shortsBackdropMode.uppercase(Locale.US)) {
                 "DARK" -> Color.parseColor("#070B14")
                 "POSTER" -> Color.parseColor("#1A1330")
@@ -359,7 +399,6 @@ const val PRIVACY_POLICY_URL =
             tmpRect.set(0f, 0f, w, h)
             canvas.drawRect(tmpRect, bgPaint)
 
-            // 2. Gameplay Window (exact SolVideoPipeline NDC math)
             val framing = settings.framingMode.uppercase(Locale.US)
             val zoomPct = settings.smartZoomPercent.coerceIn(100, 250)
             val activeZoom = if (framing == "SMART") zoomPct / 100.0f else 1.0f
@@ -386,7 +425,6 @@ const val PRIVACY_POLICY_URL =
             val mainText = if (framing == "SMART") "GAMEPLAY ($framing $zoomPct%)" else "GAMEPLAY ($framing)"
             canvas.drawText(mainText, w * 0.5f, gameCenterY + (3.5f * density), labelPaint)
 
-            // 3. Shared Shorts Top-Area Safe Stack (Row 1 Pro Overlays + Row 2 55%/38% Loupes)
             val scoreCrop = if (framing != "FILL") {
                 SolVideoPipeline.resolveShortsLoupeSourceCrop(settings.shortsScoreLoupe, isMinimap = false)
             } else {
@@ -417,7 +455,6 @@ const val PRIVACY_POLICY_URL =
                 pngTuberEnabled = settings.pngTuberEnabled
             )
 
-            // Draw Row 2 Tactical HUD Loupes
             if (topLayout.hasLoupeBand) {
                 if (scoreCrop != null) {
                     val cropAspect = ((scoreCrop.x1 - scoreCrop.x0) * srcAspect) /
@@ -458,7 +495,6 @@ const val PRIVACY_POLICY_URL =
                 }
             }
 
-            // 4. Active Pro Overlays (Exact Safe-Stack Rects when Shorts Pro Header ON; exact SolVideoPipeline corners when OFF)
             if (settings.shortsHeaderLayout) {
                 topLayout.hudRect?.let { drawNdcOverlayBadge(canvas, w, h, it, "HUD") }
                 topLayout.pngTuberRect?.let { drawNdcOverlayBadge(canvas, w, h, it, "AVATAR") }
@@ -506,7 +542,6 @@ const val PRIVACY_POLICY_URL =
                 }
             }
 
-            // 5. YouTube Shorts UI Dead Zones (Top 15%, Bottom 35%, Right 18% action buttons)
             tmpRect.set(0f, 0f, w, h * 0.15f)
             canvas.drawRect(tmpRect, deadZonePaint)
             canvas.drawRect(tmpRect, deadZoneStrokePaint)
@@ -522,7 +557,6 @@ const val PRIVACY_POLICY_URL =
             canvas.drawRect(tmpRect, deadZoneStrokePaint)
             canvas.drawText("YT LIVE CHAT & CHANNEL (35%)", w * 0.5f, h * 0.83f, deadLabelPaint)
 
-            // Outer 9:16 border
             tmpRect.set(1f, 1f, w - 1f, h - 1f)
             canvas.drawRect(tmpRect, frameStrokePaint)
         }
@@ -554,42 +588,108 @@ const val PRIVACY_POLICY_URL =
         }
     }
 
+    /**
+     * Local Step-by-Step SolShield™ Tactical Console Dialog:
+     * Displays self-only integrity, TLS proxy, and concurrent mic telemetry with 1-tap Re-Scan & Copy.
+     */
+    fun showSolShieldConsoleDialog(activity: Activity) {
+        val initialReport = SolSecurityShield.lastThreatReport
+        val statusTv = TextView(activity).apply {
+            text = initialReport.formatTacticalConsoleText()
+            setTextColor(Color.parseColor("#ECEFF1"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f)
+            typeface = Typeface.MONOSPACE
+            setPadding(dp(activity, 14), dp(activity, 12), dp(activity, 14), dp(activity, 12))
+            setTextIsSelectable(true)
+        }
+
+        val container = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#050A14"))
+            addView(statusTv)
+        }
+
+        fun runAsyncScan() {
+            statusTv.text = "Running SolShield™ self-integrity, /proc/self/maps, APK SHA-256 & proxy scan..."
+            val appCtx = activity.applicationContext
+            Thread({
+                val fresh = SolSecurityShield.runSelfIntegrityCheck(appCtx)
+                activity.runOnUiThread {
+                    if (!activity.isFinishing && !activity.isDestroyed) {
+                        statusTv.text = fresh.formatTacticalConsoleText()
+                    }
+                }
+            }, "SolShieldUiScan").apply {
+                isDaemon = true
+                start()
+            }
+        }
+
+        val btnRescan = makeDialogButton(activity, "🔍 Run Fresh Self-Integrity Scan", "#0D3652") {
+            runAsyncScan()
+        }.apply {
+            (layoutParams as? LinearLayout.LayoutParams)?.setMargins(
+                dp(activity, 14), dp(activity, 4), dp(activity, 14), dp(activity, 12)
+            )
+        }
+        container.addView(btnRescan)
+
+        val scroll = ScrollView(activity).apply {
+            setBackgroundColor(Color.parseColor("#050A14"))
+            addView(container)
+        }
+
+        AlertDialog.Builder(activity)
+            .setTitle("🛡️ SolShield™ Tactical Integrity Console")
+            .setView(scroll)
+            .setPositiveButton("Copy Console") { _, _ ->
+                copyPlainTextToClipboard(activity, "SolShield Console", statusTv.text.toString())
+                Toast.makeText(activity, "SolShield™ status copied to clipboard.", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Close", null)
+            .show()
+
+        runAsyncScan()
+    }
+
     fun showPlainEnglishGlossaryDialog(
         activity: Activity,
         appVersionName: String,
         onOpenBatteryUnrestricted: () -> Unit
     ) {
+        val storage = CodecCapabilityProbe.readInternalStorageHealth(activity)
+        val storageWarnLine = storage.warningBannerOrNull()?.let { "\n$it\n" } ?: ""
         val mfr = "${Build.MANUFACTURER} ${Build.BRAND}".lowercase(Locale.US)
         val detectedAntiKillBlock = when {
             mfr.contains("samsung") ->
-                "★ YOUR DEVICE: SAMSUNG (${Build.MODEL})\n" +
+                "★ YOUR DEVICE: SAMSUNG (${Build.MODEL})$storageWarnLine\n" +
                     "1. App Info → Battery → Unrestricted.\n" +
                     "2. Device Care → Memory → Excluded apps → add BOTH SolStream Studio and your game.\n" +
-                    "3. Device Care → Memory → RAM Plus → OFF (prevents background disk-swap freezes on 8 GB phones).\n" +
+                    "3. Device Care → Memory → RAM Plus → OFF AND keep internal storage <85% full (>15% free prevents UFS write-stall & One UI LMKD kills on 8 GB phones).\n" +
                     "4. Game Booster → Plug in your 25W+ PPS charger BEFORE opening your game and enable 'Pause USB PD charging when gaming' for cooler sessions."
             mfr.contains("xiaomi") || mfr.contains("redmi") || mfr.contains("poco") ->
-                "★ YOUR DEVICE: XIAOMI / POCO / REDMI (${Build.MODEL})\n" +
+                "★ YOUR DEVICE: XIAOMI / POCO / REDMI (${Build.MODEL})$storageWarnLine\n" +
                     "1. App Info → Battery Saver → No restrictions.\n" +
-                    "2. Enable Autostart and Lock SolStream Studio in Recents."
+                    "2. Enable Autostart, lock SolStream Studio in Recents, and keep internal storage <85% full."
             mfr.contains("vivo") || mfr.contains("iqoo") ->
-                "★ YOUR DEVICE: VIVO / iQOO (${Build.MODEL})\n" +
+                "★ YOUR DEVICE: VIVO / iQOO (${Build.MODEL})$storageWarnLine\n" +
                     "1. Enable High Background Power Consumption & lock SolStream in Recents.\n" +
                     "2. Ultra Game Mode: Keep 'Game Frame Interpolation' OFF (use Native 90/120 FPS) for smooth 60 FPS capture."
             mfr.contains("oneplus") || mfr.contains("oppo") || mfr.contains("realme") ->
-                "★ YOUR DEVICE: ONEPLUS / OPPO / REALME (${Build.MODEL})\n" +
+                "★ YOUR DEVICE: ONEPLUS / OPPO / REALME (${Build.MODEL})$storageWarnLine\n" +
                     "1. App Info → Battery Usage → turn ON 'Allow background activity'.\n" +
                     "2. Lock SolStream Studio in Recents so memory cleaner skips it."
             mfr.contains("motorola") || mfr.contains("moto") ->
-                "★ YOUR DEVICE: MOTOROLA (${Build.MODEL})\n" +
+                "★ YOUR DEVICE: MOTOROLA (${Build.MODEL})$storageWarnLine\n" +
                     "1. App Info → Battery → Unrestricted.\n" +
                     "2. Disable RAM Boost / Adaptive Battery throttling and lock SolStream in Recents."
             mfr.contains("nothing") || mfr.contains("cmf") ->
-                "★ YOUR DEVICE: NOTHING / CMF (${Build.MODEL})\n" +
+                "★ YOUR DEVICE: NOTHING / CMF (${Build.MODEL})$storageWarnLine\n" +
                     "1. App Info → Battery → Unrestricted.\n" +
                     "2. Keep RAM Booster OFF so games & broadcast buffers stay in fast physical RAM."
             else ->
-                "★ YOUR DEVICE: ${Build.MANUFACTURER.uppercase(Locale.US)} ${Build.MODEL}\n" +
-                    "1. App Info → Battery → Unrestricted (keeps 3+ hour streams uninterrupted)."
+                "★ YOUR DEVICE: ${Build.MANUFACTURER.uppercase(Locale.US)} ${Build.MODEL}$storageWarnLine\n" +
+                    "1. App Info → Battery → Unrestricted and keep internal storage <85% full (keeps 3+ hour streams uninterrupted)."
         }
 
         val guideContainer = LinearLayout(activity).apply {
@@ -603,7 +703,7 @@ const val PRIVACY_POLICY_URL =
                 context = activity,
                 badgeText = "CARD 1 • 3-STEP QUICK START",
                 titleText = "Go Live in Under 60 Seconds",
-                bodyContent = "1. Paste your YouTube, Twitch, or Kick Stream Key in Card 2 (AES-256 Hardware Keystore encrypted).\n" +
+                bodyContent = "1. Paste your YouTube, Twitch, or Kick Stream Key in Card 2 (AES-256 Hardware Keystore + optional Fingerprint/PIN Vault Lock + strict system-CA TLS).\n" +
                     "2. Pick your Device Tier (Card 0), One-Tap Studio Profile (Card 2), and Gender Voice Profile (Card 4) — HPF, cinema grading, bitrate, and platform limits auto-sync.\n" +
                     "3. Tap GO LIVE. In YouTube Studio, keep 'Turn on manual settings' OFF so one key works for both 16:9 and 9:16 Shorts. (Internal game audio capture depends on each game permitting Android AudioPlaybackCapture.)",
                 accentHex = "#00E5FF"
@@ -613,26 +713,23 @@ const val PRIVACY_POLICY_URL =
         guideContainer.addView(
             makeGuideCard(
                 context = activity,
-                badgeText = "CARD 2 • SOLLUXE™ 3.0 PURE AUDIO",
-                titleText = "Voice Presets at a Glance",
-                bodyContent = "• SOL_LUXE: Full 6-stage pure condenser chain — deep chest warmth, surgical mud cleanup, silky 4.5–5.1 kHz presence, clean 8.5/9.0 kHz air shelf & smooth VAD leveling.\n" +
-                    "• RADIO STUDIO: Shifts presence to 2.9–3.5 kHz (+1.6 dB) with tighter 3.2:1 leveling to cut through intense gunfights.\n" +
-                    "• VELVET: Warm natural tone with subtle low-band warmth and gentle 2.0:1 leveling.\n" +
-                    "• CLEAN / NEURAL: Noise removal + HPF + smooth leveling with zero EQ coloration.\n" +
-                    "• RAW: Dry uncolored mic bypass (retains Mute, Mic Boost & safety peak limiter).\n\n" +
-                    "Bluetooth Earphones stay in HD Stereo (A2DP) for footsteps while SolStream captures your phone's 48 kHz studio mic.",
+                badgeText = "CARD 2 • SOLLUXE™ 3.2 PURE AUDIO + SOLSYNC™",
+                titleText = "Studio Voice, SolPocket™ & -14 LUFS Master",
+                bodyContent = "• SOL_LUXE 3.2: Full 6-stage 48 kHz float condenser chain — phase-aligned C RNNoise (with soft Lv3 anti-chop floor), Dual-Band Breath Suppressor, Auto 16 kHz Harmonic Air Restorer (when CODM locks mic HAL to 16 kHz), 4×3 EQ, level-synced De-Esser & smooth leveling.\n" +
+                    "• Game & Master Mix: Center-locked Cinema 3D Wide + side-weighted Footstep Focus (keeps teammates & narrators natural), user-scaled SolPocket™ vocal ducking, silence-gated SolLUFS™ (-14.0 LUFS), and post-mix SolSync™ PLL (±5–12 ms sync across 4+ hour streams).\n" +
+                    "• Bluetooth Earphones stay in HD Stereo (A2DP) for footsteps while SolStream captures your phone's 48 kHz studio mic.",
                 accentHex = "#8B5CF6"
             )
         )
 
         val antiKillCard = makeGuideCard(
             context = activity,
-            badgeText = "CARD 3 • PREVENT 3-HOUR STREAM CUTS",
-            titleText = "Long-Stream Anti-Kill & Over-Game Reconnect",
+            badgeText = "CARD 3 • PREVENT 3-HOUR STREAM CUTS & SOLBENCH™",
+            titleText = "Anti-Kill, Over-Game Reconnect & 20-Session Reports",
             bodyContent = "$detectedAntiKillBlock\n\n" +
-                "• Entire Screen vs. Single-App Capture: Choose 'Entire Screen' in Android's capture popup if you want your stream to survive a game crash or restart (Single-App mode stops capture whenever the game exits, though SolStream now pops a 2-tap Over-Game Reconnect banner!).\n" +
-                "• Exact OS Kill Diagnostics (Android 11+) & Over-Game Reconnect: If Android unexpectedly closes SolStream, it logs the exact kernel kill reason (ApplicationExitInfo), archives your 60s checkpoint into Past History, and pops an over-game Reconnect prompt.\n" +
-                "• Instant 0.3s Network Handover: Switching between Wi-Fi and 5G cancels any waiting retry backoff and reconnects straight to Primary ingest.",
+                "• Entire Screen vs. Single-App Capture: Choose 'Entire Screen' in Android's capture popup so your stream survives game crashes or restarts.\n" +
+                "• Exact OS Kill Diagnostics (Android 11–18): Logs ApplicationExitInfo including Android 17/18 REASON_MEMORY_LIMITER and One UI <100 MB RSS LMKD detection, saves atomic 60s checkpoints, and archives 20 selectable Executive Session Cards (Date, Health Badge, FPS / 1% Low, Real Watts, Temp & RAM).\n" +
+                "• SolBench™ & Ghost Touch-Through: Benchmark any app with optional 64×64 zero-GL FPS + 1% Low + Watts, or enable Ghost Touch-Through in the Floating Pill (restorable in 1 tap via notification) for 0% missed FPS taps.",
             accentHex = "#10B981"
         )
         antiKillCard.addView(
@@ -645,27 +742,26 @@ const val PRIVACY_POLICY_URL =
         guideContainer.addView(
             makeGuideCard(
                 context = activity,
-                badgeText = "CARD 4 • SOLCLARITY™ ULTRA 2.0, CFR COOLING & SOLSHORTS™",
-                titleText = "Crisp-RGSS, OLED Cinema, Zero-Flicker Cooling & Loupes",
-                bodyContent = "• Zero-LUT SolClarity™ Ultra 2.0 (0% CPU, SDR & Full-Stack 10-Bit HLG10): 5-Tap Adaptive Crisp-RGSS keeps 1080p/Shorts HUD & edges razor sharp with zero grass shimmer. Stack Sol Cinema, RRR Blockbuster (Gold & Teal + Film Color Density), or Esports Clarity (dark-corner enemy boost for CODM & horror games) with Grade-Aware AMOLED Vivid 2.0, Luma-CAS (Y-only), Adaptive Dark-Corner Boost, and 5-Step Kelvin Temp.\n" +
-                    "• Zero-Flicker CFR-Safe Cooling & SolTempGuard™: Cushions saturated bitrate early at QP 14–15 and keeps YouTube output locked at strict 60.00 FPS CFR during Cool Mode & BRB (using 30 Hz capture + zero-motion HEVC skip frames) so mobile viewers never see flicker!\n" +
-                    "• SolShorts™ Studio & Pro Overlays: 3-Tier Capture Cooler (1600 / 1760 / 1920), 55% Score+Killfeed & 38% Minimap Loupes below YT's 15% bar (1-tap Lobby Pause), SolHUD™, offline QR, PNGTuber Avatar, and 1080p 📸 Shot thumbnails.\n" +
-                    "• Safe Notification Shade: Exactly 3 quick actions (Mute Mic, Scene/BRB, ★ Clip) — Stop stays safely locked inside the app & Floating Pill with 2-tap confirm.",
+                badgeText = "CARD 4 • SOLCLARITY™ ULTRA 2.2, PID COOLING & SOLSHORTS™",
+                titleText = "OKLab Vivid 3.0, AgX Radiance, SolPulse™ & SolEye™",
+                bodyContent = "• Zero-LUT SolClarity™ Ultra 2.2 (FP16 mediump, 360p–4K, SDR & 10-Bit HEVC HLG10): Madhava fast sRGB→Linear + Clamped OKLab Vivid 3.0 + AgX Filmic Highlight Radiance (auto-bypassed in HDR10) + R2 Golden-Ratio Anti-Banding Dither + SolPulse™ QP/resolution scaling.\n" +
+                    "• SolPhaseLock™ 2.0 + SolEye™ + 15 Hz Cached Blur FBO: Exact 30/60 FPS rational timestamps (no 1080p50 drift), 16:9 vs 9:16 strip+Loupe hardware ROI, and ~97% lighter 9:16 Blur backdrop.\n" +
+                    "• SolTempGuard™ 2.0 (dT/dt PID): Uses 30s heating velocity + API 35+ thermal thresholds + ADPF efficiency hints to stop thermal flapping while keeping YouTube locked at zero-flicker 60 FPS CFR.",
                 accentHex = "#38BDF8"
             )
         )
 
         val privacyCard = makeGuideCard(
             context = activity,
-            badgeText = "CARD 5 • PRIVACY POLICY & OPEN-SOURCE LICENSES",
-            titleText = "Data Safety, Accessibility & Credits",
-            bodyContent = "• Zero Developer Data Collection: All video/audio processing runs locally on-device and streams solely to your configured RTMP/RTMPS ingest. Zero developer servers, zero analytics, zero ads. Voluntary Cloudflare speed tests send standard network request metadata (IP/HTTP headers) directly to Cloudflare; tapping Check Play Store Update opens the official Google Play Store listing.\n" +
-                "• Hardware Keystore: Stream keys are encrypted via Android Keystore (AES-256-GCM) and auto-redacted ([REDACTED_KEY]) from logs.\n" +
-                "• AccessibilityService Policy: Used optionally solely to display the assistive floating broadcast control dock over full-screen games (microphone capture uses Android's standard RECORD_AUDIO permission). Strictly sets isAccessibilityTool=\"false\", canRetrieveWindowContent=\"false\", canPerformGestures=\"false\", and subscribes to zero accessibility events — no information is ever accessed, collected, used, logged, stored, or shared off your device.\n\n" +
+            badgeText = "CARD 5 • SOLSHIELD™, PRIVACY POLICY & OPEN-SOURCE LICENSES",
+            titleText = "Data Safety, Self-Integrity & Credits",
+            bodyContent = "• Zero Developer Data Collection: All video/audio processing runs locally on-device and streams solely to your configured RTMP/RTMPS ingest. Zero developer servers, zero analytics, zero ads. Voluntary Cloudflare speed tests send standard network request metadata directly to Cloudflare; tapping Check Play Store Update opens the official Google Play Store listing.\n" +
+                "• Hardware Keystore & SolShield™: Stream keys use Android Keystore AES-256-GCM with ephemeral ByteArray zeroing, optional on-device Biometric/PIN Vault Lock, HIDE_OVERLAY_WINDOWS tapjacking defense, strict system-CA TLS, and self-only process integrity checks (zero scanning of other apps). Saved reports are stored locally in internal storage (filesDir/sol_session_reports_v2.json).\n" +
+                "• AccessibilityService Policy: Used optionally solely to display the assistive floating broadcast control dock over full-screen games (mic capture uses RECORD_AUDIO; call privacy mute [CALL_SHIELD] uses AudioManager mode). Strictly declares isAccessibilityTool=\"false\", canRetrieveWindowContent=\"false\", canPerformGestures=\"false\", and subscribes to zero accessibility events.\n\n" +
                 "Open-Source Credits:\n" +
                 "1. RootEncoder 2.8.2 (Pedro Sánchez / pedroSG94) — Apache-2.0\n" +
                 "2. Xiph RNNoise v0.1.1 (Xiph.Org & Jean-Marc Valin) — BSD 3-Clause\n" +
-                "3. AndroidX (Core, AppCompat, ExifInterface), Material & Kotlin Coroutines — Apache-2.0",
+                "3. AndroidX (Core, AppCompat, Biometric 1.4.0, ExifInterface), Material & Kotlin Coroutines — Apache-2.0",
             accentHex = "#64748B"
         )
         privacyCard.addView(
@@ -693,9 +789,9 @@ const val PRIVACY_POLICY_URL =
         onOpenAppInfoRestricted: () -> Unit,
         onSkipToStream: () -> Unit
     ) {
-        val msg = "SolStream Studio optionally uses the Android AccessibilityService API solely to display an assistive floating in-game broadcast control dock (TYPE_ACCESSIBILITY_OVERLAY) over full-screen games for one-tap microphone mute, privacy blur shield, scene switching, overlay toggles, clean thumbnail capture, and clip markers.\n\n" +
-            "Microphone & Audio Note:\n" +
-            "• Microphone audio is captured separately via Android's standard RECORD_AUDIO permission, and internal game audio uses Android's MediaProjection playback capture when permitted by the game.\n\n" +
+        val msg = "SolStream Studio optionally uses the Android AccessibilityService API solely to display an assistive floating in-game broadcast control dock (TYPE_ACCESSIBILITY_OVERLAY) over full-screen games for one-tap microphone mute, Ghost Touch-Through, privacy blur shield, scene switching, overlay toggles, clean thumbnail capture, and clip markers.\n\n" +
+            "Microphone, Call Shield & Audio Note:\n" +
+            "• Microphone audio is captured separately via Android's standard RECORD_AUDIO permission, internal game audio uses MediaProjection playback capture when permitted by the game, and [CALL_SHIELD] auto-mute checks Android's standard AudioManager call mode (not Accessibility).\n\n" +
             "Privacy & Security Guarantee:\n" +
             "• SolStream Studio declares isAccessibilityTool=\"false\", canRetrieveWindowContent=\"false\", and canPerformGestures=\"false\", and subscribes to zero accessibility events.\n" +
             "• It CANNOT inspect, read, or collect screen text, passwords, messages, or personal data, and CANNOT perform automated taps or gestures.\n" +
@@ -727,32 +823,34 @@ const val PRIVACY_POLICY_URL =
         onOpenBatteryUnrestricted: () -> Unit,
         onOpenAccessibilityDisclosure: () -> Unit
     ) {
+        val storage = CodecCapabilityProbe.readInternalStorageHealth(activity)
+        val storageLine = storage.warningBannerOrNull()?.let { "\n• $it" } ?: ""
         val mfr = "${Build.MANUFACTURER} ${Build.BRAND}".lowercase(Locale.US)
         val detectedBrandTip = when {
             mfr.contains("samsung") ->
-                "★ DETECTED PHONE: SAMSUNG ONE UI (${Build.MODEL})\n" +
+                "★ DETECTED PHONE: SAMSUNG ONE UI (${Build.MODEL})$storageLine\n" +
                     "• Memory Exclusion (Prevents 2–3h Kills): Settings → Device Care → Memory → Excluded apps → add BOTH SolStream Studio and your game.\n" +
-                    "• RAM Plus: Keep Device Care → Memory → RAM Plus OFF on 8 GB phones to prevent background disk-swap freezes.\n" +
+                    "• RAM Plus & Storage: Keep Device Care → Memory → RAM Plus OFF AND keep internal storage <85% full (>15% free prevents background swap freezes & LMKD kills on 8 GB phones).\n" +
                     "• Game Booster: Plug in your 25W+ PPS charger BEFORE opening your game and enable 'Pause USB PD charging when gaming' for cooler sessions."
             mfr.contains("xiaomi") || mfr.contains("redmi") || mfr.contains("poco") ->
-                "★ DETECTED PHONE: XIAOMI / REDMI / POCO (HyperOS / MIUI)\n" +
+                "★ DETECTED PHONE: XIAOMI / REDMI / POCO (HyperOS / MIUI)$storageLine\n" +
                     "• Background Lock: Set Battery Saver to 'No restrictions', enable Autostart, and lock SolStream Studio in Recents."
             mfr.contains("vivo") || mfr.contains("iqoo") ->
-                "★ DETECTED PHONE: VIVO / iQOO (FuntouchOS / OriginOS)\n" +
+                "★ DETECTED PHONE: VIVO / iQOO (FuntouchOS / OriginOS)$storageLine\n" +
                     "• Q1/Q2 Chip Tip: In Ultra Game Mode, keep 'Game Frame Interpolation' OFF (use Native 90/120 FPS) while streaming.\n" +
                     "• Background Lock: Enable 'High Background Power Consumption' and lock SolStream in Recents."
             mfr.contains("oneplus") || mfr.contains("realme") || mfr.contains("oppo") ->
-                "★ DETECTED PHONE: ONEPLUS / REALME / OPPO (OxygenOS / ColorOS / Realme UI)\n" +
+                "★ DETECTED PHONE: ONEPLUS / REALME / OPPO (OxygenOS / ColorOS / Realme UI)$storageLine\n" +
                     "• Battery Lock: App Info → Battery Usage → turn ON 'Allow background activity' and lock SolStream in Recents.\n" +
                     "• HyperBoost: Keep Balanced thermal mode for 3+ hour streams."
             mfr.contains("motorola") || mfr.contains("moto") ->
-                "★ DETECTED PHONE: MOTOROLA (${Build.MODEL})\n" +
+                "★ DETECTED PHONE: MOTOROLA (${Build.MODEL})$storageLine\n" +
                     "• Battery Lock: App Info → Battery → Unrestricted, disable RAM Boost / Adaptive Battery throttling, and lock SolStream in Recents."
             mfr.contains("nothing") || mfr.contains("cmf") ->
-                "★ DETECTED PHONE: NOTHING / CMF (${Build.MODEL})\n" +
+                "★ DETECTED PHONE: NOTHING / CMF (${Build.MODEL})$storageLine\n" +
                     "• Battery Lock: App Info → Battery → Unrestricted and keep RAM Booster OFF for steady marathon broadcasts."
             else ->
-                "★ DETECTED PHONE: ${Build.MANUFACTURER.uppercase(Locale.US)} ${Build.MODEL}\n" +
+                "★ DETECTED PHONE: ${Build.MANUFACTURER.uppercase(Locale.US)} ${Build.MODEL}$storageLine\n" +
                     "• Set Battery to 'Unrestricted' in App Info so Android never pauses your background broadcast."
         }
 
@@ -762,7 +860,7 @@ const val PRIVACY_POLICY_URL =
             "• Capture Tip: Pick 'Entire Screen' in Android's capture dialog if you want your broadcast to survive game crashes/restarts.\n\n" +
             "2. ENABLE ASSISTIVE FLOATING BROADCAST DOCK:\n" +
             "• Tap 'Step 3: Accessibility' below → Accept disclosure → switch SolStream Studio ON in 1 tap to display the floating in-game control pill.\n\n" +
-            "3. EARPHONES, WIRED & USB-C MICS (SolLuxe™ 3.0 Pure 4×3 Matrix):\n" +
+            "3. EARPHONES, WIRED & USB-C MICS (SolLuxe™ 3.2 Pure 4×3 Matrix):\n" +
             "• Bluetooth Earphones stay in 100% HD Stereo (A2DP) for footsteps while SolStream captures your phone's 48 kHz studio mic.\n" +
             "• Plugging in a Wired 3.5mm or USB-C mic auto-switches from Far-Field to Close-Talk tuning and forces hardware Speaker AEC OFF."
 
@@ -817,33 +915,165 @@ const val PRIVACY_POLICY_URL =
         builder.show()
     }
 
+    /**
+     * 20-Session Selectable Executive Report Archive Picker (Copy Single + Copy All 20 + Safe Confirm Delete).
+     */
+    fun showArchivedSessionPickerDialog(
+        activity: Activity,
+        onHistoryOrClipsChanged: () -> Unit
+    ) {
+        val reports = SolSessionReportManager.loadReports(activity)
+        val count = reports.size
+        if (count == 0) {
+            AlertDialog.Builder(activity)
+                .setTitle("Archived Session Reports (0 / ${SolSessionReportManager.MAX_ARCHIVED_REPORTS})")
+                .setMessage("No past session reports archived yet. Complete a live stream or SolBench™ session first.")
+                .setPositiveButton("Current Report") { _, _ ->
+                    showDiagnosticsDialog(activity, showingArchived = false, onHistoryOrClipsChanged = onHistoryOrClipsChanged)
+                }
+                .setNegativeButton("Close", null)
+                .show()
+            return
+        }
+
+        val listContainer = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#050A14"))
+            setPadding(dp(activity, 12), dp(activity, 10), dp(activity, 12), dp(activity, 10))
+        }
+
+        val hintTv = TextView(activity).apply {
+            text = "Tap any saved session card below to view & copy that single report, or use 'Copy All ($count)' below."
+            setTextColor(Color.parseColor("#94A3B8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.8f)
+            setPadding(dp(activity, 2), 0, dp(activity, 2), dp(activity, 8))
+        }
+        listContainer.addView(hintTv)
+
+        var pickerDialog: AlertDialog? = null
+        for ((idx, item) in reports.withIndex()) {
+            val previewLine = item.body.lineSequence()
+                .firstOrNull {
+                    it.startsWith("Health:", ignoreCase = true) ||
+                        it.startsWith("Date & Time:", ignoreCase = true) ||
+                        it.startsWith("OS Kill Verdict", ignoreCase = true)
+                }
+                ?.take(88)
+                ?: "Tap to view full session report"
+
+            val card = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                background = cardDrawable(activity, "#0B1324", if (idx == 0) "#00E5FF" else "#293B56")
+                setPadding(dp(activity, 12), dp(activity, 9), dp(activity, 12), dp(activity, 9))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(activity, 8) }
+
+                val title = TextView(activity).apply {
+                    text = "#${idx + 1} • ${item.header}"
+                    setTextColor(Color.parseColor("#F8FAFC"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    typeface = Typeface.DEFAULT_BOLD
+                }
+                val sub = TextView(activity).apply {
+                    text = previewLine
+                    setTextColor(Color.parseColor("#94A3B8"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.3f)
+                    setPadding(0, dp(activity, 2), 0, 0)
+                }
+                addView(title)
+                addView(sub)
+                setOnClickListener {
+                    pickerDialog?.dismiss()
+                    showSingleArchivedReportDialog(activity, idx + 1, item, onHistoryOrClipsChanged)
+                }
+            }
+            listContainer.addView(card)
+        }
+
+        val scroll = ScrollView(activity).apply {
+            setBackgroundColor(Color.parseColor("#050A14"))
+            addView(listContainer)
+        }
+
+        pickerDialog = AlertDialog.Builder(activity)
+            .setTitle("Past Session Reports ($count / ${SolSessionReportManager.MAX_ARCHIVED_REPORTS})")
+            .setView(scroll)
+            .setPositiveButton("Copy All ($count)") { _, _ ->
+                val combined = SolSessionReportManager.formatAllReportsForCopy(reports)
+                copyPlainTextToClipboard(activity, "SolStream All $count Reports", combined)
+                Toast.makeText(activity, "All $count session reports copied to clipboard!", Toast.LENGTH_LONG).show()
+            }
+            .setNeutralButton("Current Report") { _, _ ->
+                showDiagnosticsDialog(activity, showingArchived = false, onHistoryOrClipsChanged = onHistoryOrClipsChanged)
+            }
+            .setNegativeButton("Delete All") { _, _ ->
+                AlertDialog.Builder(activity)
+                    .setTitle("Delete All $count Archived Reports?")
+                    .setMessage("This permanently removes all saved past session reports and clears any unfinished 60s checkpoint.")
+                    .setPositiveButton("Delete All") { _, _ ->
+                        SolStreamService.clearLocalReportArchive(activity)
+                        DiagnosticsLogger.clearLiveCheckpoint(activity)
+                        onHistoryOrClipsChanged()
+                        Toast.makeText(activity, "Archived session history deleted.", Toast.LENGTH_SHORT).show()
+                    }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+            }
+            .show()
+    }
+
+    private fun showSingleArchivedReportDialog(
+        activity: Activity,
+        displayNumber: Int,
+        report: SolSessionReportManager.ArchivedReport,
+        onHistoryOrClipsChanged: () -> Unit
+    ) {
+        val formatted = SolSessionReportManager.formatSingleReportForCopy(report)
+        val tv = TextView(activity).apply {
+            text = formatted
+            setTextColor(Color.parseColor("#ECEFF1"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.MONOSPACE
+            setPadding(dp(activity, 14), dp(activity, 12), dp(activity, 14), dp(activity, 12))
+            setTextIsSelectable(true)
+        }
+        val scroll = ScrollView(activity).apply {
+            setBackgroundColor(Color.parseColor("#050A14"))
+            addView(tv)
+        }
+        AlertDialog.Builder(activity)
+            .setTitle("Session #$displayNumber • ${report.header}")
+            .setView(scroll)
+            .setPositiveButton("Copy Single") { _, _ ->
+                copyPlainTextToClipboard(activity, "SolStream Session #$displayNumber", formatted)
+                Toast.makeText(activity, "Session #$displayNumber copied! Safe to paste anywhere.", Toast.LENGTH_LONG).show()
+            }
+            .setNeutralButton("← All Sessions") { _, _ ->
+                showArchivedSessionPickerDialog(activity, onHistoryOrClipsChanged)
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
     fun showDiagnosticsDialog(
         activity: Activity,
         showingArchived: Boolean = false,
         onHistoryOrClipsChanged: () -> Unit
     ) {
-        val archiveList = SolStreamService.loadLocalReportArchive(activity)
-        val archivedCount = archiveList.size
-        val reportText = if (showingArchived) {
-            if (archiveList.isEmpty()) {
-                "No past session reports archived yet. Complete a live stream or benchmark session first."
-            } else {
-                archiveList.mapIndexed { idx, (hdr, body) ->
-                    "=== SAVED SESSION #${idx + 1}: $hdr ===\n$body"
-                }.joinToString("\n\n--------------------------------------------\n\n")
-            }
-        } else {
-            DiagnosticsLogger.buildShareableReport(activity)
+        if (showingArchived) {
+            showArchivedSessionPickerDialog(activity, onHistoryOrClipsChanged)
+            return
         }
-        val hasCheckpoint = !showingArchived &&
-            !SolStreamService.isBroadcastLive &&
+
+        val archiveList = SolSessionReportManager.loadReports(activity)
+        val archivedCount = archiveList.size
+        val reportText = DiagnosticsLogger.buildShareableReport(activity)
+        val hasCheckpoint = !SolStreamService.isBroadcastLive &&
             DiagnosticsLogger.hasUnfinishedLiveCheckpoint(activity)
         val checkpointHint = if (hasCheckpoint) " • Recovered 60s" else ""
-        val dialogTitle = if (showingArchived) {
-            "Archived Past Reports ($archivedCount Saved)"
-        } else {
-            "Current Session Report (History: $archivedCount$checkpointHint)"
-        }
+        val dialogTitle = "Current Session Report (History: $archivedCount/${SolSessionReportManager.MAX_ARCHIVED_REPORTS}$checkpointHint)"
         val clipCount = DiagnosticsLogger.getSavedClipsList(activity).size
 
         val tv = TextView(activity).apply {
@@ -860,8 +1090,7 @@ const val PRIVACY_POLICY_URL =
         }
 
         val negLabel = when {
-            !showingArchived && archivedCount > 0 -> "Past History ($archivedCount)"
-            showingArchived && archivedCount > 0 -> "Delete History"
+            archivedCount > 0 -> "Past History ($archivedCount)"
             hasCheckpoint -> "Clear 60s"
             else -> "Close"
         }
@@ -873,26 +1102,12 @@ const val PRIVACY_POLICY_URL =
                 copyPlainTextToClipboard(activity, "SolStream Report", reportText)
                 Toast.makeText(activity, "Report copied! Safe to paste anywhere.", Toast.LENGTH_LONG).show()
             }
-            .setNeutralButton(
-                if (showingArchived) "Current Report" else "★ View Saved Clips ($clipCount)"
-            ) { _, _ ->
-                if (showingArchived) {
-                    showDiagnosticsDialog(activity, showingArchived = false, onHistoryOrClipsChanged = onHistoryOrClipsChanged)
-                } else {
-                    showSavedClipsDialog(activity, onClipsCleared = onHistoryOrClipsChanged)
-                }
+            .setNeutralButton("★ Saved Clips ($clipCount)") { _, _ ->
+                showSavedClipsDialog(activity, onClipsCleared = onHistoryOrClipsChanged)
             }
             .setNegativeButton(negLabel) { _, _ ->
                 when {
-                    !showingArchived && archivedCount > 0 -> {
-                        showDiagnosticsDialog(activity, showingArchived = true, onHistoryOrClipsChanged = onHistoryOrClipsChanged)
-                    }
-                    showingArchived && archivedCount > 0 -> {
-                        SolStreamService.clearLocalReportArchive(activity)
-                        DiagnosticsLogger.clearLiveCheckpoint(activity)
-                        onHistoryOrClipsChanged()
-                        Toast.makeText(activity, "Archived session history deleted.", Toast.LENGTH_SHORT).show()
-                    }
+                    archivedCount > 0 -> showArchivedSessionPickerDialog(activity, onHistoryOrClipsChanged)
                     hasCheckpoint -> {
                         DiagnosticsLogger.clearLiveCheckpoint(activity)
                         onHistoryOrClipsChanged()
@@ -988,7 +1203,11 @@ const val PRIVACY_POLICY_URL =
                 repeat(4) {
                     idleSamples.add(measureSingleTcpRttMs(targetAddr, 3000))
                 }
-                val idleAvgMs = idleSamples.average().roundToInt().toLong().coerceAtLeast(1L)
+                val idleAvgMs = if (idleSamples.isNotEmpty()) {
+                    idleSamples.average().roundToInt().toLong().coerceAtLeast(1L)
+                } else {
+                    1L
+                }
                 val idleJitterMs = (idleSamples.maxOrNull() ?: idleAvgMs) - (idleSamples.minOrNull() ?: idleAvgMs)
 
                 activity.runOnUiThread {
@@ -1014,7 +1233,7 @@ const val PRIVACY_POLICY_URL =
                     var totalRead = 0L
                     val buf = ByteArray(32 * 1024)
                     downConn.inputStream.use { ins ->
-                        while (true) {
+                        while (!activity.isDestroyed) {
                             val r = ins.read(buf)
                             if (r <= 0) break
                             totalRead += r
@@ -1075,7 +1294,7 @@ const val PRIVACY_POLICY_URL =
                     val upStartNs = System.nanoTime()
                     upConn.outputStream.use { os ->
                         var sent = 0
-                        while (sent < totalBytes) {
+                        while (sent < totalBytes && !activity.isDestroyed) {
                             val toWrite = if (totalBytes - sent < chunk.size) totalBytes - sent else chunk.size
                             os.write(chunk, 0, toWrite)
                             sent += toWrite
