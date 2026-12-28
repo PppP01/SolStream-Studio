@@ -33,6 +33,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.StatFs
 import android.os.SystemClock
 import android.view.Display
 import android.view.Surface
@@ -60,7 +61,7 @@ enum class DeviceTier(
     LITE(
         id = "LITE",
         title = "Lite",
-        badgeSummary = "Budget / Mobile-Data Safe • 720p30/1080p30 + SolLuxe™ 3.0 Pure Voice",
+        badgeSummary = "Budget / Mobile-Data Safe • 720p30/1080p30 + SolLuxe™ 3.2 Pure Voice",
         defaultWidth = 1920,
         defaultHeight = 1080,
         defaultFps = 30,
@@ -70,7 +71,7 @@ enum class DeviceTier(
     BALANCED(
         id = "BALANCED",
         title = "Balanced",
-        badgeSummary = "Mid-Range Smooth • 1080p60 + SolLuxe™ 3.0 Pure Voice Studio",
+        badgeSummary = "Mid-Range Smooth • 1080p60 + SolLuxe™ 3.2 Pure Voice Studio",
         defaultWidth = 1920,
         defaultHeight = 1080,
         defaultFps = 60,
@@ -90,7 +91,7 @@ enum class DeviceTier(
     FLAGSHIP(
         id = "FLAGSHIP",
         title = "Flagship",
-        badgeSummary = "Flagship Esports • 1440p60 HEVC + SolLuxe™ 3.0 Pure + 256k Master AAC",
+        badgeSummary = "Flagship Esports • 1440p60 HEVC + SolLuxe™ 3.2 Pure + 256k Master AAC",
         defaultWidth = 2560,
         defaultHeight = 1440,
         defaultFps = 60,
@@ -161,7 +162,6 @@ data class HardwareEncoderReport(
     fun alignDimensions(rawWidth: Int, rawHeight: Int): Pair<Int, Int> {
         val wAlign = max(2, if (widthAlignment % 2 == 0) widthAlignment else widthAlignment * 2)
         val hAlign = max(2, if (heightAlignment % 2 == 0) heightAlignment else heightAlignment * 2)
-        // Prefer rounding down when rawWidth is a non-16-aligned SD width like 854 -> 848
         val alignedW = if (rawWidth == 854 && wAlign < 16) {
             848
         } else {
@@ -279,13 +279,6 @@ data class DeviceScanSummary(
         else -> h264Hardware
     }
 
-    /**
-     * Returns ONLY the hardware encoders that satisfy the simultaneous-instance requirement
-     * (maxConcurrentInstances >= 2 and 1080p support) for running a secondary companion or
-     * split-encode simulcast pipeline alongside the primary stream.
-     *
-     * Prevents choosing HEVC for a companion stream when only H.264 supports 2+ concurrent instances.
-     */
     fun eligibleCompanionEncoders(
         primaryCodec: String? = null,
         requireH264Only: Boolean = false
@@ -303,10 +296,6 @@ data class DeviceScanSummary(
         }
     }
 
-    /**
-     * Picks the highest-priority eligible companion encoder (e.g., HEVC if HEVC supports >=2
-     * instances, otherwise falling back cleanly to H.264).
-     */
     fun selectCompanionEncoder(
         primaryCodec: String? = null,
         requireH264Only: Boolean = false
@@ -314,9 +303,6 @@ data class DeviceScanSummary(
         return eligibleCompanionEncoders(primaryCodec, requireH264Only).firstOrNull()
     }
 
-    /**
-     * Checks whether at least one eligible hardware encoder can run concurrently for a companion stream.
-     */
     fun supportsDualFormatCompanion(primaryCodec: String? = null): Boolean {
         return eligibleCompanionEncoders(primaryCodec = primaryCodec, requireH264Only = false).isNotEmpty()
     }
@@ -425,6 +411,23 @@ data class DeviceScanSummary(
     }
 }
 
+data class StorageHealthSnapshot(
+    val freeGb: Float,
+    val totalGb: Float,
+    val freePercent: Int,
+    val isLowStorage: Boolean
+) {
+    fun warningBannerOrNull(): String? {
+        if (!isLowStorage) return null
+        return String.format(
+            Locale.US,
+            "⚠️ Low Internal Storage: %.1f GB free (%d%%) — free up space (<85%% full) to prevent UFS stutter & LMKD kills!",
+            freeGb,
+            freePercent
+        )
+    }
+}
+
 data class LiveHardwareHealth(
     val batteryTempC: Float,
     val thermalStatus: Int,
@@ -433,7 +436,10 @@ data class LiveHardwareHealth(
     val availRamGb: Float,
     val totalRamGb: Int,
     val isPluggedIn: Boolean,
-    val powerSourceLabel: String
+    val powerSourceLabel: String,
+    val powerWatts: Float = -1f,
+    val storageFreePercent: Int = 100,
+    val storageFreeGb: Float = -1f
 ) {
     /** Alias clarifying that this percentage estimates thermal envelope pressure (100% = Severe threshold), not CPU load. */
     val thermalPressurePercent: Int
@@ -455,7 +461,13 @@ data class LiveHardwareHealth(
         }
         val ramStr = String.format(Locale.US, "%.1f/%dGB", availRamGb, totalRamGb)
         val pwrTag = if (isPluggedIn) " • ⚡ $powerSourceLabel" else ""
-        return "READY • Idle Temp: $tempStr • Thermal Pressure: ${thermalPressurePercent}% • Free RAM: $ramStr$pwrTag"
+        val wattsTag = if (powerWatts > 0.1f) String.format(Locale.US, " (%.1fW)", powerWatts) else ""
+        val storageTag = if (storageFreePercent in 1 until CodecCapabilityProbe.LOW_STORAGE_WARN_PERCENT) {
+            " • ⚠️ Low Storage (${storageFreePercent}% free)"
+        } else {
+            ""
+        }
+        return "READY • Idle Temp: $tempStr • Thermal Pressure: ${thermalPressurePercent}% • Free RAM: $ramStr$pwrTag$wattsTag$storageTag"
     }
 }
 
@@ -474,6 +486,7 @@ object CodecCapabilityProbe {
     private const val KEY_PAYLOAD = "cached_scan_json"
     private const val CACHE_SCHEMA_TAG = "ultra_v152_r1"
     private const val BYPASS_CURRENT_THRESHOLD_UA = 250_000
+    internal const val LOW_STORAGE_WARN_PERCENT = 15
 
     private val scanLock = ReentrantLock()
     private val activeHardwareProbeRunning = AtomicBoolean(false)
@@ -485,13 +498,8 @@ object CodecCapabilityProbe {
     @Volatile private var cachedScan: DeviceScanSummary? = null
     @Volatile private var detectedGpuRenderer: String = ""
 
-    /**
-     * Reserved immediately when Go Live is tapped (before encoder allocation begins) so
-     * background or manual hardware scans never overlap with a starting or active broadcast.
-     */
     @Volatile var isBroadcastStartingOrLive: Boolean = false
 
-    // 10.5-second rate-limit cache for PowerManager.getThermalHeadroom() (Android 11-18 requires >=10s interval)
     private val thermalPollLock = Any()
     @Volatile private var lastThermalHeadroomPollMs: Long = 0L
     @Volatile private var cachedThermalHeadroomRatio: Float = Float.NaN
@@ -516,11 +524,62 @@ object CodecCapabilityProbe {
     }
 
     /**
-     * Classifies active power source cleanly for Session Reports & Idle Banner:
-     * - Strictly requires AC power (isAcPlugged) before classifying Bypass Charging (USB-PD),
-     *   preventing false positives on slow PC USB ports or weak wireless chargers reporting
-     *   NOT_CHARGING or DISCHARGING, and avoids 99-100% full trickle charge false hits.
+     * Computes real-time battery power draw in Watts: P = |I_uA| * V_mV / 10^9.
+     * - Auto-handles OEMs reporting mA instead of uA (< 20,000 raw magnitude) and uV/V instead of mV.
+     * - Returns -1f during USB-PD Bypass Charging because PMIC-bypassed battery current (~0 mA)
+     *   does not reflect real wall-drawn SoC power.
      */
+    internal fun computeRealTimePowerWatts(
+        currentRaw: Int,
+        voltageRaw: Int,
+        isBypassCharging: Boolean
+    ): Float {
+        if (isBypassCharging) return -1f
+        if (currentRaw == Int.MIN_VALUE || currentRaw == 0 || voltageRaw <= 0) return -1f
+        val voltageMv = when (voltageRaw) {
+            in 2500..12_000 -> voltageRaw.toDouble()
+            in 2_500_000..12_000_000 -> voltageRaw.toDouble() / 1000.0
+            in 3..12 -> voltageRaw.toDouble() * 1000.0
+            else -> return -1f
+        }
+        val absCurrent = abs(currentRaw.toLong())
+        if (absCurrent == 0L) return -1f
+        val currentUa = if (absCurrent < 20_000L) absCurrent.toDouble() * 1000.0 else absCurrent.toDouble()
+        val watts = (currentUa * voltageMv) / 1_000_000_000.0
+        return if (watts in 0.15..45.0) watts.toFloat() else -1f
+    }
+
+    /**
+     * SolStorageGuard™ pure evaluator: flags low UFS/eMMC internal storage (<15% free or <2.0 GB)
+     * so gamers are warned before OS memory thrashing & flash write-amplification slowdowns hit.
+     */
+    internal fun evaluateStorageHealth(availableBytes: Long, totalBytes: Long): StorageHealthSnapshot {
+        if (totalBytes <= 0L || availableBytes < 0L) {
+            return StorageHealthSnapshot(freeGb = 0f, totalGb = 0f, freePercent = 100, isLowStorage = false)
+        }
+        val gbDiv = 1024.0 * 1024.0 * 1024.0
+        val freeGb = (availableBytes.toDouble() / gbDiv).toFloat().coerceAtLeast(0f)
+        val totalGb = (totalBytes.toDouble() / gbDiv).toFloat().coerceAtLeast(0.1f)
+        val pct = ((availableBytes.toDouble() * 100.0) / totalBytes.toDouble()).roundToInt().coerceIn(0, 100)
+        val low = (pct < LOW_STORAGE_WARN_PERCENT) || (freeGb < 2.0f)
+        return StorageHealthSnapshot(
+            freeGb = freeGb,
+            totalGb = totalGb,
+            freePercent = pct,
+            isLowStorage = low
+        )
+    }
+
+    fun readInternalStorageHealth(context: Context): StorageHealthSnapshot {
+        return try {
+            val dir = (context.applicationContext ?: context).filesDir
+            val stat = StatFs(dir.absolutePath)
+            evaluateStorageHealth(stat.availableBytes, stat.totalBytes)
+        } catch (_: Throwable) {
+            StorageHealthSnapshot(freeGb = 0f, totalGb = 0f, freePercent = 100, isLowStorage = false)
+        }
+    }
+
     internal fun resolvePowerSourceLabel(
         plugged: Int,
         status: Int,
@@ -556,18 +615,12 @@ object CodecCapabilityProbe {
         }
     }
 
-    /**
-     * Maps cryptic SoC model strings (e.g., s5e9945, SM8850, MT6993, GS601) to clean global processor names.
-     * Specific 2025–2026 silicon IDs are ordered strictly before generic family checks so older rules never swallow them.
-     * Uses nullable defaults so JVM JUnit tests (where Build.HARDWARE is null) never throw NPE.
-     */
     fun formatFriendlySocName(rawSoc: String?, hardwareFallback: String? = Build.HARDWARE): String {
         val safeRaw = rawSoc?.trim().orEmpty()
         val safeHw = hardwareFallback?.trim().orEmpty()
         val combined = "$safeRaw $safeHw".trim()
         val u = combined.uppercase(Locale.US)
         return when {
-            // Samsung Exynos (2026 -> 2022)
             u.contains("S5E9965") -> "Samsung Exynos 2600"
             u.contains("S5E9955") -> "Samsung Exynos 2500"
             u.contains("S5E9945") -> "Samsung Exynos 2400e"
@@ -578,7 +631,6 @@ object CodecCapabilityProbe {
             u.contains("S5E8845") -> "Samsung Exynos 1480"
             u.contains("S5E8835") -> "Samsung Exynos 1380"
             u.contains("S5E8825") -> "Samsung Exynos 1280"
-            // Qualcomm Snapdragon (2026 -> 2020)
             u.contains("SM8975") -> "Snapdragon 8 Elite Gen 6 Extreme"
             u.contains("SM8950") -> "Snapdragon 8 Elite Gen 6"
             u.contains("SM8850") -> "Snapdragon 8 Elite Gen 5"
@@ -599,7 +651,6 @@ object CodecCapabilityProbe {
             u.contains("SM7435") -> "Snapdragon 7s Gen 2"
             u.contains("SM6450") -> "Snapdragon 6 Gen 1"
             u.contains("SM6375") -> "Snapdragon 695"
-            // MediaTek Dimensity (2026 -> 2022)
             u.contains("MT6995") -> "MediaTek Dimensity 9600"
             u.contains("MT6993") -> "MediaTek Dimensity 9500"
             u.contains("MT6991") -> "MediaTek Dimensity 9400"
@@ -614,7 +665,6 @@ object CodecCapabilityProbe {
             u.contains("MT6878") -> "MediaTek Dimensity 7300"
             u.contains("MT6877") -> "MediaTek Dimensity 7050"
             u.contains("MT6835") -> "MediaTek Dimensity 6300"
-            // Google Tensor (specific generations strictly before generic TENSOR fallback)
             u.contains("TENSOR G6") || u.contains("MALIBU") || u.contains("GS601") -> "Google Tensor G6"
             u.contains("TENSOR G5") || u.contains("LAGUNA") || u.contains("GS501") -> "Google Tensor G5"
             u.contains("TENSOR G4") || u.contains("ZUMA PRO") -> "Google Tensor G4"
@@ -627,11 +677,6 @@ object CodecCapabilityProbe {
         }
     }
 
-    /**
-     * Cleans verbose OpenGL/Vulkan wrapper strings such as
-     * "ANGLE ((Samsung Xclipse 940) on Vulkan 1.3.304)" into "Samsung Xclipse 940 (Vulkan)"
-     * or compact badge form "Xclipse 940".
-     */
     fun formatFriendlyGpuName(rawGpu: String?, shortBadge: Boolean = false): String {
         val raw = rawGpu?.trim().orEmpty()
         if (raw.isBlank()) return ""
@@ -660,14 +705,16 @@ object CodecCapabilityProbe {
     }
 
     /**
-     * Reads zero-permission live idle/active hardware telemetry (Battery 0.1C temp or 0f if unavailable,
-     * 10.5s rate-limited PowerManager thermal headroom, available RAM, and AC-gated Bypass Charging USB-PD state).
+     * Reads zero-permission live idle/active hardware telemetry (Battery 0.1°C temp,
+     * real-time Watts with mA/µA auto-normalization, 10.5s rate-limited PowerManager thermal headroom,
+     * available RAM, StatFs internal storage health, and AC-gated Bypass Charging USB-PD state).
      */
     fun readLiveHardwareHealth(context: Context): LiveHardwareHealth {
-        val appCtx = context.applicationContext
+        val appCtx = context.applicationContext ?: context
         var tempC = 0f
         var isPlugged = false
         var powerLabel = "Battery"
+        var powerWatts = -1f
         try {
             val intent = appCtx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
             if (intent != null) {
@@ -675,6 +722,7 @@ object CodecCapabilityProbe {
                 if (tenths in 50..850) {
                     tempC = tenths / 10.0f
                 }
+                val voltageRaw = intent.getIntExtra(BatteryManager.EXTRA_VOLTAGE, -1)
                 val plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
                 isPlugged = plugged != 0
                 val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
@@ -684,15 +732,15 @@ object CodecCapabilityProbe {
 
                 var curAvg = Int.MIN_VALUE
                 var curNow = Int.MIN_VALUE
-                if (isPlugged) {
-                    try {
-                        val bm = appCtx.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
-                        if (bm != null) {
+                try {
+                    val bm = appCtx.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+                    if (bm != null) {
+                        curNow = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
+                        if (isPlugged) {
                             curAvg = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_AVERAGE)
-                            curNow = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
                         }
-                    } catch (_: Exception) {
                     }
+                } catch (_: Exception) {
                 }
 
                 powerLabel = resolvePowerSourceLabel(
@@ -702,6 +750,9 @@ object CodecCapabilityProbe {
                     currentAvgMicroAmps = curAvg,
                     currentNowMicroAmps = curNow
                 )
+                val isBypass = powerLabel.startsWith("Bypass Charging", ignoreCase = true)
+                val rawForWatts = if (curNow != Int.MIN_VALUE && curNow != 0) curNow else curAvg
+                powerWatts = computeRealTimePowerWatts(rawForWatts, voltageRaw, isBypass)
             }
         } catch (_: Exception) {
         }
@@ -760,6 +811,8 @@ object CodecCapabilityProbe {
             max(fromTemp, statusFloor).coerceIn(30, 125)
         }
 
+        val storage = readInternalStorageHealth(appCtx)
+
         return LiveHardwareHealth(
             batteryTempC = tempC,
             thermalStatus = thermalStatus,
@@ -768,14 +821,13 @@ object CodecCapabilityProbe {
             availRamGb = availGb,
             totalRamGb = totalGb,
             isPluggedIn = isPlugged,
-            powerSourceLabel = powerLabel
+            powerSourceLabel = powerLabel,
+            powerWatts = powerWatts,
+            storageFreePercent = storage.freePercent,
+            storageFreeGb = storage.freeGb
         )
     }
 
-    /**
-     * Selects a valid (width, height, fps) combination that the encoder metadata actually claims
-     * to support together, including explicit 720p30, aligned 480p60/30, and aligned 360p60/30 fallbacks.
-     */
     internal fun selectValidProbeTarget(
         ok1440p60: Boolean,
         ok1440p30: Boolean,
@@ -843,10 +895,6 @@ object CodecCapabilityProbe {
         )
     }
 
-    /**
-     * Waits up to maxWaitMs (default 5000 ms on worker threads, 80 ms on UI thread) for an
-     * active startup hardware scan to finish before falling back to a metadata-only scan.
-     */
     fun awaitCachedSummary(context: Context, maxWaitMs: Long = 5000L): DeviceScanSummary {
         val appCtx = context.applicationContext
         cachedScan?.let { return it }
@@ -994,12 +1042,12 @@ object CodecCapabilityProbe {
         val hevcEligible = hevc != null && (hevc.verifiedRealEncode || hevc.verifiedSurfaceConfigure || (!runEglEncodeVerification && hevc.advertisedByMetadata))
         val h264Eligible = h264 != null && (h264.verifiedRealEncode || h264.verifiedSurfaceConfigure || (!runEglEncodeVerification && h264.advertisedByMetadata))
 
-        val hevc4k60 = hevc?.supports4k60 == true && hevc.verifiedRealEncode
-        val hevc1440p60 = hevc?.supports1440p60 == true && hevcEligible
-        val hevc1080p60 = hevc?.supports1080p60 == true && hevcEligible
-        val h2641080p60 = h264?.supports1080p60 == true && h264Eligible
-        val any1080p = (hevcEligible && (hevc?.supports1080p60 == true || hevc?.supports1080p30 == true)) ||
-            (h264Eligible && (h264?.supports1080p60 == true || h264?.supports1080p30 == true))
+        val hevc4k60 = hevc != null && hevc.supports4k60 && hevc.verifiedRealEncode
+        val hevc1440p60 = hevcEligible && hevc.supports1440p60
+        val hevc1080p60 = hevcEligible && hevc.supports1080p60
+        val h2641080p60 = h264Eligible && h264.supports1080p60
+        val any1080p = (hevcEligible && (hevc.supports1080p60 || hevc.supports1080p30)) ||
+            (h264Eligible && (h264.supports1080p60 || h264.supports1080p30))
 
         val recTier: DeviceTier = when {
             (hevc4k60 || av1Usable) &&
@@ -1020,10 +1068,7 @@ object CodecCapabilityProbe {
             }
         }
 
-        val recCodec = when {
-            hevcEligible -> "HEVC"
-            else -> "H264"
-        }
+        val recCodec = if (hevcEligible) "HEVC" else "H264"
 
         val recW: Int
         val recH: Int
