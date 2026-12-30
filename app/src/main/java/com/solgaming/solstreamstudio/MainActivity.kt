@@ -59,7 +59,6 @@ import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.roundToInt
 
 class MainActivity : AppCompatActivity() {
 
@@ -70,6 +69,7 @@ class MainActivity : AppCompatActivity() {
     private var lastIdleHealth: LiveHardwareHealth? = null
     private var showStreamKeyPlain = false
     private var vaultUnlockedForSession = false
+    private var vaultFieldsPopulated = false
     private var userModifiedSettingsBeforeScan = false
     private var preflightManuallyExpanded = false
     private var askedRuntimePermOnce = false
@@ -158,7 +158,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnNetTest: Button
     private lateinit var tvNetTestResult: TextView
 
-    // Card 3: SolClarity™ Ultra 2.2 Video Engine, SolShorts™ Studio & Pro Overlays
+    // Card 3: SolClarity™ 3.0 Video Engine, SolShorts™ Studio & Pro Overlays
     private val resPillButtons = mutableMapOf<Int, Button>()
     private val codecPillButtons = mutableMapOf<String, Button>()
     private val fpsPillButtons = mutableMapOf<Int, Button>()
@@ -401,6 +401,7 @@ class MainActivity : AppCompatActivity() {
         settings = KeystoreVault.enforcePlatformLimits(KeystoreVault.loadSettings(this)).first
         micOptions = CodecCapabilityProbe.listAvailableMicInputs(this)
         vaultUnlockedForSession = !settings.vaultBiometricLockEnabled
+        vaultFieldsPopulated = false
 
         setContentView(buildDashboardUi())
         DashboardUiKit.applyVaultTapjackingProtection(
@@ -973,8 +974,8 @@ class MainActivity : AppCompatActivity() {
         cardStream.addView(tvNetTestResult)
         container.addView(cardStream)
 
-        // === CARD 3: SOLCLARITY™ ULTRA 2.2 VIDEO ENGINE ===
-        val cardVideo = DashboardUiKit.sectionCard(this, "3. Video Engine (360p–4K60 • 0.5–100M)", "SOLCLARITY™ 2.2", "#2979FF")
+        // === CARD 3: SOLCLARITY™ 3.0 VIDEO ENGINE ===
+        val cardVideo = DashboardUiKit.sectionCard(this, "3. Video Engine (360p–4K60 • 0.5–100M)", "SOLCLARITY™ 3.0", "#2979FF")
         cardVideo.addView(
             DashboardUiKit.bodyText(this, "Plays at 120–185 Hz while SolPhaseLock™ 2.0 & hardware silicon encode steady 60/30 FPS CFR.")
         )
@@ -1057,7 +1058,7 @@ class MainActivity : AppCompatActivity() {
         cardVideo.addView(DashboardUiKit.buttonRow(this, btnRateControl, btnAbr))
         cardVideo.addView(DashboardUiKit.buttonRow(this, btnUpscaler, btnSmartZoom))
 
-        cardVideo.addView(DashboardUiKit.labelText(this, "Stackable Single-Pass SolClarity™ Ultra 2.2 Filters (FP16 • OKLab Vivid 3.0 • AgX):"))
+        cardVideo.addView(DashboardUiKit.labelText(this, "Stackable SolClarity™ 3.0 Filters (16 KB 10-Bit 3D LUT • 0 pow() GPU Cost):"))
         btnFilmic = DashboardUiKit.actionButton(this, "", "#101929") { applyChangeResult(DashboardSettingsHelper.computeNextCinemaGrade(settings)) }
         btnAmoledVivid = DashboardUiKit.actionButton(this, "", "#101929") {
             val updated = settings.copy(amoledVivid = !settings.amoledVivid)
@@ -1350,7 +1351,7 @@ class MainActivity : AppCompatActivity() {
         container.addView(cardLaunch)
 
         container.addView(TextView(this).apply {
-            text = "ॐ नमः शिवाय\nMade by Sol (@Sol_CODM) • SolApex™ HyperStream v$appVersionName (SolClarity™ Ultra 2.2 • SolLuxe™ 3.2 • SolRelay Omega • SolShield™)"
+            text = "ॐ नमः शिवाय\nMade by Sol (@Sol_CODM) • SolApex™ HyperStream v$appVersionName (SolClarity™ 3.0 • SolLuxe™ 3.2 • SolRelay Omega • SolShield™)"
             setTextColor(Color.parseColor("#64748B"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             gravity = Gravity.CENTER
@@ -1372,6 +1373,7 @@ class MainActivity : AppCompatActivity() {
         val locked = isVaultUiLocked()
         val keyFields = listOf(etStreamKey, etShortsKey, etTwitchKey, etKickKey)
         if (locked) {
+            vaultFieldsPopulated = false
             applyKeyMaskState(plainVisible = false)
             keyFields.forEach { et ->
                 et.setText("")
@@ -1379,19 +1381,16 @@ class MainActivity : AppCompatActivity() {
                 et.hint = "🔒 Locked — Tap Vault Action to Authenticate"
             }
         } else {
-            val savedPrimary = KeystoreVault.getStreamKey(this)
-            val savedShorts = KeystoreVault.getShortsStreamKey(this)
-            val savedTwitch = KeystoreVault.getTwitchStreamKey(this)
-            val savedKick = KeystoreVault.getKickStreamKey(this)
             etStreamKey.hint = "Paste your YouTube / Twitch / Kick Stream Key"
             etShortsKey.hint = "Paste 9:16 Vertical / Shorts Stream Key"
             etTwitchKey.hint = "Simulcast #1 Stream Key (live_...)"
             etKickKey.hint = "Simulcast #2 Stream Key (sk_...)"
-            if (!etStreamKey.isEnabled) {
-                etStreamKey.setText(savedPrimary)
-                etShortsKey.setText(savedShorts)
-                etTwitchKey.setText(savedTwitch)
-                etKickKey.setText(savedKick)
+            if (shouldLoadVaultFieldsFromKeystore(locked, vaultFieldsPopulated, etStreamKey.isEnabled)) {
+                etStreamKey.setText(KeystoreVault.getStreamKey(this))
+                etShortsKey.setText(KeystoreVault.getShortsStreamKey(this))
+                etTwitchKey.setText(KeystoreVault.getTwitchStreamKey(this))
+                etKickKey.setText(KeystoreVault.getKickStreamKey(this))
+                vaultFieldsPopulated = true
             }
             keyFields.forEach { it.isEnabled = true }
         }
@@ -1631,18 +1630,32 @@ class MainActivity : AppCompatActivity() {
         platformPillButtons.forEach { (pKey, btn) -> DashboardUiKit.styleToggleBtn(this, btn, pKey == activePlat) }
 
         tvVaultSecurityLabel.text = "Primary Stream Key (AES-256-GCM • ${KeystoreVault.getKeySecurityDescription()}):"
-        val badgeSourceKey = if (isVaultUiLocked()) {
+        val badgePrimaryKey = if (isVaultUiLocked() || !vaultFieldsPopulated) {
             KeystoreVault.getStreamKey(this)
         } else {
             etStreamKey.text?.toString()?.takeIf { it.isNotBlank() } ?: KeystoreVault.getStreamKey(this)
         }
-        val hasPrimaryKey = KeystoreVault.sanitizeStreamKeyInput(badgeSourceKey).isNotEmpty()
-        tvKeyStatusBadge.text = KeystoreVault.getMaskedKeyStatusBadge(badgeSourceKey)
-        tvKeyStatusBadge.setTextColor(Color.parseColor(if (hasPrimaryKey) "#00E5FF" else "#FFC400"))
+        val badgeShortsKey = if (isVaultUiLocked() || !vaultFieldsPopulated) {
+            KeystoreVault.getShortsStreamKey(this)
+        } else {
+            etShortsKey.text?.toString()?.takeIf { it.isNotBlank() } ?: KeystoreVault.getShortsStreamKey(this)
+        }
+        val cleanBadgePrimary = KeystoreVault.sanitizeStreamKeyInput(badgePrimaryKey)
+        val cleanBadgeShorts = KeystoreVault.sanitizeStreamKeyInput(badgeShortsKey)
+        val hasAnyActiveKey = cleanBadgePrimary.isNotEmpty() || cleanBadgeShorts.isNotEmpty()
+        tvKeyStatusBadge.text = when {
+            cleanBadgePrimary.isNotEmpty() -> KeystoreVault.getMaskedKeyStatusBadge(cleanBadgePrimary)
+            cleanBadgeShorts.isNotEmpty() -> {
+                val tail = if (cleanBadgeShorts.length >= 4) cleanBadgeShorts.takeLast(4) else cleanBadgeShorts
+                "🔒 Shorts Key (••••$tail)"
+            }
+            else -> "⚠️ Empty"
+        }
+        tvKeyStatusBadge.setTextColor(Color.parseColor(if (hasAnyActiveKey) "#00E5FF" else "#FFC400"))
         tvKeyStatusBadge.background = DashboardUiKit.roundedDrawable(
             this,
-            if (hasPrimaryKey) "#0D3652" else "#3E2723",
-            if (hasPrimaryKey) "#00E5FF" else "#FFC400"
+            if (hasAnyActiveKey) "#0D3652" else "#3E2723",
+            if (hasAnyActiveKey) "#00E5FF" else "#FFC400"
         )
         btnShowHideKey.text = if (isVaultUiLocked()) "Unlock Vault" else if (showStreamKeyPlain) "Hide Key" else "Show Key"
         btnVaultBiometricLock.text = when {
@@ -1722,7 +1735,7 @@ class MainActivity : AppCompatActivity() {
         val activeGrade = KeystoreVault.sanitizeCinemaGradeMode(settings.cinemaGradeMode)
         btnFilmic.text = formatCinemaGradeButtonLabel(activeGrade)
         DashboardUiKit.styleToggleBtn(this, btnFilmic, activeGrade != "OFF")
-        btnAmoledVivid.text = "OKLab Vivid 3.0: ${DashboardUiKit.onOff(settings.amoledVivid)}"
+        btnAmoledVivid.text = "SolVivid™ 3.0: ${DashboardUiKit.onOff(settings.amoledVivid)}"
         DashboardUiKit.styleToggleBtn(this, btnAmoledVivid, settings.amoledVivid)
         btnShadowBoost.text = "Adaptive Dark-Corner Boost: ${DashboardUiKit.onOff(settings.shadowBoost)}"
         DashboardUiKit.styleToggleBtn(this, btnShadowBoost, settings.shadowBoost)
@@ -1817,7 +1830,7 @@ class MainActivity : AppCompatActivity() {
             else -> "True 10-Bit HDR10 (HLG): ${DashboardUiKit.onOff(settings.hdr10Enabled)}$restartSuffix"
         }
         DashboardUiKit.styleToggleBtn(this, btnHdr10, settings.hdr10Enabled && !strictDest && effectiveActiveCodec == "HEVC")
-        btnRoiMode.text = "SolEye™ Hardware ROI: ${settings.roiMode} (16:9 & 9:16 Strip)"
+        btnRoiMode.text = "SolEye™ Hardware ROI: ${settings.roiMode} (Event-Driven -2/+2)"
         DashboardUiKit.styleToggleBtn(this, btnRoiMode, settings.roiMode != "OFF")
         val kfTag = if (strictDest) "${settings.keyframeIntervalSec}s (Locked)" else "${settings.keyframeIntervalSec}s"
         btnKeyframeAndBFrames.text = "IDR Keyframe: $kfTag | B-Frames: 0$restartSuffix"
@@ -2163,14 +2176,15 @@ class MainActivity : AppCompatActivity() {
         var allSavedOk = true
         var autoEnabledShortsSlot = false
         var cleanKey = ""
+        var cleanShortsKey = ""
         var updatedSettings = settings
         var settingsChanged = false
 
-        // Strictly never overwrite encrypted Keystore secrets from disabled/locked EditTexts
-        if (!isVaultUiLocked()) {
+        // Strictly never overwrite encrypted Keystore secrets from locked or unpopulated EditTexts
+        if (shouldPersistVaultKeyFields(isVaultUiLocked(), vaultFieldsPopulated)) {
             cleanKey = KeystoreVault.sanitizeStreamKeyInput(etStreamKey.text?.toString() ?: "")
             val prevShortsKey = KeystoreVault.getShortsStreamKey(this)
-            val cleanShortsKey = KeystoreVault.sanitizeStreamKeyInput(etShortsKey.text?.toString() ?: "")
+            cleanShortsKey = KeystoreVault.sanitizeStreamKeyInput(etShortsKey.text?.toString() ?: "")
             val okPrimary = KeystoreVault.saveEndpointAndKey(this, normalizedUrl, cleanKey)
             val okShorts = KeystoreVault.saveShortsStreamKey(this, cleanShortsKey)
             val okTwitch = KeystoreVault.saveTwitchUrlAndKey(
@@ -2185,7 +2199,12 @@ class MainActivity : AppCompatActivity() {
             )
             allSavedOk = okPrimary && okShorts && okTwitch && okKick
 
-            if (autoEnableShortsIfNewlyAdded && okShorts && prevShortsKey.isEmpty() && cleanShortsKey.isNotEmpty() && !updatedSettings.useShortsKeySlot) {
+            val shouldAutoEnableShorts = autoEnableShortsIfNewlyAdded &&
+                okShorts &&
+                cleanShortsKey.isNotEmpty() &&
+                !updatedSettings.useShortsKeySlot &&
+                (prevShortsKey.isEmpty() || cleanKey.isEmpty())
+            if (shouldAutoEnableShorts) {
                 updatedSettings = updatedSettings.copy(useShortsKeySlot = true)
                 settingsChanged = true
                 autoEnabledShortsSlot = true
@@ -2227,6 +2246,8 @@ class MainActivity : AppCompatActivity() {
         if (showToast) {
             val msg = when {
                 autoEnabledShortsSlot -> "Saved! Slot #2 Shorts Key auto-enabled for 9:16 Vertical streams."
+                cleanKey.isEmpty() && cleanShortsKey.isNotEmpty() && !isVaultUiLocked() ->
+                    "Slot #2 Shorts Key encrypted & saved in Android Hardware Keystore!"
                 cleanKey.isEmpty() && !isVaultUiLocked() -> "Ingest URL saved (Primary Key box is empty)."
                 else -> "All Stream Keys encrypted in Android Hardware Keystore!"
             }
@@ -2308,8 +2329,20 @@ class MainActivity : AppCompatActivity() {
             KeystoreVault.saveSettings(this, enforced)
             refreshAllUi()
         }
+        val savedPrimaryKey = KeystoreVault.getStreamKey(this)
+        val savedShortsKey = KeystoreVault.getShortsStreamKey(this)
+        if (settings.isVertical && !settings.useShortsKeySlot && savedPrimaryKey.isBlank() && savedShortsKey.isNotBlank()) {
+            settings = settings.copy(useShortsKeySlot = true)
+            KeystoreVault.saveSettings(this, settings)
+            refreshAllUi()
+        }
         if (KeystoreVault.buildActivePrimaryEndpoint(this, settings).isNullOrBlank()) {
-            Toast.makeText(this, "Please paste or type your Stream Key first!", Toast.LENGTH_LONG).show()
+            val msg = if (!settings.isVertical && savedShortsKey.isNotBlank()) {
+                "Primary Stream Key is empty (Slot #2 Shorts Key is used in 9:16 Vertical Shorts mode)."
+            } else {
+                "Please paste or type your Stream Key first!"
+            }
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
             return
         }
         if (!settings.isVertical && settings.dualFormatCompanionEnabled && !KeystoreVault.hasDistinctCompanionShortsKey(this)) {
@@ -2490,9 +2523,22 @@ class MainActivity : AppCompatActivity() {
         internal fun shouldTrimHiddenDashboardUi(trimLevel: Int): Boolean =
             trimLevel >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
 
+        internal fun shouldLoadVaultFieldsFromKeystore(
+            isVaultLocked: Boolean,
+            fieldsAlreadyPopulated: Boolean,
+            primaryFieldEnabled: Boolean
+        ): Boolean = !isVaultLocked && (!fieldsAlreadyPopulated || !primaryFieldEnabled)
+
+        internal fun shouldPersistVaultKeyFields(
+            isVaultLocked: Boolean,
+            fieldsAlreadyPopulated: Boolean
+        ): Boolean = !isVaultLocked && fieldsAlreadyPopulated
+
         internal fun formatCinemaGradeButtonLabel(mode: String): String = when (KeystoreVault.sanitizeCinemaGradeMode(mode)) {
             "SOL_CINEMA" -> "Cinema: Sol Cinema"
             "BLOCKBUSTER" -> "Cinema: RRR Blockbuster"
+            "ANIME_KANTI" -> "Cinema: Anime Kanti"
+            "APSARA_GLOW" -> "Cinema: Apsara Glow"
             "ESPORTS" -> "Cinema: Esports Clarity"
             else -> "Cinema Grade: OFF"
         }
