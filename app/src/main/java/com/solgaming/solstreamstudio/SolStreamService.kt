@@ -142,7 +142,7 @@ class SolStreamService : AccessibilityService() {
     private var appCpuSamplesSum: Long = 0L
     private var appCpuSamplesCount: Long = 0L
 
-    // Modular SolTempGuard™ 2.0 Thermal Governor states (Stage 1 PID dT/dt + Stage 2/3 SEVERE/CRITICAL)
+    // Modular SolTempGuard™ 2.0 Thermal Governor states (Stage 1 PID dT/dt + Stage 2/3 SEVERE/CRITICAL + 43.8°C Backstop)
     private val tempVelocityTracker = SolThermalGovernor.TempVelocityTracker()
     private val thermalTransitionTracker = SolThermalGovernor.ThermalTransitionTracker()
     private var deviceThermalThresholds = SolThermalGovernor.DeviceHeadroomThresholds()
@@ -152,6 +152,7 @@ class SolStreamService : AccessibilityService() {
         get() = solTempGuardState.active
     private var userManuallyOverrodeSharp = false
     private var manualCoolModeEnabled = false
+    private var lastManualCoolToggleElapsedMs: Long = 0L
 
     // Preserves manual mic mute state across BRB / STARTING_SOON / SECURITY_ALERT scene transitions
     private var micWasMutedBeforeSceneSwitch = false
@@ -184,6 +185,18 @@ class SolStreamService : AccessibilityService() {
     private var windowManager: WindowManager? = null
     private var pillController: SolFloatingPillController? = null
     private var thermalListenerObj: Any? = null
+
+    // Live GPU / Audio DSP / HAL-shift getters for DiagnosticsLogger checkpoints & Session Reports
+    internal val currentSessionAvgGlMs: Float
+        get() = videoPipeline?.sessionAvgGlFrameMs ?: 0f
+    internal val currentSessionPeakGlMs: Float
+        get() = videoPipeline?.sessionPeakGlFrameMs ?: 0f
+    internal val currentSessionAvgAudioMixMs: Float
+        get() = audioEngine?.sessionAvgAudioMixMs ?: 0f
+    internal val currentSessionPeakAudioMixMs: Float
+        get() = audioEngine?.sessionPeakAudioMixMs ?: 0f
+    internal val currentMicHalShiftCount: Int
+        get() = audioEngine?.micHalShiftCount ?: 0
 
     private val healthTickRunnable = object : Runnable {
         override fun run() {
@@ -474,7 +487,8 @@ class SolStreamService : AccessibilityService() {
             return
         }
 
-        val hasProjectionGrant = (resultCode == Activity.RESULT_OK && resultData != null)
+        val grantData = if (resultCode == Activity.RESULT_OK) resultData else null
+        val hasProjectionGrant = (grantData != null)
         activeSettings = KeystoreVault.loadSettings(this)
         val notif = SolServiceNotificationHelper.buildStreamNotification(
             this,
@@ -504,10 +518,10 @@ class SolStreamService : AccessibilityService() {
 
         appBenchmarker.resetSession()
         var zeroGlFpsActive = false
-        if (hasProjectionGrant && resultData != null) {
+        if (grantData != null) {
             val proj = try {
                 val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                mpm.getMediaProjection(resultCode, resultData)
+                mpm.getMediaProjection(resultCode, grantData)
             } catch (_: Exception) {
                 null
             }
@@ -543,6 +557,7 @@ class SolStreamService : AccessibilityService() {
         }
         userManuallyOverrodeSharp = false
         manualCoolModeEnabled = false
+        lastManualCoolToggleElapsedMs = 0L
         stage2ThermalState = SolThermalGovernor.Stage2ThermalState()
         solTempGuardState = SolThermalGovernor.TempGuardState()
         tempVelocityTracker.reset()
@@ -752,6 +767,7 @@ class SolStreamService : AccessibilityService() {
         thermalTransitionTracker.reset(PowerManager.THERMAL_STATUS_NONE)
         stage2ThermalState = SolThermalGovernor.Stage2ThermalState()
         solTempGuardState = SolThermalGovernor.TempGuardState()
+        lastManualCoolToggleElapsedMs = 0L
         pillTouchThroughActive = false
         lowStorageWarnedThisSession = false
         userCaAdvisoryLoggedThisSession = false
@@ -1673,9 +1689,21 @@ class SolStreamService : AccessibilityService() {
         val totalUsedGb = (liveHealth.totalRamGb.toFloat() - liveHealth.availRamGb).coerceAtLeast(0.5f)
         val gameOsRamGb = (totalUsedGb - (appRamMb / 1024.0f)).coerceAtLeast(0.3f)
 
+        val glAvgMs = videoPipeline?.sessionAvgGlFrameMs ?: 0f
+        val glPeakMs = videoPipeline?.sessionPeakGlFrameMs ?: 0f
+        val audAvgMs = audioEngine?.sessionAvgAudioMixMs ?: 0f
+        val audPeakMs = audioEngine?.sessionPeakAudioMixMs ?: 0f
+        val halShifts = audioEngine?.micHalShiftCount ?: 0
+        val timingSuffix = if (wasLive && (glAvgMs > 0f || audAvgMs > 0f || halShifts > 0)) {
+            val glPart = if (glAvgMs > 0f) String.format(Locale.US, " | GL: %.2fms avg (Peak %.2fms)", glAvgMs, glPeakMs) else ""
+            val audPart = if (audAvgMs > 0f) String.format(Locale.US, " | Audio DSP: %.2fms avg (Peak %.2fms)", audAvgMs, audPeakMs) else ""
+            val halPart = if (halShifts > 0) " | HAL Shifts: $halShifts" else ""
+            "$glPart$audPart$halPart"
+        } else ""
+
         DiagnosticsLogger.log(
             "RESOURCE_SPLIT",
-            "Resource Telemetry: SolStream Process ~${avgAppCpu}% CPU (Peak ${peakAppCpuPercent}%) & ${appRamMb} MB RAM | Android Thermal Pressure: ${liveHealth.thermalPressurePercent}% | Game + OS RAM: ${String.format(Locale.US, "%.1f", gameOsRamGb)} GB (of ${liveHealth.totalRamGb} GB)."
+            "Resource Telemetry: SolStream Process ~${avgAppCpu}% CPU (Peak ${peakAppCpuPercent}%) & ${appRamMb} MB RAM$timingSuffix | Android Thermal Pressure: ${liveHealth.thermalPressurePercent}% | Game + OS RAM: ${String.format(Locale.US, "%.1f", gameOsRamGb)} GB (of ${liveHealth.totalRamGb} GB)."
         )
         DiagnosticsLogger.log("SESSION_END", "Stream ended ($reason).")
         val snap = DiagnosticsLogger.finishAndSaveBenchmark(this, isGlipBaseline = wasBench)
@@ -1964,7 +1992,7 @@ class SolStreamService : AccessibilityService() {
                     zeroThroughputStallTicks = 0
                 }
 
-                // 3-Stage Modular SolThermalGovernor (Stage 2/3 SEVERE/CRITICAL + Stage 1 PID dT/dt)
+                // 3-Stage Modular SolThermalGovernor (Stage 2/3 SEVERE/CRITICAL + 43.8°C Backstop + Stage 1 PID dT/dt)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     val stage2Decision = SolThermalGovernor.evaluateStage2SevereTransition(
                         state = stage2ThermalState,
@@ -2343,6 +2371,9 @@ class SolStreamService : AccessibilityService() {
                 maxConfiguredBitrateBps = requestedBps
                 abrTargetBitrateBps = requestedBps
                 minAdaptiveBitrateBps = computeDynamicAbrFloorBps(maxConfiguredBitrateBps)
+                if (maxConfiguredBitrateBps < SolThermalGovernor.MIN_TEMP_GUARD_BITRATE_BPS && solTempGuardState.active) {
+                    solTempGuardState = SolThermalGovernor.TempGuardState(lastReleasedElapsedMs = SystemClock.elapsedRealtime())
+                }
                 val anyCoolNow = stage2ThermalState.anyAutoStage2Active || manualCoolModeEnabled
                 val newCeiling = SolThermalGovernor.computeThermalBitrateCeilingBps(
                     maxConfiguredBps = maxConfiguredBitrateBps,
@@ -2380,6 +2411,9 @@ class SolStreamService : AccessibilityService() {
         maxConfiguredBitrateBps = requestedBps
         abrTargetBitrateBps = requestedBps
         minAdaptiveBitrateBps = computeDynamicAbrFloorBps(maxConfiguredBitrateBps)
+        if (maxConfiguredBitrateBps < SolThermalGovernor.MIN_TEMP_GUARD_BITRATE_BPS && solTempGuardState.active) {
+            solTempGuardState = SolThermalGovernor.TempGuardState(lastReleasedElapsedMs = SystemClock.elapsedRealtime())
+        }
         val anyCoolNow = stage2ThermalState.anyAutoStage2Active || manualCoolModeEnabled
         val newCeiling = SolThermalGovernor.computeThermalBitrateCeilingBps(
             maxConfiguredBps = maxConfiguredBitrateBps,
@@ -2406,16 +2440,27 @@ class SolStreamService : AccessibilityService() {
 
     private fun toggleCoolModeLive() {
         val vPipe = videoPipeline ?: return
+        val nowElapsed = SystemClock.elapsedRealtime()
+        if (!shouldAcceptManualCoolModeToggle(nowElapsed, lastManualCoolToggleElapsedMs)) {
+            return
+        }
+        lastManualCoolToggleElapsedMs = nowElapsed
+
         val currentlyCooling = manualCoolModeEnabled || stage2ThermalState.anyAutoStage2Active
         val newCoolState = !currentlyCooling
 
-        val liveThermal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val reportedThermal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             DiagnosticsLogger.readThermalStatus(this)
         } else 0
+        val effectiveThermal = SolThermalGovernor.resolveEffectiveThermalStatus(
+            reportedThermal,
+            DiagnosticsLogger.lastThermalHeadroom,
+            deviceThermalThresholds
+        )
         if (SolThermalGovernor.shouldBlockManual30FpsRelease(
                 requestingThrottleOff = !newCoolState,
                 autoThermalActive = stage2ThermalState.anyAutoStage2Active,
-                currentThermalStatus = liveThermal
+                currentThermalStatus = effectiveThermal
             )
         ) {
             manualCoolModeEnabled = false
@@ -2435,6 +2480,7 @@ class SolStreamService : AccessibilityService() {
             solTempGuardState = SolThermalGovernor.TempGuardState()
         } else {
             stage2ThermalState = SolThermalGovernor.Stage2ThermalState()
+            solTempGuardState = SolThermalGovernor.TempGuardState(lastReleasedElapsedMs = nowElapsed)
         }
         vPipe.thermalThrottle30Fps = newCoolState && activeNegotiatedFps > 30
 
@@ -2590,6 +2636,7 @@ class SolStreamService : AccessibilityService() {
         internal const val FIRST_KEYFRAME_GATE_TIMEOUT_MS = 2_500L
         internal const val HARDWARE_HEALTH_POLL_INTERVAL_MS = 10_000L
         internal const val BYPASS_PD_START_RECHECK_WINDOW_MS = 30_000L
+        internal const val MANUAL_COOL_TOGGLE_DEBOUNCE_MS = 400L
 
         internal const val SOL_TEMP_GUARD_ENTRY_STREAK_TICKS = SolThermalGovernor.ENTRY_STREAK_TICKS
         internal const val SOL_TEMP_GUARD_EXIT_QP_STREAK_TICKS = SolThermalGovernor.EXIT_QP_STREAK_TICKS
@@ -2638,6 +2685,15 @@ class SolStreamService : AccessibilityService() {
             instance?.let { svc ->
                 svc.mainHandler.post { svc.pillController?.dismissKillRecoveryBanner() }
             }
+        }
+
+        internal fun shouldAcceptManualCoolModeToggle(
+            nowElapsedMs: Long,
+            lastToggleElapsedMs: Long,
+            debounceMs: Long = MANUAL_COOL_TOGGLE_DEBOUNCE_MS
+        ): Boolean {
+            if (lastToggleElapsedMs <= 0L) return true
+            return (nowElapsedMs - lastToggleElapsedMs) >= debounceMs
         }
 
         internal fun resolveWeak4gAudioBitrateKbps(
