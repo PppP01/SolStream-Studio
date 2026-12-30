@@ -1,7 +1,7 @@
 # Privacy Policy for SolStream Studio
 
 **Effective Date:** November 17, 2026  
-**Last Updated:** December 28, 2026  
+**Last Updated:** December 31, 2026  
 **Application Name:** SolStream Studio (`com.solgaming.solstreamstudio`)  
 **Developer / Studio:** Sol Studio (Pranshu Veer Singh / @Sol_CODM)  
 **Primary Support Email:** pranshuveersingh@gmail.com  
@@ -66,21 +66,21 @@ SolStream Studio **optionally** uses the Android `AccessibilityService` API (`co
 
 ---
 
-## 4. Local Session Reports, 20-Session Archive, 60-Second Checkpoints & Storage Health
-- SolStream Studio generates local, plain-English **Session Reports** containing date/time, duration, average FPS and 1% Low FPS, bitrate, real-time battery power draw (Watts), battery temperature, Android thermal status/headroom, process CPU/RAM telemetry, numeric free/total internal storage percentage (`StatFs` via `SolStorageGuard™` — numeric capacity counters only; the App never browses or reads your personal files), active overlay labels, saved highlight timestamps, and—on Android 11+—Android's `ApplicationExitInfo` reason for SolStream Studio's own process (such as `LMKD` or `REASON_MEMORY_LIMITER`) if unexpectedly closed by the OS.
+## 4. Local Session Reports, 20-Session Archive, Optional `.txt` Export & Storage Health
+- SolStream Studio generates local, plain-English **Session Reports** containing date/time, duration, average FPS and 1% Low FPS, bitrate, real-time battery power draw (Watts) or power source state, battery temperature, Android thermal status/headroom (current and peak), local GL render and audio DSP frame compute timings, mic HAL sample-rate shift counts, process CPU/RAM telemetry, numeric free/total internal storage percentage (`StatFs` via `SolStorageGuard™` — numeric capacity counters only; the App never browses or reads your personal files), active overlay labels, saved highlight timestamps, and—on Android 11+—Android's `ApplicationExitInfo` reason for SolStream Studio's own process (such as `LMKD` or `REASON_MEMORY_LIMITER`) if unexpectedly closed by the OS.
 - Up to **20 past session reports** and a single atomic **60-second recovery checkpoint** are stored strictly locally inside the App's private internal storage directory (`context.filesDir`, such as `sol_session_reports_v2.json`), excluded from cloud backups via `data_extraction_rules.xml`.
-- Diagnostic reports, `SolShield™` console text, and checkpoints are **never** sent automatically to Sol Studio. They are only copied to your device clipboard if you manually tap **"Copy Report"**, **"Copy Single"**, **"Copy All"**, or **"Copy Console"**.
+- Diagnostic reports, `SolShield™` console text, and checkpoints are **never** sent automatically to Sol Studio. They are only copied to your device clipboard if you manually tap **"Copy Report"**, **"Copy Single"**, **"Copy All"**, or **"Copy Console"**, or exported locally as a plain-text `.txt` file into your device's `Downloads/SolStream/` folder via Android's zero-permission scoped `MediaStore.Downloads` API if you manually tap **"Export ... (.txt)"**.
 
 ---
 
 ## 5. Data Retention, Account-Free Design & User Deletion Controls
 Because Sol Studio creates **no user accounts** and collects **zero** user data on any external server, there is no remote account or server-side personal data to delete. All settings, encrypted keys, cached graphics, and diagnostic history exist strictly on your own device and remain under your full control until you delete them:
-- **Stream Keys:** Delete immediately inside Card 2 via **"Clear Key"**.
+- **Stream Keys:** Delete immediately inside Card 2 via **"Clear Key"** (or by clearing secondary key fields and tapping **"Save Vault"**).
 - **Custom Scenes, Logos & PNGTuber Avatars:** Delete immediately inside Card 3 via **"Clear Saved Graphics"**.
 - **10-Second Voice Calibration Sample:** Delete immediately inside Card 4 via **"Delete"**.
 - **Saved Clip Markers & 20-Session Report History:** Delete immediately inside Card 5 via **"Clear Clips"** and **"Delete All"** inside *Past Session Reports* (or **"Clear 60s"** for a recovered checkpoint).
-- **Saved Thumbnails (`Pictures/SolStream/`):** Delete anytime from your phone's Gallery or Files app.
-- **Complete Erasure:** Clearing App Storage in Android Settings or uninstalling SolStream Studio permanently removes 100% of locally stored settings, encrypted keys, cached images, and reports. Because we store zero personal data off-device, your rights under applicable privacy frameworks (including GDPR, CCPA/CPRA, and India's DPDP Act) to access, control, and permanently erase your data are exercised directly on your device at any time.
+- **Saved Thumbnails (`Pictures/SolStream/`) & Exported Report `.txt` Files (`Downloads/SolStream/`):** Delete anytime from your phone's Gallery or Files / Downloads app.
+- **Complete Erasure:** Clearing App Storage in Android Settings or uninstalling SolStream Studio permanently removes 100% of locally stored settings, encrypted keys, cached images, and internal reports. Because we store zero personal data off-device, your rights under applicable privacy frameworks (including GDPR, CCPA/CPRA, and India's DPDP Act) to access, control, and permanently erase your data are exercised directly on your device at any time.
 
 ---
 
