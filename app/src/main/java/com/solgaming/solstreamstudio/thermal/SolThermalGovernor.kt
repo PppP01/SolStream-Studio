@@ -15,13 +15,15 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
- * SolTempGuard™ 2.0 Unified Thermal Governor (v1.7.0):
+ * SolTempGuard™ 2.0 Unified Thermal Governor (v1.7.1):
  * - Stage 1 (SolTempGuard™ 2.0): Heating-velocity PID damping (dT/dt in °C/min over a 30s window),
- *   60s post-release cooldown, 5.0 Mbps minimum engagement floor, and API 35+ device-calibrated thresholds.
- * - Stage 2 & 3 (SEVERE / CRITICAL): CFR-Safe Cool Mode, 90s cooldown hold, sticky-SEVERE recovery
- *   guard, NaN-safe headroom checks, and Critical companion-pause arbitration.
+ *   60s post-release cooldown, 5.0 Mbps minimum engagement floor, >=93% high-headroom QP-release hold,
+ *   and API 35+ device-calibrated thresholds.
+ * - Stage 2 & 3 (SEVERE / CRITICAL + 43.8°C 30s Physical Backstop): CFR-Safe Cool Mode, 90s cooldown
+ *   hold, sticky-SEVERE recovery guard, NaN-safe headroom checks, and Critical companion-pause arbitration.
  * - Single-owner bitrate arbitration: effectiveBps = max(400_000, min(userTarget, abrTarget, thermalTarget)).
  * - Complete thermal transition tracker (includes cooling back to Normal (None)).
  */
@@ -37,9 +39,16 @@ internal object SolThermalGovernor {
     const val MAX_ENTRY_QUEUE_FRAMES = 20       // never engage during Wi-Fi queue buildup
     const val STICKY_SEVERE_GRACE_MS = 60_000L
 
-    // Heating-velocity PID thresholds (°C/min)
+    // Stage 2 Physical Backstop when OEM Thermal HAL lags at MODERATE during heavy 120 FPS gameplay
+    const val PHYSICAL_BACKSTOP_TEMP_C = 43.8f
+    const val PHYSICAL_BACKSTOP_HEADROOM = 0.92f
+    const val PHYSICAL_BACKSTOP_NO_HEADROOM_TEMP_C = 44.5f
+    const val PHYSICAL_BACKSTOP_DWELL_MS = 30_000L
+
+    // Heating-velocity PID & high-headroom hold thresholds
     const val COOLING_VELOCITY_BLOCK_C_PER_MIN = -0.15f
     const val RAPID_HEATING_VELOCITY_C_PER_MIN = 0.60f
+    const val HIGH_HEADROOM_HOLD_THRESHOLD = 0.93f
 
     const val DEFAULT_ENTRY_HEADROOM = 0.88f
     const val DEFAULT_EXIT_HEADROOM = 0.82f
@@ -56,7 +65,9 @@ internal object SolThermalGovernor {
         val autoCoolMode60Active: Boolean = false,
         val autoNative30BitrateTrimActive: Boolean = false,
         val severeEnteredElapsedMs: Long = 0L,
-        val stickySevereOverrideUntilElapsedMs: Long = 0L
+        val stickySevereOverrideUntilElapsedMs: Long = 0L,
+        val physicalHotSinceElapsedMs: Long = -1L,
+        val engagedByPhysicalBackstop: Boolean = false
     ) {
         val anyAutoStage2Active: Boolean
             get() = autoCoolMode60Active || autoNative30BitrateTrimActive
@@ -240,8 +251,9 @@ internal object SolThermalGovernor {
     }
 
     /**
-     * Stage 2 & 3 Thermal Evaluator (SEVERE / CRITICAL CFR-Safe Cool Mode, sticky-SEVERE cooldown,
-     * NaN-safe headroom guard, exact ceiling-matched log Mbps, and Critical companion pause).
+     * Stage 2 & 3 Thermal Evaluator (SEVERE / CRITICAL CFR-Safe Cool Mode, 43.8°C 30s Physical
+     * Backstop when OEM HAL lags at MODERATE, sticky-SEVERE cooldown, NaN-safe headroom guard,
+     * exact ceiling-matched log Mbps, and Critical companion pause).
      */
     fun evaluateStage2SevereTransition(
         state: Stage2ThermalState,
@@ -279,7 +291,9 @@ internal object SolThermalGovernor {
                     autoCoolMode60Active = false,
                     autoNative30BitrateTrimActive = false,
                     severeEnteredElapsedMs = 0L,
-                    stickySevereOverrideUntilElapsedMs = nowElapsedMs + STICKY_SEVERE_GRACE_MS
+                    stickySevereOverrideUntilElapsedMs = nowElapsedMs + STICKY_SEVERE_GRACE_MS,
+                    physicalHotSinceElapsedMs = -1L,
+                    engagedByPhysicalBackstop = false
                 )
                 val tempStr = String.format(Locale.US, "%.1f°C", tempC)
                 val syncCool = if (state.autoCoolMode60Active) {
@@ -314,7 +328,9 @@ internal object SolThermalGovernor {
                     if (!state.autoCoolMode60Active) {
                         val next = state.copy(
                             autoCoolMode60Active = true,
-                            severeEnteredElapsedMs = nowElapsedMs
+                            severeEnteredElapsedMs = nowElapsedMs,
+                            physicalHotSinceElapsedMs = -1L,
+                            engagedByPhysicalBackstop = false
                         )
                         val exactCoolBps = computeThermalBitrateCeilingBps(
                             maxConfiguredBps = maxConfiguredBitrateBps,
@@ -336,7 +352,9 @@ internal object SolThermalGovernor {
                 } else if (!state.autoNative30BitrateTrimActive && maxConfiguredBitrateBps > native30FloorBps) {
                     val next = state.copy(
                         autoNative30BitrateTrimActive = true,
-                        severeEnteredElapsedMs = nowElapsedMs
+                        severeEnteredElapsedMs = nowElapsedMs,
+                        physicalHotSinceElapsedMs = -1L,
+                        engagedByPhysicalBackstop = false
                     )
                     val trimmedBps = computeThermalBitrateCeilingBps(
                         maxConfiguredBps = maxConfiguredBitrateBps,
@@ -357,7 +375,7 @@ internal object SolThermalGovernor {
             }
 
             return Stage2ThermalDecision(
-                nextState = state,
+                nextState = state.copy(physicalHotSinceElapsedMs = -1L),
                 shouldPauseCompanion = pauseComp,
                 shouldDisableAutoGpuSharpen = disableSharp
             )
@@ -365,8 +383,89 @@ internal object SolThermalGovernor {
 
         if (thermalStatus <= PowerManager.THERMAL_STATUS_MODERATE) {
             val resumeComp = companionPausedByThermal && thermalStatus <= PowerManager.THERMAL_STATUS_LIGHT
-            val minCooldownHoldMet = state.severeEnteredElapsedMs == 0L ||
-                (nowElapsedMs - state.severeEnteredElapsedMs >= MIN_HOLD_MS)
+
+            // 43.8°C (30s sustained) Physical Battery Backstop when OEM HAL lags at MODERATE
+            val hasValidHeadroom = headroomRatio.isFinite() && headroomRatio > 0.0f
+            val physicalBackstopHot = tempC.isFinite() &&
+                tempC >= PHYSICAL_BACKSTOP_TEMP_C &&
+                ((hasValidHeadroom && headroomRatio >= PHYSICAL_BACKSTOP_HEADROOM) ||
+                    (!hasValidHeadroom && tempC >= PHYSICAL_BACKSTOP_NO_HEADROOM_TEMP_C))
+
+            if (physicalBackstopHot && !state.anyAutoStage2Active) {
+                val hotStartMs = if (state.physicalHotSinceElapsedMs >= 0L) {
+                    state.physicalHotSinceElapsedMs
+                } else {
+                    nowElapsedMs
+                }
+                val hotDwellMs = (nowElapsedMs - hotStartMs).coerceAtLeast(0L)
+                if (hotDwellMs >= PHYSICAL_BACKSTOP_DWELL_MS) {
+                    val tempStr = String.format(Locale.US, "%.1f°C", tempC)
+                    val pressureTag = if (hasValidHeadroom) {
+                        "${(headroomRatio * 100f).roundToInt()}% thermal pressure"
+                    } else {
+                        "sustained heat"
+                    }
+                    if (activeNegotiatedFps > 30) {
+                        val next = state.copy(
+                            autoCoolMode60Active = true,
+                            severeEnteredElapsedMs = nowElapsedMs,
+                            physicalHotSinceElapsedMs = -1L,
+                            engagedByPhysicalBackstop = true
+                        )
+                        val exactCoolBps = computeThermalBitrateCeilingBps(
+                            maxConfiguredBps = maxConfiguredBitrateBps,
+                            minAbrFloorBps = minAbrFloorBps,
+                            native30FloorBps = native30FloorBps,
+                            activeNegotiatedFps = activeNegotiatedFps,
+                            coolModeActive = true,
+                            tempGuardActive = false
+                        )
+                        val propMbps = String.format(Locale.US, "%.1f", exactCoolBps / 1_000_000.0)
+                        return Stage2ThermalDecision(
+                            nextState = next,
+                            shouldResumeCompanion = resumeComp,
+                            shouldDisableAutoGpuSharpen = canAutoDisableGpuSharpen,
+                            syncPipelineCoolThrottle30 = true,
+                            logMessage = "Battery held $tempStr ($pressureTag) for 30s; engaged CFR-Safe Cool Mode (locked 60 FPS CFR • 30 Hz capture • $propMbps Mbps, zero flicker)."
+                        )
+                    } else if (maxConfiguredBitrateBps > native30FloorBps) {
+                        val next = state.copy(
+                            autoNative30BitrateTrimActive = true,
+                            severeEnteredElapsedMs = nowElapsedMs,
+                            physicalHotSinceElapsedMs = -1L,
+                            engagedByPhysicalBackstop = true
+                        )
+                        val trimmedBps = computeThermalBitrateCeilingBps(
+                            maxConfiguredBps = maxConfiguredBitrateBps,
+                            minAbrFloorBps = minAbrFloorBps,
+                            native30FloorBps = native30FloorBps,
+                            activeNegotiatedFps = activeNegotiatedFps,
+                            coolModeActive = true,
+                            tempGuardActive = false
+                        )
+                        val propMbps = String.format(Locale.US, "%.1f", trimmedBps / 1_000_000.0)
+                        return Stage2ThermalDecision(
+                            nextState = next,
+                            shouldResumeCompanion = resumeComp,
+                            shouldDisableAutoGpuSharpen = canAutoDisableGpuSharpen,
+                            logMessage = "Battery held $tempStr ($pressureTag) for 30s on 30 FPS stream; trimmed high bitrate to $propMbps Mbps (-25% encoder heat)."
+                        )
+                    }
+                }
+                return Stage2ThermalDecision(
+                    nextState = state.copy(physicalHotSinceElapsedMs = hotStartMs),
+                    shouldResumeCompanion = resumeComp
+                )
+            }
+
+            val clearedBackstopState = if (state.physicalHotSinceElapsedMs >= 0L) {
+                state.copy(physicalHotSinceElapsedMs = -1L)
+            } else {
+                state
+            }
+
+            val minCooldownHoldMet = clearedBackstopState.severeEnteredElapsedMs == 0L ||
+                (nowElapsedMs - clearedBackstopState.severeEnteredElapsedMs >= MIN_HOLD_MS)
             val physicallyCooled = if (tempC > 1.0f) {
                 tempC <= 42.8f && isHeadroomUnavailableOrAtMost(headroomRatio, thresholds.moderateEntryHeadroom)
             } else {
@@ -374,22 +473,24 @@ internal object SolThermalGovernor {
             }
             val cooldownSatisfied = minCooldownHoldMet && physicallyCooled
 
-            if (cooldownSatisfied && state.anyAutoStage2Active) {
-                val next = state.copy(
+            if (cooldownSatisfied && clearedBackstopState.anyAutoStage2Active) {
+                val next = clearedBackstopState.copy(
                     autoCoolMode60Active = false,
                     autoNative30BitrateTrimActive = false,
-                    severeEnteredElapsedMs = 0L
+                    severeEnteredElapsedMs = 0L,
+                    physicalHotSinceElapsedMs = -1L,
+                    engagedByPhysicalBackstop = false
                 )
                 val tempTag = if (tempC > 1.0f) String.format(Locale.US, "%.1f°C", tempC) else "cool"
-                val syncCool = if (state.autoCoolMode60Active) {
+                val syncCool = if (clearedBackstopState.autoCoolMode60Active) {
                     manualCoolModeEnabled && activeNegotiatedFps > 30
                 } else {
                     null
                 }
                 val logMsg = when {
-                    state.autoCoolMode60Active && !manualCoolModeEnabled ->
+                    clearedBackstopState.autoCoolMode60Active && !manualCoolModeEnabled ->
                         "Device cooled safely ($tempTag); restored full 60 Hz capture, Crisp-RGSS & 100% target bitrate."
-                    state.autoNative30BitrateTrimActive ->
+                    clearedBackstopState.autoNative30BitrateTrimActive ->
                         "Device cooled safely ($tempTag); restored 100% target bitrate on 30 FPS stream."
                     else -> null
                 }
@@ -402,7 +503,7 @@ internal object SolThermalGovernor {
             }
 
             return Stage2ThermalDecision(
-                nextState = state,
+                nextState = clearedBackstopState,
                 shouldResumeCompanion = resumeComp
             )
         }
@@ -414,6 +515,7 @@ internal object SolThermalGovernor {
      * Stage 1 SolTempGuard™ 2.0 Predictive QP-Saturated Cushion with dT/dt PID Velocity Damping:
      * - Skips/releases immediately below 5.0 Mbps (never squeezes low-bitrate mobile-data streams).
      * - Enforces a 60s post-release cooldown so flat-temp lobbies never ping-pong every 6-8 seconds.
+     * - Holds cushion on brief QP >= 22 gunfights while thermal headroom is >= 93% (prevents uncushioned 14M spikes).
      * - Never engages while actively cooling (heatingVelocityCPerMin <= -0.15 °C/min).
      * - Anticipates rapid heating (heatingVelocityCPerMin >= +0.60 °C/min) by lowering entry headroom by 0.03.
      * - Preserves strict 6s dwell, 90s minimum hold, sustained QP >= 22 release, and ABR/queue safety.
@@ -497,8 +599,11 @@ internal object SolThermalGovernor {
         val cooledByVelocity = heatingVelocityCPerMin.isFinite() &&
             heatingVelocityCPerMin <= -0.35f &&
             isHeadroomUnavailableOrAtMost(headroomRatio, entryHeadroomThreshold)
+        val highHeadroomHold = max(HIGH_HEADROOM_HOLD_THRESHOLD, entryHeadroomThreshold + 0.02f).coerceAtMost(0.95f)
+        val highQpReleaseAllowed = nextHighQpStreak >= EXIT_QP_STREAK_TICKS &&
+            isHeadroomUnavailableOrAtMost(headroomRatio, highHeadroomHold - 0.0001f)
         val shouldRelease = minHoldMet &&
-            (headroomBelowExit || cooledByVelocity || nextHighQpStreak >= EXIT_QP_STREAK_TICKS)
+            (headroomBelowExit || cooledByVelocity || highQpReleaseAllowed)
         return if (shouldRelease) {
             TempGuardState(lastReleasedElapsedMs = nowElapsedMs)
         } else {
