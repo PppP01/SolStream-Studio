@@ -158,7 +158,7 @@ class SolStreamV167Tests {
 
     @Test
     fun diagnosticsLoggerV167_versionAndAndroid17MemoryLimiterExitVerdicts() {
-        assertEquals("v1.7.0", DiagnosticsLogger.ENGINE_VERSION)
+        assertEquals("v1.7.1", DiagnosticsLogger.ENGINE_VERSION)
         assertEquals(105.0f, DiagnosticsLogger.parseThermalZoneTempC(1050L), 0.01f)
 
         val memLimitSummary = DiagnosticsLogger.formatApplicationExitSummary(
