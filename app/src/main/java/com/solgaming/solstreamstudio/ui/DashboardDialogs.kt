@@ -12,6 +12,7 @@ import android.app.Activity
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.graphics.Canvas
@@ -22,7 +23,9 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.os.PersistableBundle
+import android.provider.MediaStore
 import android.util.DisplayMetrics
 import android.util.TypedValue
 import android.view.Gravity
@@ -47,7 +50,11 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URI
 import java.net.URL
+import java.nio.charset.StandardCharsets
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.HttpsURLConnection
@@ -58,9 +65,9 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Modular dashboard dialogs (v1.7.0): visual user guide cards, YouTube Shorts 9:16 Safe-Zone Previewer,
- * Accessibility prominent disclosure, 20-Session Selectable Executive Report Viewer,
- * SolShield™ Local Step-by-Step Tactical Console, Saved Clips viewer, and 5-Metric Network Analyzer.
+ * Modular dashboard dialogs (v1.7.1): visual user guide cards, YouTube Shorts 9:16 Safe-Zone Previewer,
+ * Accessibility prominent disclosure, 20-Session Selectable Executive Report Viewer with zero-permission
+ * MediaStore.Downloads .txt Export, SolShield™ Local Console, Saved Clips viewer, and 5-Metric Network Analyzer.
  */
 object DashboardDialogs {
 
@@ -69,6 +76,8 @@ object DashboardDialogs {
 
     // Safe ceiling below Android's 1 MB shared Binder IPC transaction limit (prevents TransactionTooLargeException)
     internal const val MAX_SAFE_CLIPBOARD_CHARS = 380_000
+    // Gboard / Samsung Keyboard clipboard toolbar chips silently truncate pastes near ~20k characters
+    internal const val KEYBOARD_CHIP_WARN_CHARS = 18_000
 
     private val netTestBusy = AtomicBoolean(false)
 
@@ -86,9 +95,103 @@ object DashboardDialogs {
     ): String {
         val safeMax = max(1024, maxChars)
         if (text.length <= safeMax) return text
-        val footer = "\n\n... [Truncated to stay within Android clipboard IPC limit — copy individual sessions for full text]"
+        val footer = "\n\n... [Truncated to stay within Android clipboard IPC limit — use Export .txt for full archive]"
         val keepLen = max(256, safeMax - footer.length)
         return text.substring(0, keepLen) + footer
+    }
+
+    internal fun buildExportReportFileName(
+        prefix: String,
+        nowMs: Long = System.currentTimeMillis(),
+        timeZone: TimeZone? = null
+    ): String {
+        val cleanPrefix = prefix.trim()
+            .replace(Regex("[^A-Za-z0-9_-]+"), "_")
+            .trim('_')
+            .ifBlank { "SolStream_Report" }
+            .take(40)
+        val fmt = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).apply {
+            this.timeZone = timeZone ?: TimeZone.getDefault()
+        }
+        return "${cleanPrefix}_${fmt.format(Date(nowMs))}.txt"
+    }
+
+    /**
+     * Exports complete session report text to Downloads/SolStream/ using zero-permission
+     * MediaStore.Downloads (Android 10+ / API 29+) with atomic IS_PENDING commit.
+     * Bypasses keyboard clipboard suggestion-bar truncation completely.
+     */
+    fun exportReportTextToDownloads(
+        context: Context,
+        filePrefix: String,
+        content: String
+    ): Result<String> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            return Result.failure(UnsupportedOperationException("Downloads export requires Android 10+."))
+        }
+        val appCtx = context.applicationContext ?: context
+        val resolver = appCtx.contentResolver
+        val fileName = buildExportReportFileName(filePrefix)
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+            put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/SolStream")
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+
+        var insertedUri: Uri? = null
+        return try {
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: return Result.failure(IllegalStateException("Could not create file in Downloads/SolStream."))
+            insertedUri = uri
+            val bytes = content.toByteArray(StandardCharsets.UTF_8)
+            resolver.openOutputStream(uri)?.use { out ->
+                out.write(bytes)
+                out.flush()
+            } ?: throw IllegalStateException("Could not open output stream for export.")
+
+            val commitValues = ContentValues().apply {
+                put(MediaStore.MediaColumns.IS_PENDING, 0)
+            }
+            resolver.update(uri, commitValues, null, null)
+            Result.success(fileName)
+        } catch (t: Throwable) {
+            insertedUri?.let { orphan ->
+                try { resolver.delete(orphan, null, null) } catch (_: Exception) {}
+            }
+            Result.failure(t)
+        }
+    }
+
+    private fun runExportReportAsync(
+        activity: Activity,
+        filePrefix: String,
+        content: String
+    ) {
+        val appCtx = activity.applicationContext
+        Thread({
+            val res = exportReportTextToDownloads(appCtx, filePrefix, content)
+            activity.runOnUiThread {
+                if (!activity.isFinishing && !activity.isDestroyed) {
+                    res.onSuccess { savedName ->
+                        Toast.makeText(
+                            activity,
+                            "Saved full report to Downloads/SolStream/$savedName",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }.onFailure { err ->
+                        Toast.makeText(
+                            activity,
+                            "Export failed (${err.message ?: err.javaClass.simpleName}).",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }
+        }, "SolReportExportIo").apply {
+            isDaemon = true
+            start()
+        }
     }
 
     internal fun formatStorageAwareSamsungTip(storageFreePercent: Int, storageFreeGb: Float): String {
@@ -715,8 +818,8 @@ object DashboardDialogs {
                 context = activity,
                 badgeText = "CARD 2 • SOLLUXE™ 3.2 PURE AUDIO + SOLSYNC™",
                 titleText = "Studio Voice, SolPocket™ & -14 LUFS Master",
-                bodyContent = "• SOL_LUXE 3.2: Full 6-stage 48 kHz float condenser chain — phase-aligned C RNNoise (with soft Lv3 anti-chop floor), Dual-Band Breath Suppressor, Auto 16 kHz Harmonic Air Restorer (when CODM locks mic HAL to 16 kHz), 4×3 EQ, level-synced De-Esser & smooth leveling.\n" +
-                    "• Game & Master Mix: Center-locked Cinema 3D Wide + side-weighted Footstep Focus (keeps teammates & narrators natural), user-scaled SolPocket™ vocal ducking, silence-gated SolLUFS™ (-14.0 LUFS), and post-mix SolSync™ PLL (±5–12 ms sync across 4+ hour streams).\n" +
+                bodyContent = "• SOL_LUXE 3.2: Full 6-stage 48 kHz float condenser chain — phase-aligned C RNNoise (with soft Lv3 anti-chop floor), Dual-Band Breath Suppressor, Auto 16 kHz Harmonic Air Restorer (hot-switches live in 0 ms when CODM locks mic HAL to 16 kHz), 4×3 EQ, level-synced De-Esser & smooth leveling.\n" +
+                    "• Game & Master Mix: Center-locked Cinema 3D Wide + side-weighted Footstep Focus (keeps teammates & narrators natural), user-scaled SolPocket™ vocal ducking, silence-gated SolLUFS™ (-14.0 LUFS), and post-mix SolSync™ PLL (±1–12 ms sync across 4+ hour streams).\n" +
                     "• Bluetooth Earphones stay in HD Stereo (A2DP) for footsteps while SolStream captures your phone's 48 kHz studio mic.",
                 accentHex = "#8B5CF6"
             )
@@ -728,7 +831,7 @@ object DashboardDialogs {
             titleText = "Anti-Kill, Over-Game Reconnect & 20-Session Reports",
             bodyContent = "$detectedAntiKillBlock\n\n" +
                 "• Entire Screen vs. Single-App Capture: Choose 'Entire Screen' in Android's capture popup so your stream survives game crashes or restarts.\n" +
-                "• Exact OS Kill Diagnostics (Android 11–18): Logs ApplicationExitInfo including Android 17/18 REASON_MEMORY_LIMITER and One UI <100 MB RSS LMKD detection, saves atomic 60s checkpoints, and archives 20 selectable Executive Session Cards (Date, Health Badge, FPS / 1% Low, Real Watts, Temp & RAM).\n" +
+                "• Exact OS Kill Diagnostics (Android 11–18): Logs ApplicationExitInfo including Android 17/18 REASON_MEMORY_LIMITER and One UI <100 MB RSS LMKD detection, saves atomic 60s checkpoints, archives 20 selectable Executive Session Cards (with Avg/Peak GL & Audio DSP ms), and exports complete .txt reports straight to Downloads/SolStream/.\n" +
                 "• SolBench™ & Ghost Touch-Through: Benchmark any app with optional 64×64 zero-GL FPS + 1% Low + Watts, or enable Ghost Touch-Through in the Floating Pill (restorable in 1 tap via notification) for 0% missed FPS taps.",
             accentHex = "#10B981"
         )
@@ -742,11 +845,11 @@ object DashboardDialogs {
         guideContainer.addView(
             makeGuideCard(
                 context = activity,
-                badgeText = "CARD 4 • SOLCLARITY™ ULTRA 2.2, PID COOLING & SOLSHORTS™",
-                titleText = "OKLab Vivid 3.0, AgX Radiance, SolPulse™ & SolEye™",
-                bodyContent = "• Zero-LUT SolClarity™ Ultra 2.2 (FP16 mediump, 360p–4K, SDR & 10-Bit HEVC HLG10): Madhava fast sRGB→Linear + Clamped OKLab Vivid 3.0 + AgX Filmic Highlight Radiance (auto-bypassed in HDR10) + R2 Golden-Ratio Anti-Banding Dither + SolPulse™ QP/resolution scaling.\n" +
-                    "• SolPhaseLock™ 2.0 + SolEye™ + 15 Hz Cached Blur FBO: Exact 30/60 FPS rational timestamps (no 1080p50 drift), 16:9 vs 9:16 strip+Loupe hardware ROI, and ~97% lighter 9:16 Blur backdrop.\n" +
-                    "• SolTempGuard™ 2.0 (dT/dt PID): Uses 30s heating velocity + API 35+ thermal thresholds + ADPF efficiency hints to stop thermal flapping while keeping YouTube locked at zero-flicker 60 FPS CFR.",
+                badgeText = "CARD 4 • SOLCLARITY™ 3.0 (10-BIT 3D LUT), PID COOLING & SOLSHORTS™",
+                titleText = "Zero-pow() L1 3D LUT, 6 Cinema Grades, SolPulse™ & SolEye™",
+                bodyContent = "• SolClarity™ 3.0 (360p–4K • 30/60 FPS • 16:9 & 9:16 • SDR & 10-Bit HDR10): Bakes all active color filters ONCE on the CPU (~0.3 ms on filter tap) into a 16.0 KB 16×16×16 10-bit 3D LUT (GL_RGB10_A2 on ES 3.0; exact 256×16 strip on ES 2.0) — 1 single GPU cycle per pixel with ZERO runtime pow() calls in SDR.\n" +
+                    "• 6 Custom Grades: Sol Cinema (IMAX/Dune), RRR Blockbuster (skin-protected gold & sapphire-teal), Anime Kanti (luminous glow + indigo shadows), Apsara Glow (clean portrait skin + silky highlights), Esports Clarity (dark-corner lift), plus stackable SolVivid™ 3.0, 5-Step Kelvin, Shadow+ & R2 Anti-Banding Dither.\n" +
+                    "• Ultra-Cool Architecture: 1-tap Bilinear Loupes (-85.7% Loupe bandwidth), 10 Hz Cached Blur FBO, event-driven -2/+2 SolEye™ ROI, 4 Hz strided QP polling, and SolTempGuard™ 2.0 with a 43.8°C (30s) physical Cool Mode backstop.",
                 accentHex = "#38BDF8"
             )
         )
@@ -755,7 +858,7 @@ object DashboardDialogs {
             context = activity,
             badgeText = "CARD 5 • SOLSHIELD™, PRIVACY POLICY & OPEN-SOURCE LICENSES",
             titleText = "Data Safety, Self-Integrity & Credits",
-            bodyContent = "• Zero Developer Data Collection: All video/audio processing runs locally on-device and streams solely to your configured RTMP/RTMPS ingest. Zero developer servers, zero analytics, zero ads. Voluntary Cloudflare speed tests send standard network request metadata directly to Cloudflare; tapping Check Play Store Update opens the official Google Play Store listing.\n" +
+            bodyContent = "• Zero Developer Data Collection: All video/audio processing runs locally on-device and streams solely to your configured RTMP/RTMPS ingest. Zero developer servers, zero analytics, zero ads. Voluntary Cloudflare speed tests send standard network request metadata directly to Cloudflare; optional .txt report export saves locally to Downloads/SolStream/ via zero-permission MediaStore.Downloads.\n" +
                 "• Hardware Keystore & SolShield™: Stream keys use Android Keystore AES-256-GCM with ephemeral ByteArray zeroing, optional on-device Biometric/PIN Vault Lock, HIDE_OVERLAY_WINDOWS tapjacking defense, strict system-CA TLS, and self-only process integrity checks (zero scanning of other apps). Saved reports are stored locally in internal storage (filesDir/sol_session_reports_v2.json).\n" +
                 "• AccessibilityService Policy: Used optionally solely to display the assistive floating broadcast control dock over full-screen games (mic capture uses RECORD_AUDIO; call privacy mute [CALL_SHIELD] uses AudioManager mode). Strictly declares isAccessibilityTool=\"false\", canRetrieveWindowContent=\"false\", canPerformGestures=\"false\", and subscribes to zero accessibility events.\n\n" +
                 "Open-Source Credits:\n" +
@@ -916,7 +1019,8 @@ object DashboardDialogs {
     }
 
     /**
-     * 20-Session Selectable Executive Report Archive Picker (Copy Single + Copy All 20 + Safe Confirm Delete).
+     * 20-Session Selectable Executive Report Archive Picker
+     * (Copy Single + Copy All 20 + 1-Tap Export .txt to Downloads/SolStream/ + Safe Confirm Delete).
      */
     fun showArchivedSessionPickerDialog(
         activity: Activity,
@@ -943,12 +1047,24 @@ object DashboardDialogs {
         }
 
         val hintTv = TextView(activity).apply {
-            text = "Tap any saved session card below to view & copy that single report, or use 'Copy All ($count)' below."
+            text = "Tap any session card to view/copy/export that single report, or export all $count complete reports as a .txt file (never truncated by Android keyboards)."
             setTextColor(Color.parseColor("#94A3B8"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.8f)
-            setPadding(dp(activity, 2), 0, dp(activity, 2), dp(activity, 8))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.6f)
+            setPadding(dp(activity, 2), 0, dp(activity, 2), dp(activity, 6))
         }
         listContainer.addView(hintTv)
+
+        val btnExportAll = makeDialogButton(
+            activity,
+            "💾 Export All ($count) to Downloads/SolStream (.txt)",
+            "#0D3652"
+        ) {
+            val combined = SolSessionReportManager.formatAllReportsForCopy(reports)
+            runExportReportAsync(activity, "SolStream_All_${count}_Sessions", combined)
+        }.apply {
+            (layoutParams as? LinearLayout.LayoutParams)?.setMargins(0, 0, 0, dp(activity, 10))
+        }
+        listContainer.addView(btnExportAll)
 
         var pickerDialog: AlertDialog? = null
         for ((idx, item) in reports.withIndex()) {
@@ -1003,7 +1119,12 @@ object DashboardDialogs {
             .setPositiveButton("Copy All ($count)") { _, _ ->
                 val combined = SolSessionReportManager.formatAllReportsForCopy(reports)
                 copyPlainTextToClipboard(activity, "SolStream All $count Reports", combined)
-                Toast.makeText(activity, "All $count session reports copied to clipboard!", Toast.LENGTH_LONG).show()
+                val toastMsg = if (combined.length > KEYBOARD_CHIP_WARN_CHARS) {
+                    "All $count reports copied! Long-press → Paste (keyboard chip cuts >20k chars) or use Export .txt."
+                } else {
+                    "All $count session reports copied to clipboard!"
+                }
+                Toast.makeText(activity, toastMsg, Toast.LENGTH_LONG).show()
             }
             .setNeutralButton("Current Report") { _, _ ->
                 showDiagnosticsDialog(activity, showingArchived = false, onHistoryOrClipsChanged = onHistoryOrClipsChanged)
@@ -1031,17 +1152,35 @@ object DashboardDialogs {
         onHistoryOrClipsChanged: () -> Unit
     ) {
         val formatted = SolSessionReportManager.formatSingleReportForCopy(report)
+        val container = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#050A14"))
+        }
+        val btnExport = makeDialogButton(
+            activity,
+            "💾 Export Session #$displayNumber (.txt)",
+            "#0D3652"
+        ) {
+            runExportReportAsync(activity, "SolStream_Session_$displayNumber", formatted)
+        }.apply {
+            (layoutParams as? LinearLayout.LayoutParams)?.setMargins(
+                dp(activity, 14), dp(activity, 10), dp(activity, 14), dp(activity, 4)
+            )
+        }
         val tv = TextView(activity).apply {
             text = formatted
             setTextColor(Color.parseColor("#ECEFF1"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             typeface = Typeface.MONOSPACE
-            setPadding(dp(activity, 14), dp(activity, 12), dp(activity, 14), dp(activity, 12))
+            setPadding(dp(activity, 14), dp(activity, 8), dp(activity, 14), dp(activity, 12))
             setTextIsSelectable(true)
         }
+        container.addView(btnExport)
+        container.addView(tv)
+
         val scroll = ScrollView(activity).apply {
             setBackgroundColor(Color.parseColor("#050A14"))
-            addView(tv)
+            addView(container)
         }
         AlertDialog.Builder(activity)
             .setTitle("Session #$displayNumber • ${report.header}")
@@ -1076,17 +1215,35 @@ object DashboardDialogs {
         val dialogTitle = "Current Session Report (History: $archivedCount/${SolSessionReportManager.MAX_ARCHIVED_REPORTS}$checkpointHint)"
         val clipCount = DiagnosticsLogger.getSavedClipsList(activity).size
 
+        val container = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#050A14"))
+        }
+        val btnExport = makeDialogButton(
+            activity,
+            "💾 Export Current Report to Downloads (.txt)",
+            "#0D3652"
+        ) {
+            runExportReportAsync(activity, "SolStream_Current_Session", reportText)
+        }.apply {
+            (layoutParams as? LinearLayout.LayoutParams)?.setMargins(
+                dp(activity, 14), dp(activity, 10), dp(activity, 14), dp(activity, 4)
+            )
+        }
         val tv = TextView(activity).apply {
             text = reportText
             setTextColor(Color.parseColor("#ECEFF1"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             typeface = Typeface.MONOSPACE
-            setPadding(dp(activity, 14), dp(activity, 12), dp(activity, 14), dp(activity, 12))
+            setPadding(dp(activity, 14), dp(activity, 8), dp(activity, 14), dp(activity, 12))
             setTextIsSelectable(true)
         }
+        container.addView(btnExport)
+        container.addView(tv)
+
         val scroll = ScrollView(activity).apply {
             setBackgroundColor(Color.parseColor("#050A14"))
-            addView(tv)
+            addView(container)
         }
 
         val negLabel = when {
@@ -1100,7 +1257,12 @@ object DashboardDialogs {
             .setView(scroll)
             .setPositiveButton("Copy Report") { _, _ ->
                 copyPlainTextToClipboard(activity, "SolStream Report", reportText)
-                Toast.makeText(activity, "Report copied! Safe to paste anywhere.", Toast.LENGTH_LONG).show()
+                val toastMsg = if (reportText.length > KEYBOARD_CHIP_WARN_CHARS) {
+                    "Report copied! Long-press → Paste (keyboard chip cuts >20k chars) or use Export .txt."
+                } else {
+                    "Report copied! Safe to paste anywhere."
+                }
+                Toast.makeText(activity, toastMsg, Toast.LENGTH_LONG).show()
             }
             .setNeutralButton("★ Saved Clips ($clipCount)") { _, _ ->
                 showSavedClipsDialog(activity, onClipsCleared = onHistoryOrClipsChanged)
