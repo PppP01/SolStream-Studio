@@ -20,6 +20,7 @@ import com.solgaming.solstreamstudio.security.SolSecurityShield
 import com.solgaming.solstreamstudio.thermal.SolThermalGovernor
 import com.solgaming.solstreamstudio.ui.DashboardDialogs
 import com.solgaming.solstreamstudio.ui.DashboardSettingsHelper
+import com.solgaming.solstreamstudio.video.SolColorLutBaker
 import com.solgaming.solstreamstudio.video.SolVideoEncoderHelper
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -40,7 +41,7 @@ import kotlin.math.sqrt
 
 class SolStreamV170Tests {
 
-    // === BATCH 1 VIDEO: SOLCLARITY™ ULTRA 2.2 (MADHAVA FP16, OKLAB, AGX, SOLPULSE™, R2 DITHER) ===
+    // === BATCH 1 VIDEO: SOLCLARITY™ (MADHAVA FP16, OKLAB, KHRONOS KANTI, SOLPULSE™, R2 DITHER) ===
 
     @Test
     fun solClarity22_fastSrgbAndExactLinearToSrgb_preserveEndpointsAndDarkShadows() {
@@ -49,12 +50,10 @@ class SolStreamV170Tests {
         assertEquals(0.0f, GlShaderBank.exactLinearToSrgbCpu(0.0f), 1e-6f)
         assertEquals(1.0f, GlShaderBank.exactLinearToSrgbCpu(1.0f), 1e-4f)
 
-        // Deep dark-cave values must NEVER drop negative or crush to zero
         val caveLin = 0.0005f
         val caveSrgb = GlShaderBank.exactLinearToSrgbCpu(caveLin)
         assertTrue("Exact linear->sRGB must preserve deep shadows ($caveSrgb > 0.006f)", caveSrgb > 0.006f)
 
-        // Verify Madhava linear error (< 0.0025) & exact IEC round-trip across [0.05..0.95]
         for (i in 1..19) {
             val s = i * 0.05f
             val fastLin = GlShaderBank.fastSrgbToLinearCpu(s)
@@ -67,24 +66,20 @@ class SolStreamV170Tests {
 
     @Test
     fun solClarity22_solPulseGainAndR2Dither_scaleIdenticallyFor16x9And9x16() {
-        // Orientation-safe: 1920x1080 and 1080x1920 use short side S = 1080 -> identical gain
         val g1080Land = GlShaderBank.computeSolPulseGain(1920, 1080, avgQp = 14)
         val g1080Vert = GlShaderBank.computeSolPulseGain(1080, 1920, avgQp = 14)
         assertEquals(g1080Land, g1080Vert, 1e-5f)
         assertEquals(1.0f, g1080Land, 0.02f)
 
-        // 360p scales down gently; 4K caps cleanly at 1.15f
         val g360 = GlShaderBank.computeSolPulseGain(640, 360, avgQp = 14)
         val g4k = GlShaderBank.computeSolPulseGain(3840, 2160, avgQp = 14)
         assertEquals(0.45f, g360, 0.01f)
         assertEquals(1.15f, g4k, 0.01f)
 
-        // Closed-loop QP throttling: high QP (>= 24) smoothly dampens sharpening/clarity
         val gHighQp = GlShaderBank.computeSolPulseGain(1920, 1080, avgQp = 26)
         assertTrue("High QP 26 must dampen SolPulse gain ($gHighQp < 0.35f)", gHighQp in 0.25f..0.35f)
         assertEquals(1.0f, GlShaderBank.computeSolPulseGain(1920, 1080, avgQp = -1), 0.02f)
 
-        // R2 Golden-Ratio dither stays strictly bounded inside ±0.5 LSB for both 8-bit SDR and 10-bit HDR10
         for (y in 0 until 8) {
             for (x in 0 until 8) {
                 val dSdr = GlShaderBank.computeR2DitherOffsetCpu(x, y, isHdr10 = false)
@@ -100,18 +95,17 @@ class SolStreamV170Tests {
         val sdrFire = GlShaderBank.applyCinemaGradeCpu("SOL_CINEMA", 0.96f, 0.86f, 0.20f, isHdr10 = false)
         val hdrFire = GlShaderBank.applyCinemaGradeCpu("SOL_CINEMA", 0.96f, 0.86f, 0.20f, isHdr10 = true)
         assertTrue(
-            "SDR AgX inset should roll bright highlights gently toward white (B=${sdrFire[2]} > HDR B=${hdrFire[2]})",
+            "SDR highlight roll-off should glide bright highlights gently toward white (B=${sdrFire[2]} > HDR B=${hdrFire[2]})",
             sdrFire[2] > hdrFire[2] + 0.005f
         )
 
-        // Pure white stays exact 1.000 in both SDR and HDR10
         val sdrWhite = GlShaderBank.applyCinemaGradeCpu("SOL_CINEMA", 1f, 1f, 1f, isHdr10 = false)
         val hdrWhite = GlShaderBank.applyCinemaGradeCpu("SOL_CINEMA", 1f, 1f, 1f, isHdr10 = true)
         assertEquals(1.0f, sdrWhite[0], 1e-4f)
         assertEquals(1.0f, hdrWhite[0], 1e-4f)
     }
 
-    // === BATCH 1 VIDEO: SOLPHASELOCK™ 2.0 RATIONAL PTS & SOLEYE™ 16:9 / 9:16 HARDWARE ROI ===
+    // === BATCH 1 VIDEO: SOLPHASELOCK™ 2.0 RATIONAL PTS & EVENT-DRIVEN SOLEYE™ -2/+2 ROI ===
 
     @Test
     fun solPhaseLock20_rationalPtsEliminates60FpsJitterAndSnapsAfterOsStalls() {
@@ -152,17 +146,36 @@ class SolStreamV170Tests {
             shortsTranslateY = 0.0f,
             hasActiveLoupes = true
         )
-        assertTrue("9:16 Shorts ROI must include -4 gameplay strip", shortsRoi.any { it.qpOffset == -4 })
-        assertTrue("9:16 Shorts ROI must include -3 Loupe band", shortsRoi.any { it.qpOffset == -3 })
-        assertTrue("9:16 Shorts ROI must assign +3 to static borders", shortsRoi.any { it.qpOffset == +3 })
+        assertTrue("9:16 Shorts ROI must include -2 gameplay & Loupe strips", shortsRoi.count { it.qpOffset == -2 } >= 2)
+        assertTrue("9:16 Shorts ROI must assign +2 to static borders", shortsRoi.any { it.qpOffset == +2 })
 
         for (r in shortsRoi) {
             assertTrue(r.left in 0 until r.right && r.right <= 1080)
             assertTrue(r.top in 0 until r.bottom && r.bottom <= 1920)
         }
         val legacySpec = SolVideoPipeline.formatLegacyRoiRectSpec(shortsRoi)
-        assertTrue(legacySpec.contains("=-4;"))
-        assertTrue(legacySpec.contains("=3;"))
+        assertTrue(legacySpec.contains("=-2;"))
+        assertTrue(legacySpec.contains("=2;"))
+
+        // Event-driven neutral 0-QP reset region, layout signature & strided 4 Hz QP sampling
+        val neutralReset = SolVideoEncoderHelper.buildNeutralResetRoiRegion(1080, 1920)
+        assertEquals(1, neutralReset.size)
+        assertEquals(0, neutralReset[0].qpOffset)
+        assertEquals(1080, neutralReset[0].right)
+        assertEquals(1920, neutralReset[0].bottom)
+
+        val sigLive = SolVideoEncoderHelper.buildRoiLayoutSignature(1080, 1920, "AUTO", true, 0.35f, 0.0f, true, isLiveScene = true)
+        val sigBrb = SolVideoEncoderHelper.buildRoiLayoutSignature(1080, 1920, "AUTO", true, 0.35f, 0.0f, true, isLiveScene = false)
+        assertNotEquals(sigLive, sigBrb)
+        assertTrue(SolVideoPipeline.shouldPushEventDrivenRoi(sigLive, ""))
+        assertFalse(SolVideoPipeline.shouldPushEventDrivenRoi(sigLive, sigLive))
+        assertTrue(SolVideoPipeline.shouldPushEventDrivenRoi(sigBrb, sigLive))
+
+        assertTrue(SolVideoPipeline.shouldSampleQpOnFrame(0L))
+        assertFalse(SolVideoPipeline.shouldSampleQpOnFrame(1L))
+        assertFalse(SolVideoPipeline.shouldSampleQpOnFrame(14L))
+        assertTrue(SolVideoPipeline.shouldSampleQpOnFrame(15L))
+        assertTrue(SolVideoPipeline.shouldSampleQpOnFrame(30L))
     }
 
     // === BATCH 1 AUDIO: SOLLUXE™ 3.2 BREATH SUPPRESSOR, 16 KHZ AIR RESTORER, SOLPOCKET™, SOLLUFS™ & SOLSYNC™ ===
@@ -242,7 +255,7 @@ class SolStreamV170Tests {
         repeat(8) { frameIdx ->
             val input = FloatArray(480) { i ->
                 val t = (frameIdx * 480 + i).toDouble() / 48000.0
-                (0.10 * sin(2.0 * PI * 220.0 * t) + 0.05 * sin(2.0 * PI * 4800.0 * t)).toFloat()
+                (0.10 * sin(2.0 * PI * 220.0 * t) + 0.05 * sin(2.0 * PI * 480.0 * t)).toFloat()
             }
             val a = input.clone()
             val b = input.clone()
@@ -381,7 +394,6 @@ class SolStreamV170Tests {
         assertEquals(1.20f, risingVel, 0.05f)
         val coolingVel = tracker.recordSample(60_000L, 38.3f)
         assertEquals(-0.60f, coolingVel, 0.05f)
-        // Sensor gap >50s clears stale velocity to 0.0f
         val afterGapVel = tracker.recordSample(120_000L, 38.3f)
         assertEquals(0.0f, afterGapVel, 1e-5f)
 
@@ -430,12 +442,10 @@ class SolStreamV170Tests {
 
     @Test
     fun solThermalGovernor_stage2SevereNaNHeadroomAndBrokenHalPromotion_workSafely() {
-        // 1. IEEE-754 NaN headroom must NEVER trap Cool Mode ON
         assertTrue(SolThermalGovernor.isHeadroomUnavailableOrAtMost(Float.NaN, 0.88f))
         assertTrue(SolThermalGovernor.isHeadroomUnavailableOrAtMost(-1.0f, 0.88f))
         assertFalse(SolThermalGovernor.isHeadroomUnavailableOrAtMost(0.95f, 0.88f))
 
-        // 2. Broken OEM HAL stuck at NONE promotes safely when headroom confirms throttling
         assertEquals(
             PowerManager.THERMAL_STATUS_NONE,
             SolThermalGovernor.resolveEffectiveThermalStatus(PowerManager.THERMAL_STATUS_NONE, 0.85f)
@@ -454,7 +464,6 @@ class SolStreamV170Tests {
         )
 
         val thresholds = SolThermalGovernor.DeviceHeadroomThresholds()
-        // 3. Stage 2 engages CFR-Safe Cool Mode at SEVERE with exact 65% ceiling log (20M -> 13.0 Mbps)
         val engaged = SolThermalGovernor.evaluateStage2SevereTransition(
             state = SolThermalGovernor.Stage2ThermalState(),
             nowElapsedMs = 10_000L,
@@ -477,7 +486,6 @@ class SolStreamV170Tests {
         assertFalse(engaged.shouldPauseCompanion)
         assertTrue(engaged.logMessage?.contains("13.0 Mbps") == true)
 
-        // 4. CRITICAL pauses secondary companion
         val crit = SolThermalGovernor.evaluateStage2SevereTransition(
             state = engaged.nextState,
             nowElapsedMs = 20_000L,
@@ -496,7 +504,6 @@ class SolStreamV170Tests {
         )
         assertTrue(crit.shouldPauseCompanion)
 
-        // 5. Sticky SEVERE recovery succeeds cleanly after 90s even when headroom is Float.NaN
         val cooledSticky = SolThermalGovernor.evaluateStage2SevereTransition(
             state = crit.nextState,
             nowElapsedMs = 10_000L + SolThermalGovernor.MIN_HOLD_MS,
@@ -516,7 +523,6 @@ class SolStreamV170Tests {
         assertFalse(cooledSticky.nextState.autoCoolMode60Active)
         assertEquals(false, cooledSticky.syncPipelineCoolThrottle30)
 
-        // 6. Sticky grace prevents immediate re-trigger while physical temp stays <= 43.3°C
         val duringGrace = SolThermalGovernor.evaluateStage2SevereTransition(
             state = cooledSticky.nextState,
             nowElapsedMs = 10_000L + SolThermalGovernor.MIN_HOLD_MS + 15_000L,
@@ -535,7 +541,6 @@ class SolStreamV170Tests {
         )
         assertFalse(duringGrace.nextState.autoCoolMode60Active)
 
-        // 7. Cooling to LIGHT resumes paused companion
         val resumed = SolThermalGovernor.evaluateStage2SevereTransition(
             state = duringGrace.nextState,
             nowElapsedMs = 200_000L,
@@ -629,14 +634,12 @@ class SolStreamV170Tests {
 
     @Test
     fun sceneAssetRgb565_pillGhostTouchFlags_andDiagnosticsV170Metrics_verifySafeguards() {
-        // 1. SolSceneAssetStore RGB_565 guard: even-width opaque -> RGB_565; odd-width or transparent -> ARGB_8888
         assertEquals(Bitmap.Config.RGB_565, SolSceneAssetStore.resolvePreferredDecodeConfig(SolSceneAssetStore.AssetSlot.BRB_SCENE, 1920))
         assertEquals(Bitmap.Config.RGB_565, SolSceneAssetStore.resolvePreferredDecodeConfig(SolSceneAssetStore.AssetSlot.SHORTS_POSTER, 1080))
         assertEquals(Bitmap.Config.ARGB_8888, SolSceneAssetStore.resolvePreferredDecodeConfig(SolSceneAssetStore.AssetSlot.BRB_SCENE, 1081))
         assertEquals(Bitmap.Config.ARGB_8888, SolSceneAssetStore.resolvePreferredDecodeConfig(SolSceneAssetStore.AssetSlot.OVERLAY_PNG, 1920))
         assertEquals(Bitmap.Config.ARGB_8888, SolSceneAssetStore.resolvePreferredDecodeConfig(SolSceneAssetStore.AssetSlot.PNGTUBER_IDLE, 512))
 
-        // 2. SolFloatingPillController Ghost Touch-Through & Android 12–18 <=0.75f obscuring opacity cap
         val normalFlags = SolFloatingPillController.resolvePillWindowFlags(ghostTouchThrough = false)
         val ghostFlags = SolFloatingPillController.resolvePillWindowFlags(ghostTouchThrough = true)
         assertEquals(0, normalFlags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
@@ -646,7 +649,6 @@ class SolStreamV170Tests {
         assertEquals(0.75f, SolFloatingPillController.clampCollapsedPillAlpha(0.97f), 1e-5f)
         assertEquals(0.38f, SolFloatingPillController.clampCollapsedPillAlpha(0.38f), 1e-5f)
 
-        // 3. DiagnosticsLogger REASON_MEMORY_LIMITER (17), <100 MB RSS LMKD hint & session avg FPS / Watts
         assertEquals(17, DiagnosticsLogger.EXIT_REASON_MEMORY_LIMITER)
         val exit17 = DiagnosticsLogger.formatApplicationExitSummary(17, 0, 70_000L, 80_000L, null, 0L)
         assertTrue(exit17.contains("REASON_MEMORY_LIMITER"))
@@ -696,7 +698,6 @@ class SolStreamV170Tests {
         assertTrue(hooks.contains("frida-agent"))
         assertTrue(hooks.contains("libzygisk"))
 
-        // Debug builds with debugger attached stay CLEAR (zero dev false alarms)
         val debugReport = SolSecurityShield.evaluateIntegritySnapshot(
             SolSecurityShield.IntegritySnapshot(
                 isDebuggableBuild = true,
@@ -711,7 +712,6 @@ class SolStreamV170Tests {
         assertEquals(SolSecurityShield.ThreatSeverity.CLEAR, debugReport.severity)
         assertFalse(debugReport.shouldTriggerBroadcastSlate)
 
-        // Release build with ptrace or MITM proxy escalates to CRITICAL + triggers 2-stage broadcast slate
         val proxyReport = SolSecurityShield.evaluateIntegritySnapshot(
             SolSecurityShield.IntegritySnapshot(
                 isDebuggableBuild = false,
@@ -727,7 +727,6 @@ class SolStreamV170Tests {
         assertTrue(proxyReport.shouldTriggerBroadcastSlate)
         assertTrue(proxyReport.formatTacticalConsoleText().contains("SOLSHIELD™"))
 
-        // User CA cert + concurrent CODM voice chat stays ADVISORY without interrupting live gameplay
         val advisoryReport = SolSecurityShield.evaluateIntegritySnapshot(
             SolSecurityShield.IntegritySnapshot(
                 isDebuggableBuild = false,
@@ -749,18 +748,14 @@ class SolStreamV170Tests {
         var tNs = 1_000_000_000L
         bench.frameEngine.recordFrameTimestampNs(tNs)
 
-        // 98 smooth 60 FPS frames (~16.67 ms)
         repeat(98) {
             tNs += 16_666_667L
             bench.frameEngine.recordFrameTimestampNs(tNs)
         }
-        // <2 ms SurfaceFlinger duplicate burst -> ignored
         tNs += 500_000L
         bench.frameEngine.recordFrameTimestampNs(tNs)
-        // >250 ms static lobby pause -> excluded from FPS & 1% Low
         tNs += 600_000_000L
         bench.frameEngine.recordFrameTimestampNs(tNs)
-        // 2 heavy 40 ms stutter frames (25 FPS)
         repeat(2) {
             tNs += 40_000_000L
             bench.frameEngine.recordFrameTimestampNs(tNs)
@@ -783,13 +778,11 @@ class SolStreamV170Tests {
 
     @Test
     fun codecProbeWattsAndStorageGuard_andKeystoreVaultAv1HdrAndWipe_workAccurately() {
-        // 1. Real-time Watts auto-handles uA/mA and mV/uV, and returns -1f on USB-PD Bypass
         assertEquals(4.8f, CodecCapabilityProbe.computeRealTimePowerWatts(-1_200_000, 4000, isBypassCharging = false), 0.02f)
         assertEquals(4.8f, CodecCapabilityProbe.computeRealTimePowerWatts(-1200, 4000, isBypassCharging = false), 0.02f)
         assertEquals(4.8f, CodecCapabilityProbe.computeRealTimePowerWatts(1_200_000, 4_000_000, isBypassCharging = false), 0.02f)
         assertEquals(-1f, CodecCapabilityProbe.computeRealTimePowerWatts(50_000, 4000, isBypassCharging = true), 1e-5f)
 
-        // 2. SolStorageGuard™ (<15% or <2 GB free UFS warning)
         val gb = 1024L * 1024L * 1024L
         val lowStorage = CodecCapabilityProbe.evaluateStorageHealth(10L * gb, 128L * gb)
         assertTrue(lowStorage.isLowStorage)
@@ -817,7 +810,6 @@ class SolStreamV170Tests {
         assertTrue(bannerWithLowStorage.contains("(4.2W)"))
         assertTrue(bannerWithLowStorage.contains("Low Storage (10% free)"))
 
-        // 3. KeystoreVault AV1 + HDR10 -> HEVC auto-guard, control/BiDi sanitization & key byte zeroing
         val (ytFixed, ytChanged) = KeystoreVault.enforcePlatformLimits(
             StreamSettings(platformPreset = "YOUTUBE", codec = "AV1", hdr10Enabled = true)
         )
@@ -835,10 +827,9 @@ class SolStreamV170Tests {
     // === BATCH 4 & VIDEO SPLIT: VERSION SYNC, CLIPBOARD GUARD, TIER CUSTOMIZATION & HDR10 PRE-FRAME-1 ===
 
     @Test
-    fun batch4DashboardAndVersionSync_verifyClipboardGuardStorageTipTierLabelAndV170() {
-        assertEquals("v1.7.0", DiagnosticsLogger.ENGINE_VERSION)
+    fun batch4DashboardAndVersionSync_verifyClipboardGuardStorageTipTierLabelAndV171() {
+        assertEquals("v1.7.1", DiagnosticsLogger.ENGINE_VERSION)
 
-        // 1. Android Binder IPC clipboard safety guard (< 1 MB)
         val shortText = "Short session report"
         assertEquals(shortText, DashboardDialogs.truncateForClipboardSafely(shortText, maxChars = 2048))
         val oversized = "A".repeat(4000)
@@ -846,13 +837,11 @@ class SolStreamV170Tests {
         assertTrue(truncated.length <= 1500)
         assertTrue(truncated.contains("Truncated"))
 
-        // 2. Storage-aware Samsung RAM Plus / UFS >85% alert
         val lowTip = DashboardDialogs.formatStorageAwareSamsungTip(storageFreePercent = 10, storageFreeGb = 12.4f)
         assertTrue(lowTip.contains("Low-Storage Alert"))
         val okTip = DashboardDialogs.formatStorageAwareSamsungTip(storageFreePercent = 30, storageFreeGb = 38.0f)
         assertFalse(okTip.contains("Low-Storage Alert"))
 
-        // 3. Honest Active Tier "(Customized)" detection & AV1+HDR10 -> HEVC toggle routing
         val flagshipBase = KeystoreVault.applyPlatformAndVoiceAwareTierPreset(
             StreamSettings(),
             DeviceTier.FLAGSHIP,
@@ -874,23 +863,20 @@ class SolStreamV170Tests {
 
     @Test
     fun solVideoEncoderHelper_resolveVerifiedHdr10Output_preservesHlgWhenOutputFormatOmitsKeysPreFrame1() {
-        // Pre-frame-1 Exynos/Snapdragon encoders omit keys (-1) until INFO_OUTPUT_FORMAT_CHANGED -> trust Main10 HLG config
         assertTrue(SolVideoEncoderHelper.resolveVerifiedHdr10Output(tryHdrThisAttempt = true, reportedTransfer = -1, reportedProfile = -1))
         assertTrue(SolVideoEncoderHelper.resolveVerifiedHdr10Output(true, MediaFormat.COLOR_TRANSFER_HLG, -1))
         assertTrue(SolVideoEncoderHelper.resolveVerifiedHdr10Output(true, -1, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10))
-        // Explicit SDR / 8-bit fallback must cleanly disable HDR10 EGL
         assertFalse(SolVideoEncoderHelper.resolveVerifiedHdr10Output(true, MediaFormat.COLOR_TRANSFER_SDR_VIDEO, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain))
         assertFalse(SolVideoEncoderHelper.resolveVerifiedHdr10Output(false, MediaFormat.COLOR_TRANSFER_HLG, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10))
     }
 
-    // === POST-MARATHON LOG PATCH: 60s POST-RELEASE COOLDOWN, 5 MBPS FLOOR & LIVE 16 KHZ HAL HOT-SWITCH ===
+    // === POST-MARATHON PATCH: 60s POST-RELEASE COOLDOWN, 5 MBPS FLOOR & LIVE 16 KHZ HAL HOT-SWITCH ===
 
     @Test
     fun solTempGuard20_enforces60sPostReleaseCooldownAnd5MbpsFloor() {
         assertEquals(5_000_000, SolThermalGovernor.MIN_TEMP_GUARD_BITRATE_BPS)
         assertEquals(60_000L, SolThermalGovernor.POST_RELEASE_COOLDOWN_MS)
 
-        // 1. Mobile-data bitrates below 5.0 Mbps never trigger Stage 1 -15% cushioning
         val below5M = SolThermalGovernor.evaluateSolTempGuardTransition(
             state = SolThermalGovernor.TempGuardState(entryStreak = 2),
             nowElapsedMs = 20_000L,
@@ -905,7 +891,6 @@ class SolStreamV170Tests {
         )
         assertFalse("Bitrates below 5.0 Mbps must skip SolTempGuard cushioning", below5M.active)
 
-        // 2. Bitrates >= 5.0 Mbps engage normally
         val engagedAt5M = SolThermalGovernor.evaluateSolTempGuardTransition(
             state = SolThermalGovernor.TempGuardState(entryStreak = 2),
             nowElapsedMs = 20_000L,
@@ -920,7 +905,6 @@ class SolStreamV170Tests {
         )
         assertTrue("Bitrates >= 5.0 Mbps must engage SolTempGuard normally", engagedAt5M.active)
 
-        // 3. Dropping bitrate manually below 5.0 Mbps while cushioned releases immediately and starts cooldown
         val releasedByLowBitrate = SolThermalGovernor.evaluateSolTempGuardTransition(
             state = engagedAt5M,
             nowElapsedMs = 30_000L,
@@ -936,7 +920,6 @@ class SolStreamV170Tests {
         assertFalse(releasedByLowBitrate.active)
         assertEquals(30_000L, releasedByLowBitrate.lastReleasedElapsedMs)
 
-        // 4. After 90s hold release, 60s post-release cooldown blocks 6-8s flat-temp ping-pong
         val releasedAfterHold = SolThermalGovernor.evaluateSolTempGuardTransition(
             state = SolThermalGovernor.TempGuardState(active = true, enteredElapsedMs = 10_000L),
             nowElapsedMs = 100_000L,
@@ -952,7 +935,6 @@ class SolStreamV170Tests {
         assertFalse(releasedAfterHold.active)
         assertEquals(100_000L, releasedAfterHold.lastReleasedElapsedMs)
 
-        // Multiple hot ticks inside 60s cooldown must stay blocked AND preserve lastReleasedElapsedMs
         var blocked = releasedAfterHold
         for (tickMs in listOf(106_000L, 108_000L, 110_000L, 158_000L)) {
             blocked = SolThermalGovernor.evaluateSolTempGuardTransition(
@@ -972,7 +954,6 @@ class SolStreamV170Tests {
             assertEquals(100_000L, blocked.lastReleasedElapsedMs)
         }
 
-        // Once 60s cooldown elapses (t >= 160_000L), 3 consecutive hot ticks re-engage cleanly
         val s1 = SolThermalGovernor.evaluateSolTempGuardTransition(
             blocked, 160_000L, PowerManager.THERMAL_STATUS_MODERATE, 0.92f, 14, false, true, 14_000_000, 11_900_000, 0
         )
@@ -990,19 +971,16 @@ class SolStreamV170Tests {
 
     @Test
     fun solDualAudioEngine_liveHalRateAndStartupPtsSeeding_hotSwitch16kHzAirRestorer() {
-        // 1. Live HAL sample-rate resolver clamps to capture rate and falls back safely on 0
         assertEquals(16000, SolDualAudioEngine.resolveEffectiveHalSampleRateHz(reportedHalRateHz = 16000, captureSampleRateHz = 48000))
         assertEquals(48000, SolDualAudioEngine.resolveEffectiveHalSampleRateHz(reportedHalRateHz = 48000, captureSampleRateHz = 48000))
         assertEquals(16000, SolDualAudioEngine.resolveEffectiveHalSampleRateHz(reportedHalRateHz = 48000, captureSampleRateHz = 16000))
         assertEquals(48000, SolDualAudioEngine.resolveEffectiveHalSampleRateHz(reportedHalRateHz = 0, captureSampleRateHz = 48000))
 
-        // 2. Frame #0 PTS seeding aligns audio origin with post-video startup wall time (zero 300ms hop)
         assertEquals(0L, SolDualAudioEngine.computeInitialAudioFrameIndex(0L))
         assertEquals(0L, SolDualAudioEngine.computeInitialAudioFrameIndex(-5_000L))
         assertEquals(30L, SolDualAudioEngine.computeInitialAudioFrameIndex(300_000L))
         assertEquals(31L, SolDualAudioEngine.computeInitialAudioFrameIndex(315_000L))
 
-        // 3. MicDspProcessor hot-switches Auto 16 kHz Air Restorer LIVE on 48k -> 16k -> 48k without re-applying settings
         val dsp = MicDspProcessor(48000).apply {
             activeHalSampleRateHz = 48000
             applyHardwareAcousticMode(HardwareAcousticMode.PHONE_STUDIO)
@@ -1031,14 +1009,266 @@ class SolStreamV170Tests {
         feedThreeVoicedFrames(0)
         assertFalse("Air restorer must stay OFF at 48 kHz HAL", dsp.airRestorerActive)
 
-        // Simulate mid-match CODM voice-chat HAL down-clock via AudioRecordingCallback
         dsp.activeHalSampleRateHz = 16000
         feedThreeVoicedFrames(3)
         assertTrue("Air restorer must hot-switch ON live when HAL drops to 16 kHz", dsp.airRestorerActive)
 
-        // Simulate post-match HAL restore back to 48 kHz
         dsp.activeHalSampleRateHz = 48000
         feedThreeVoicedFrames(6)
         assertFalse("Air restorer must hot-switch OFF live when HAL returns to 48 kHz", dsp.airRestorerActive)
+    }
+
+    // === v1.7.1: SOLCLARITY™ 3.0 (16x16x16 10-BIT 3D LUT), 43.8°C BACKSTOP, VAULT LOAD FIX & EXPORT ===
+
+    @Test
+    fun solClarity30_colorLutBaker_16x16x16Rgb10A2And256x16Strip_preserveEndpointsAndSkin() {
+        assertEquals(16, SolColorLutBaker.LUT_SIZE)
+        assertEquals(4096, SolColorLutBaker.LUT_VOXEL_COUNT)
+        assertEquals(256, SolColorLutBaker.LUT_2D_STRIP_WIDTH)
+        assertEquals(16, SolColorLutBaker.LUT_2D_STRIP_HEIGHT)
+
+        // Exact GL_UNSIGNED_INT_2_10_10_10_REV bit packing
+        assertEquals(3 shl 30, SolColorLutBaker.packRgb10A2(0.0, 0.0, 0.0))
+        assertEquals((3 shl 30) or (1023 shl 20) or (1023 shl 10) or 1023, SolColorLutBaker.packRgb10A2(1.0, 1.0, 1.0))
+
+        // Identity LUT detection
+        assertTrue(SolColorLutBaker.isIdentityColorConfig("OFF", false, "NEUTRAL", false))
+        assertFalse(SolColorLutBaker.isIdentityColorConfig("ANIME_KANTI", false, "NEUTRAL", false))
+        assertFalse(SolColorLutBaker.isIdentityColorConfig("OFF", true, "NEUTRAL", false))
+        assertFalse(SolColorLutBaker.isIdentityColorConfig("OFF", false, "GOLDEN", false))
+        assertFalse(SolColorLutBaker.isIdentityColorConfig("OFF", false, "NEUTRAL", true))
+
+        // Bake ES 3.0 10-bit 3D LUT & ES 2.0 256x16 RGBA8 strip and verify exact endpoints
+        val es30Buf = SolColorLutBaker.createEs30LutIntBuffer()
+        SolColorLutBaker.bakeEs30Lut10BitInto(es30Buf, "OFF", false, "NEUTRAL", false, isHdr10 = false)
+        assertEquals(4096, es30Buf.remaining())
+        assertEquals(3 shl 30, es30Buf.get(0))
+        assertEquals((3 shl 30) or (1023 shl 20) or (1023 shl 10) or 1023, es30Buf.get(4095))
+
+        val es20Buf = SolColorLutBaker.createEs20LutByteBuffer()
+        SolColorLutBaker.bakeEs20StripRgba8Into(es20Buf, "OFF", false, "NEUTRAL", false, isHdr10 = false)
+        assertEquals(16384, es20Buf.remaining())
+        assertEquals(0, es20Buf.get(0).toInt() and 0xFF)
+        assertEquals(0xFF, es20Buf.get(3).toInt() and 0xFF)
+        assertEquals(0xFF, es20Buf.get(16380).toInt() and 0xFF)
+        assertEquals(0xFF, es20Buf.get(16383).toInt() and 0xFF)
+
+        // All 6 Cinema Grades preserve exact black (0,0,0) and exact white (1,1,1)
+        for (grade in KeystoreVault.CINEMA_GRADE_ORDER) {
+            val blk = SolColorLutBaker.evaluateColorFloat(0f, 0f, 0f, grade, true, "NEUTRAL", true, false)
+            val wht = SolColorLutBaker.evaluateColorFloat(1f, 1f, 1f, grade, true, "NEUTRAL", true, false)
+            assertEquals("Black R in $grade", 0.0f, blk[0], 1e-4f)
+            assertEquals("Black G in $grade", 0.0f, blk[1], 1e-4f)
+            assertEquals("Black B in $grade", 0.0f, blk[2], 1e-4f)
+            assertEquals("White R in $grade", 1.0f, wht[0], 1e-4f)
+            assertEquals("White G in $grade", 1.0f, wht[1], 1e-4f)
+            assertEquals("White B in $grade", 1.0f, wht[2], 1e-4f)
+        }
+
+        // Warm Skin-Only Guard separation + RRR Blockbuster skin protection even with SolVivid™ 3.0 stacked
+        assertTrue(SolColorLutBaker.computeSkinMaskDouble(0.76, 0.56, 0.44) > 0.75)
+        assertTrue(SolColorLutBaker.computeSkinMaskDouble(0.85, 0.18, 0.15) < 0.05)
+        assertTrue(SolColorLutBaker.computeSkinMaskDouble(0.90, 0.82, 0.15) < 0.05)
+
+        val rrrSkin = SolColorLutBaker.evaluateColorFloat(0.76f, 0.56f, 0.44f, "BLOCKBUSTER", true, "NEUTRAL", false, false)
+        assertTrue("RRR + Vivid skin must stay natural warm (R>G>B)", rrrSkin[0] > rrrSkin[1] && rrrSkin[1] > rrrSkin[2])
+
+        // Anime Kanti deepens indigo-blue Chhaya shadows; Apsara Glow cleans skin midtones
+        val animeShadow = SolColorLutBaker.evaluateColorFloat(0.20f, 0.20f, 0.20f, "ANIME_KANTI", false, "NEUTRAL", false, false)
+        assertTrue("Anime Kanti must add cool indigo shadow depth (B > R)", animeShadow[2] > animeShadow[0] + 0.02f)
+
+        val apsaraSkin = SolColorLutBaker.evaluateColorFloat(0.65f, 0.50f, 0.38f, "APSARA_GLOW", false, "NEUTRAL", false, false)
+        assertTrue("Apsara Glow must keep warm clean skin midtones (R > G > B)", apsaraSkin[0] > apsaraSkin[1] && apsaraSkin[1] > apsaraSkin[2])
+    }
+
+    @Test
+    fun solClarity30_6GradesWiring_syncsVaultPillAndDashboardLabels() {
+        assertEquals(6, KeystoreVault.CINEMA_GRADE_ORDER.size)
+        assertEquals(4.0f, GlShaderBank.resolveCinemaGradeUniform("ANIME_KANTI"), 1e-5f)
+        assertEquals(5.0f, GlShaderBank.resolveCinemaGradeUniform("APSARA_GLOW"), 1e-5f)
+        assertEquals("Grade:ANIME", SolFloatingPillController.formatCompactCinemaGradeTag("ANIME_KANTI"))
+        assertEquals("Grade:GLOW", SolFloatingPillController.formatCompactCinemaGradeTag("APSARA_GLOW"))
+        assertEquals("Cinema: Anime Kanti", MainActivity.formatCinemaGradeButtonLabel("ANIME_KANTI"))
+        assertEquals("Cinema: Apsara Glow", MainActivity.formatCinemaGradeButtonLabel("APSARA_GLOW"))
+    }
+
+    @Test
+    fun solThermalGovernor_438CPhysicalBackstopAndHighHeadroomQpHold_preventThermalCreep() {
+        val thresholds = SolThermalGovernor.DeviceHeadroomThresholds()
+        // 1. Battery at 43.9°C + 0.94 headroom while OEM HAL lags at MODERATE: waits 30s dwell before engaging
+        val tick0 = SolThermalGovernor.evaluateStage2SevereTransition(
+            state = SolThermalGovernor.Stage2ThermalState(),
+            nowElapsedMs = 100_000L,
+            thermalStatus = PowerManager.THERMAL_STATUS_MODERATE,
+            tempC = 43.9f,
+            headroomRatio = 0.94f,
+            thresholds = thresholds,
+            activeNegotiatedFps = 60,
+            maxConfiguredBitrateBps = 14_000_000,
+            minAbrFloorBps = 4_900_000,
+            native30FloorBps = 8_000_000,
+            manualCoolModeEnabled = false,
+            hasCompanionTarget = false,
+            companionPausedByThermal = false,
+            canAutoDisableGpuSharpen = false
+        )
+        assertFalse("Must not fire before 30s dwell", tick0.nextState.autoCoolMode60Active)
+        assertEquals(100_000L, tick0.nextState.physicalHotSinceElapsedMs)
+
+        val tick20 = SolThermalGovernor.evaluateStage2SevereTransition(
+            state = tick0.nextState,
+            nowElapsedMs = 120_000L,
+            thermalStatus = PowerManager.THERMAL_STATUS_MODERATE,
+            tempC = 44.0f,
+            headroomRatio = 0.95f,
+            thresholds = thresholds,
+            activeNegotiatedFps = 60,
+            maxConfiguredBitrateBps = 14_000_000,
+            minAbrFloorBps = 4_900_000,
+            native30FloorBps = 8_000_000,
+            manualCoolModeEnabled = false,
+            hasCompanionTarget = false,
+            companionPausedByThermal = false,
+            canAutoDisableGpuSharpen = false
+        )
+        assertFalse("Must still dwell at 20s", tick20.nextState.autoCoolMode60Active)
+
+        val tick30 = SolThermalGovernor.evaluateStage2SevereTransition(
+            state = tick20.nextState,
+            nowElapsedMs = 130_000L,
+            thermalStatus = PowerManager.THERMAL_STATUS_MODERATE,
+            tempC = 44.0f,
+            headroomRatio = 0.95f,
+            thresholds = thresholds,
+            activeNegotiatedFps = 60,
+            maxConfiguredBitrateBps = 14_000_000,
+            minAbrFloorBps = 4_900_000,
+            native30FloorBps = 8_000_000,
+            manualCoolModeEnabled = false,
+            hasCompanionTarget = false,
+            companionPausedByThermal = false,
+            canAutoDisableGpuSharpen = false
+        )
+        assertTrue("43.8°C physical backstop must engage Cool Mode at 30s", tick30.nextState.autoCoolMode60Active)
+        assertTrue(tick30.nextState.engagedByPhysicalBackstop)
+        assertEquals(true, tick30.syncPipelineCoolThrottle30)
+
+        // 2. High-headroom (>=93%) holds SolTempGuard cushion during brief QP >= 22 gunfights
+        val heldUnder95 = SolThermalGovernor.evaluateSolTempGuardTransition(
+            state = SolThermalGovernor.TempGuardState(active = true, enteredElapsedMs = 10_000L, highQpStreak = 2),
+            nowElapsedMs = 110_000L,
+            thermalStatus = PowerManager.THERMAL_STATUS_MODERATE,
+            headroomRatio = 0.95f,
+            avgQp = 24,
+            severeCoolModeActive = false,
+            isLiveScene = true,
+            activeBitrateBps = 11_900_000,
+            cushionedCeilingBps = 11_900_000,
+            sendQueueFrames = 0
+        )
+        assertTrue("High headroom (>=93%) must hold SolTempGuard cushion on QP >= 22", heldUnder95.active)
+
+        val releasedUnder90 = SolThermalGovernor.evaluateSolTempGuardTransition(
+            state = SolThermalGovernor.TempGuardState(active = true, enteredElapsedMs = 10_000L, highQpStreak = 2),
+            nowElapsedMs = 110_000L,
+            thermalStatus = PowerManager.THERMAL_STATUS_MODERATE,
+            headroomRatio = 0.90f,
+            avgQp = 24,
+            severeCoolModeActive = false,
+            isLiveScene = true,
+            activeBitrateBps = 11_900_000,
+            cushionedCeilingBps = 11_900_000,
+            sendQueueFrames = 0
+        )
+        assertFalse("Moderate headroom (<93%) must still allow sustained QP >= 22 release", releasedUnder90.active)
+    }
+
+    @Test
+    fun solStreamService_400msCoolModeDebounce_andAudioEngine5MinHalLogThrottle() {
+        assertTrue(SolStreamService.shouldAcceptManualCoolModeToggle(nowElapsedMs = 1_000L, lastToggleElapsedMs = 0L))
+        assertFalse(SolStreamService.shouldAcceptManualCoolModeToggle(nowElapsedMs = 1_250L, lastToggleElapsedMs = 1_000L))
+        assertTrue(SolStreamService.shouldAcceptManualCoolModeToggle(nowElapsedMs = 1_400L, lastToggleElapsedMs = 1_000L))
+
+        assertTrue(SolDualAudioEngine.shouldLogMicHalShift(nowMonoMs = 10_000L, lastLogMonoMs = 0L))
+        assertFalse(SolDualAudioEngine.shouldLogMicHalShift(nowMonoMs = 200_000L, lastLogMonoMs = 10_000L))
+        assertTrue(SolDualAudioEngine.shouldLogMicHalShift(nowMonoMs = 310_000L, lastLogMonoMs = 10_000L))
+    }
+
+    @Test
+    fun mainActivity_keyVaultStartupLoadAndSaveGuards_preventBlankOverwrite() {
+        // Unlocked startup with initially-enabled blank EditTexts MUST load saved Keystore secrets
+        assertTrue(
+            MainActivity.shouldLoadVaultFieldsFromKeystore(
+                isVaultLocked = false,
+                fieldsAlreadyPopulated = false,
+                primaryFieldEnabled = true
+            )
+        )
+        // Once populated & enabled, do not clobber in-progress edits on resume
+        assertFalse(
+            MainActivity.shouldLoadVaultFieldsFromKeystore(
+                isVaultLocked = false,
+                fieldsAlreadyPopulated = true,
+                primaryFieldEnabled = true
+            )
+        )
+        // Locked vault never populates or persists plaintext fields
+        assertFalse(MainActivity.shouldLoadVaultFieldsFromKeystore(true, false, false))
+        assertFalse(MainActivity.shouldPersistVaultKeyFields(isVaultLocked = true, fieldsAlreadyPopulated = true))
+        // Unpopulated fields never overwrite saved Keystore secrets
+        assertFalse(MainActivity.shouldPersistVaultKeyFields(isVaultLocked = false, fieldsAlreadyPopulated = false))
+        assertTrue(MainActivity.shouldPersistVaultKeyFields(isVaultLocked = false, fieldsAlreadyPopulated = true))
+    }
+
+    @Test
+    fun diagnosticsAndDialogs_honestBypassWattsAndDownloadsTxtExportName() {
+        // Bypass PD dominating session (>=50% ticks) suppresses misleading trickle-charge Watts
+        assertEquals(
+            -1f,
+            DiagnosticsLogger.resolveEffectiveReportPowerWatts(
+                avgPowerWatts = 1.45f,
+                bypassTicks = 80L,
+                totalTicks = 100L,
+                powerWattsSampleCount = 5L,
+                lastPowerLabel = "Bypass Charging (USB-PD)"
+            ),
+            1e-5f
+        )
+        // Sparse (<3) transition samples ending in Bypass also suppress misleading Watts
+        assertEquals(
+            -1f,
+            DiagnosticsLogger.resolveEffectiveReportPowerWatts(
+                avgPowerWatts = 1.96f,
+                bypassTicks = 1L,
+                totalTicks = 4L,
+                powerWattsSampleCount = 2L,
+                lastPowerLabel = "Bypass Charging (USB-PD)"
+            ),
+            1e-5f
+        )
+        // Pure battery session keeps true average Watts intact
+        assertEquals(
+            4.25f,
+            DiagnosticsLogger.resolveEffectiveReportPowerWatts(
+                avgPowerWatts = 4.25f,
+                bypassTicks = 0L,
+                totalTicks = 50L,
+                powerWattsSampleCount = 50L,
+                lastPowerLabel = "Battery"
+            ),
+            1e-4f
+        )
+
+        val utc = TimeZone.getTimeZone("UTC")
+        val cal = Calendar.getInstance(utc).apply {
+            clear()
+            set(2026, Calendar.DECEMBER, 31, 14, 5, 9)
+        }
+        val fileName = DashboardDialogs.buildExportReportFileName(
+            prefix = "SolStream All 20 Sessions!",
+            nowMs = cal.timeInMillis,
+            timeZone = utc
+        )
+        assertEquals("SolStream_All_20_Sessions_20261231_140509.txt", fileName)
     }
 }
