@@ -255,7 +255,7 @@ class SolStreamV170Tests {
         repeat(8) { frameIdx ->
             val input = FloatArray(480) { i ->
                 val t = (frameIdx * 480 + i).toDouble() / 48000.0
-                (0.10 * sin(2.0 * PI * 220.0 * t) + 0.05 * sin(2.0 * PI * 480.0 * t)).toFloat()
+                (0.10 * sin(2.0 * PI * 220.0 * t) + 0.05 * sin(2.0 * PI * 4800.0 * t)).toFloat()
             }
             val a = input.clone()
             val b = input.clone()
