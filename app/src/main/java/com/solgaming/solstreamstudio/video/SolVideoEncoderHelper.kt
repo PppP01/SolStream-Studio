@@ -29,7 +29,8 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Hardware MediaCodec Configuration, SolEye™ ROI, Annex-B CSD Parsing & SolPhaseLock™ 2.0 Math:
+ * Hardware MediaCodec Configuration, Event-Driven SolEye™ ROI (-2/+2 QP), Annex-B CSD Parsing
+ * & SolPhaseLock™ 2.0 Math:
  * Offloads all hardware encoder negotiation, ROI rect generation, Rational PTS pacing,
  * and SPS/PPS/VPS extraction cleanly out of SolVideoPipeline.kt.
  */
@@ -48,10 +49,6 @@ internal object SolVideoEncoderHelper {
         val actualIsHdr10: Boolean
     )
 
-    /**
-     * When strictCodecOnly is true (Single-Encode Twitch/Kick Simulcast or Twitch/Kick Primary Preset),
-     * strictly returns ONLY H.264 hardware encoders and never falls back to HEVC/AV1.
-     */
     fun resolveCandidateHardwareEncoders(
         scan: DeviceScanSummary,
         requestedCodec: String,
@@ -76,13 +73,6 @@ internal object SolVideoEncoderHelper {
         return realVerified + surfaceVerified + metadataAdvertised
     }
 
-    /**
-     * Evaluates whether a configured 10-bit HEVC HLG10 encoder truly retained HDR10 output:
-     * Many Exynos/Snapdragon C2 encoders throw or omit KEY_COLOR_TRANSFER/KEY_PROFILE from
-     * MediaCodec.outputFormat until INFO_OUTPUT_FORMAT_CHANGED after frame #1 — so when keys are
-     * absent (-1), we trust the successful HEVCProfileMain10 + COLOR_TRANSFER_HLG configure()/start()
-     * and only reject HDR10 if outputFormat explicitly reports SDR/8-bit fallback.
-     */
     fun resolveVerifiedHdr10Output(
         tryHdrThisAttempt: Boolean,
         reportedTransfer: Int,
@@ -146,7 +136,6 @@ internal object SolVideoEncoderHelper {
                     match?.let { it.profile to it.level }
                 }
                 "AV1" -> {
-                    // YouTube Live only supports 8-bit SDR AV1 (HDR10 is strictly HEVC Main10)
                     val targetProfile = MediaCodecInfo.CodecProfileLevel.AV1ProfileMain8
                     val match = levels.filter { it.profile == targetProfile }.maxByOrNull { it.level }
                     match?.let { it.profile to it.level }
@@ -195,7 +184,6 @@ internal object SolVideoEncoderHelper {
                     setInteger(MediaFormat.KEY_FRAME_RATE, fps)
                     setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, keyframeSec)
                     setInteger(MediaFormat.KEY_BITRATE_MODE, requestedMode)
-                    // Enforced across ALL 3 attempts (RootEncoder 2.8.2 RTMP packetizer writes CTS=0)
                     setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
 
                     if (attempt <= 2) {
@@ -343,8 +331,9 @@ internal object SolVideoEncoderHelper {
     }
 
     /**
-     * SolEye™ Psychovisual Hardware ROI Driver:
+     * Event-Driven SolEye™ Psychovisual Hardware ROI Driver:
      * Uses API 35+ MediaFormat.QpOffsetRect / PARAMETER_KEY_QP_OFFSET_RECTS with API 30-34 fallback.
+     * Supports neutral 0-QP reset rects when ROI is disabled or entering BRB.
      */
     fun pushSolEyeRoiRegions(
         codec: MediaCodec,
@@ -376,6 +365,28 @@ internal object SolVideoEncoderHelper {
             codec.setParameters(b)
         } catch (_: Exception) {
         }
+    }
+
+    fun buildNeutralResetRoiRegion(width: Int, height: Int): List<SolVideoPipeline.RoiRegion> {
+        val safeW = max(64, width)
+        val safeH = max(64, height)
+        return listOf(SolVideoPipeline.RoiRegion(0, 0, safeW, safeH, 0))
+    }
+
+    fun buildRoiLayoutSignature(
+        width: Int,
+        height: Int,
+        mode: String,
+        isVerticalShorts: Boolean,
+        shortsSharpScaleY: Float,
+        shortsTranslateY: Float,
+        hasActiveLoupes: Boolean,
+        isLiveScene: Boolean
+    ): String {
+        val effMode = if (isLiveScene) mode.trim().uppercase(Locale.US) else "OFF"
+        val sy = (shortsSharpScaleY * 100f).roundToInt()
+        val ty = (shortsTranslateY * 100f).roundToInt()
+        return "$width:$height:$effMode:$isVerticalShorts:$sy:$ty:$hasActiveLoupes"
     }
 
     // === ANNEX-B CSD & FORMAT TELEMETRY HELPERS ===
@@ -547,7 +558,7 @@ internal object SolVideoEncoderHelper {
         return ByteBuffer.wrap(arr)
     }
 
-    // === PURE SOLPHASELOCK™ 2.0, SOLEYE™ ROI & RESOLUTION LADDER MATH ===
+    // === PURE SOLPHASELOCK™ 2.0, SOLEYE™ ROI (-2/+2 QP) & RESOLUTION LADDER MATH ===
 
     fun computeRationalPtsNs(
         state: SolVideoPipeline.RationalPtsState,
@@ -620,17 +631,17 @@ internal object SolVideoEncoderHelper {
             val gameBotPx = ((1.0f - botNdc) * 0.5f * safeH).roundToInt().coerceIn(gameTopPx + 32, safeH)
 
             if (m == "CENTER") {
-                addSafe((safeW * 0.12f).roundToInt(), gameTopPx, (safeW * 0.88f).roundToInt(), gameBotPx, -4)
+                addSafe((safeW * 0.12f).roundToInt(), gameTopPx, (safeW * 0.88f).roundToInt(), gameBotPx, -2)
             } else {
-                addSafe(0, gameTopPx, safeW, gameBotPx, -4)
+                addSafe(0, gameTopPx, safeW, gameBotPx, -2)
                 if (hasActiveLoupes && gameTopPx >= 80) {
                     val loupeTopPx = (safeH * 0.15f).roundToInt().coerceAtMost(gameTopPx - 32).coerceAtLeast(0)
-                    addSafe(0, loupeTopPx, safeW, gameTopPx, -3)
-                    if (loupeTopPx >= 32) addSafe(0, 0, safeW, loupeTopPx, +3)
+                    addSafe(0, loupeTopPx, safeW, gameTopPx, -2)
+                    if (loupeTopPx >= 32) addSafe(0, 0, safeW, loupeTopPx, +2)
                 } else if (gameTopPx >= 32) {
-                    addSafe(0, 0, safeW, gameTopPx, +3)
+                    addSafe(0, 0, safeW, gameTopPx, +2)
                 }
-                if (safeH - gameBotPx >= 32) addSafe(0, gameBotPx, safeW, safeH, +3)
+                if (safeH - gameBotPx >= 32) addSafe(0, gameBotPx, safeW, safeH, +2)
             }
             return out
         }
@@ -641,14 +652,14 @@ internal object SolVideoEncoderHelper {
         val cRight = (safeW * 0.82f).roundToInt()
 
         when (m) {
-            "CENTER" -> addSafe(cLeft, cTop, cRight, cBot, -3)
+            "CENTER" -> addSafe(cLeft, cTop, cRight, cBot, -2)
             "HUD" -> {
-                addSafe((safeW * 0.72f).roundToInt(), 0, safeW, (safeH * 0.34f).roundToInt(), -2)
-                addSafe(0, (safeH * 0.74f).roundToInt(), safeW, safeH, -2)
+                addSafe((safeW * 0.72f).roundToInt(), 0, safeW, (safeH * 0.34f).roundToInt(), -1)
+                addSafe(0, (safeH * 0.74f).roundToInt(), safeW, safeH, -1)
             }
             else -> {
-                addSafe(cLeft, cTop, cRight, cBot, -3)
-                addSafe((safeW * 0.74f).roundToInt(), 0, safeW, (safeH * 0.32f).roundToInt(), -2)
+                addSafe(cLeft, cTop, cRight, cBot, -2)
+                addSafe((safeW * 0.74f).roundToInt(), 0, safeW, (safeH * 0.32f).roundToInt(), -1)
             }
         }
         return out
