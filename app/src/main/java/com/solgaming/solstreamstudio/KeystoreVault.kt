@@ -17,6 +17,7 @@ import android.security.keystore.KeyInfo
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import com.solgaming.solstreamstudio.video.SolColorLutBaker
 import org.json.JSONObject
 import java.net.URI
 import java.nio.charset.StandardCharsets
@@ -55,14 +56,14 @@ data class StreamSettings(
     val framingMode: String = "FIT",              // "FIT", "STRETCH", "SMART", "FILL"
     val smartZoomPercent: Int = 108,              // 100..250% (10-step landscape & 9:16 center zoom)
 
-    // === OpenGL ES 3.0/2.0 SolClarity™ Ultra 2.2 Visual Engine, Stackable Filters & Scenes ===
+    // === OpenGL ES 3.0/2.0 SolClarity™ 3.0 (16x16x16 10-Bit 3D LUT) Visual Engine & Scenes ===
     val glEngineMode: String = "AUTO",            // "AUTO", "ES30", "ES20"
     val upscalerMode: String = "BICUBIC",         // "BILINEAR", "BICUBIC" (Auto Crisp-RGSS), "LANCZOS" (Auto Crisp-RGSS)
     val hdr10Enabled: Boolean = false,            // True 10-Bit BT.2020 HLG10 HDR (YouTube HEVC Main10 only)
     val cinematicFilmic: Boolean = false,         // Backwards-compatible mirror of (cinemaGradeMode != "OFF")
-    val cinemaGradeMode: String = "OFF",          // "OFF", "SOL_CINEMA", "BLOCKBUSTER", "ESPORTS"
-    val amoledVivid: Boolean = false,             // Clamped Perceptual OKLab AMOLED Vivid 3.0
-    val shadowBoost: Boolean = false,             // Stackable Adaptive Dark-Corner Enemy Clarifier
+    val cinemaGradeMode: String = "OFF",          // "OFF", "SOL_CINEMA", "BLOCKBUSTER", "ANIME_KANTI", "APSARA_GLOW", "ESPORTS"
+    val amoledVivid: Boolean = false,             // CPU-Baked 64-Bit OKLab / H-K SolVivid™ 3.0
+    val shadowBoost: Boolean = false,             // Stackable Adaptive Dark-Corner Enemy Clarifier (baked in LUT)
     val colorTempFilter: String = "NEUTRAL",      // 5-Step Kelvin: "ICY", "COOL", "NEUTRAL", "GOLDEN", "WARM"
     val gpuSharpen: Boolean = false,              // Stackable SolPulse™ Phase-Locked Luma-CAS (Y-only, halo-free)
     val roiMode: String = "AUTO",                 // "OFF", "AUTO", "CENTER", "HUD"
@@ -130,7 +131,7 @@ data class StreamSettings(
     val shortsHeaderLayout: Boolean = false,      // Docks SolHUD / QR / PNGTuber cleanly above gameplay in 9:16 mode
     val shortsCaptureCooler: Boolean = true,      // Toggleable 3-tier <=1080p 9:16 capture cooler (1600 / 1760 / 1920)
 
-    // === SolShield™ Security & Optional Biometric Vault Lock (v1.7.0 Schema 9) ===
+    // === SolShield™ Security & Optional Biometric Vault Lock ===
     val solShieldEnabled: Boolean = true,         // Self-only integrity, MITM proxy & rogue mic monitor
     val vaultBiometricLockEnabled: Boolean = false // Opt-in Fingerprint / Device-PIN lock for viewing/editing keys
 )
@@ -154,7 +155,7 @@ object KeystoreVault {
     val SHORTS_ANCHOR_ORDER = listOf("CENTER", "ABOVE_CHAT")
     val SHORTS_MINIMAP_LOUPE_ORDER = listOf("OFF", "TOP_RIGHT", "TOP_LEFT")
     val SHORTS_SCORE_LOUPE_ORDER = listOf("OFF", "TOP_LEFT_FEED", "TOP_LEFT", "TOP_CENTER")
-    val CINEMA_GRADE_ORDER = listOf("OFF", "SOL_CINEMA", "BLOCKBUSTER", "ESPORTS")
+    val CINEMA_GRADE_ORDER = listOf("OFF", "SOL_CINEMA", "BLOCKBUSTER", "ANIME_KANTI", "APSARA_GLOW", "ESPORTS")
     val COLOR_TEMP_ORDER = listOf("ICY", "COOL", "NEUTRAL", "GOLDEN", "WARM")
 
     private const val ANDROID_KEYSTORE = "AndroidKeyStore"
@@ -203,35 +204,26 @@ object KeystoreVault {
         return if (norm in SHORTS_SCORE_LOUPE_ORDER) norm else "OFF"
     }
 
-    fun sanitizeCinemaGradeMode(raw: String?): String {
-        val norm = raw?.trim()?.uppercase(Locale.US) ?: "OFF"
-        return when (norm) {
-            "SOL_CINEMA", "AGX", "FILMIC", "ACES" -> "SOL_CINEMA"
-            "BLOCKBUSTER" -> "BLOCKBUSTER"
-            "ESPORTS" -> "ESPORTS"
-            else -> "OFF"
-        }
-    }
+    fun sanitizeCinemaGradeMode(raw: String?): String =
+        SolColorLutBaker.normalizeGradeMode(raw ?: "OFF")
 
-    fun sanitizeColorTempFilter(raw: String?): String {
-        val norm = raw?.trim()?.uppercase(Locale.US) ?: "NEUTRAL"
-        return if (norm in COLOR_TEMP_ORDER) norm else "NEUTRAL"
-    }
+    fun sanitizeColorTempFilter(raw: String?): String =
+        SolColorLutBaker.normalizeKelvinMode(raw ?: "NEUTRAL")
 
     fun resolveFilterClashTip(
         cinemaGradeMode: String,
         colorTempFilter: String,
         amoledVivid: Boolean
     ): String? {
-        if (!sanitizeCinemaGradeMode(cinemaGradeMode).equals("BLOCKBUSTER", ignoreCase = true)) {
-            return null
-        }
+        val grade = sanitizeCinemaGradeMode(cinemaGradeMode)
         val temp = sanitizeColorTempFilter(colorTempFilter)
-        if (temp == "COOL" || temp == "ICY") {
-            return "Tip: RRR Blockbuster already cools shadows — NEUTRAL or GOLDEN keeps its golden highlight punch."
-        }
-        if (amoledVivid) {
-            return "Tip: RRR Blockbuster + AMOLED Vivid stacks extra color pop — turn Vivid OFF if colors look too intense."
+        if (grade == "BLOCKBUSTER") {
+            if (temp == "COOL" || temp == "ICY") {
+                return "Tip: RRR Blockbuster already cools shadows — NEUTRAL or GOLDEN keeps its ember-gold highlight punch."
+            }
+            if (amoledVivid) {
+                return "Tip: RRR Blockbuster + SolVivid™ 3.0 stacks extra color punch (skin-protected) — turn Vivid OFF for a purer film look."
+            }
         }
         return null
     }
@@ -284,14 +276,6 @@ object KeystoreVault {
         return if (isStrictH264Destination(settings)) 160 else 320
     }
 
-    /**
-     * Central destination-compatibility enforcer used on preset selection, UI edits, JSON import,
-     * and immediately before encoder start:
-     * - Twitch (primary or single-encode simulcast): H.264, CBR, <=1080p60, <=6,000 kbps, <=160 kbps AAC, 2s keyframe, HDR10 OFF.
-     * - Kick (primary or single-encode simulcast): H.264, CBR, <=1080p60, <=8,000 kbps, <=160 kbps AAC, 2s keyframe, HDR10 OFF.
-     * - YouTube & Custom RTMP: Fully unlocked (360p..4K60, 0.5..100 Mbps, HEVC/H264/AV1), with AV1 + HDR10 auto-routed to HEVC Main10.
-     * - All destinations: maxBFrames locked to 0 (RootEncoder 2.8.2 packetizer writes CTS=0).
-     */
     fun enforcePlatformLimits(settings: StreamSettings): Pair<StreamSettings, Boolean> {
         val normPlatform = when (settings.platformPreset.trim().uppercase(Locale.US)) {
             "YOUTUBE", "TWITCH", "KICK", "CUSTOM" -> settings.platformPreset.trim().uppercase(Locale.US)
@@ -318,7 +302,6 @@ object KeystoreVault {
             else -> "HEVC"
         }
         val finalHdr10 = if (strictDest) false else normalized.hdr10Enabled
-        // YouTube Live HDR10 requires HEVC Main10 (AV1 HDR is unsupported by ingest)
         val finalCodec = when {
             strictDest -> "H264"
             finalHdr10 && normCodec == "AV1" -> "HEVC"
@@ -355,12 +338,6 @@ object KeystoreVault {
         return enforced to (enforced != settings)
     }
 
-    /**
-     * Single shared coordinator for gender-matched High-Pass Filter cutoffs (SolLuxe™ 3.2 Pure):
-     * - MALE:    55 Hz (clears table taps & AC hum while preserving full 95 Hz baritone chest resonance)
-     * - NEUTRAL: 68 Hz
-     * - FEMALE:  85 Hz
-     */
     fun resolveDefaultHpfForProfile(genderProfile: String): Int {
         return when (genderProfile.uppercase(Locale.US)) {
             "MALE" -> 55
@@ -369,10 +346,6 @@ object KeystoreVault {
         }
     }
 
-    /**
-     * Strips invisible spaces, newlines, tabs, ASCII control characters, zero-width spaces,
-     * BOMs, and BiDi override characters copied from mobile browsers.
-     */
     fun sanitizeStreamKeyInput(rawKey: String): String {
         return rawKey.replace(unsafeKeyCharsRegex, "").trim().trimStart('/')
     }
@@ -659,7 +632,7 @@ object KeystoreVault {
             }
         }
 
-        // SolClarity™ Ultra 2.2 Pre-Selected Tier Visual Defaults (Zero-Darkening, Ready Out of the Box)
+        // SolClarity™ 3.0 Pre-Selected Tier Visual Defaults (1-Cycle L1 3D LUT, Zero-Darkening)
         val tierUpscaler = when (tier) {
             DeviceTier.LITE -> "BILINEAR"
             DeviceTier.ULTRA -> "LANCZOS"
@@ -770,7 +743,6 @@ object KeystoreVault {
         val clampedBps = destClamped.targetBitrateKbps.coerceIn(500, effectiveMaxKbps)
         if (clampedBps != destClamped.targetBitrateKbps) changed = true
 
-        // YouTube Live HDR10 requires HEVC Main10 strictly (never AV1/H.264)
         val hdrOk = destClamped.hdr10Enabled && codec == "HEVC" && (report?.supports10BitHdr == true)
         if (hdrOk != destClamped.hdr10Enabled) changed = true
 
@@ -985,12 +957,14 @@ object KeystoreVault {
         }
     }
 
-    private fun getOrCreateAesKey(context: Context): SecretKey {
+    private fun getOrCreateAesKey(context: Context, forceTeeFallback: Boolean = false): SecretKey {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        (ks.getKey(MASTER_KEY_ALIAS, null) as? SecretKey)?.let { return it }
+        if (!forceTeeFallback) {
+            (ks.getKey(MASTER_KEY_ALIAS, null) as? SecretKey)?.let { return it }
+        }
 
         val appCtx = context.applicationContext ?: context
-        val hasStrongBox = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+        val hasStrongBox = !forceTeeFallback && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
             appCtx.packageManager.hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE)
 
         if (hasStrongBox && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -1037,13 +1011,27 @@ object KeystoreVault {
         return false
     }
 
+    private fun isStrongBoxRuntimeError(e: Throwable): Boolean {
+        var curr: Throwable? = e
+        while (curr != null) {
+            val name = curr.javaClass.simpleName
+            val msg = curr.message.orEmpty()
+            if (name.contains("StrongBox", ignoreCase = true) || msg.contains("StrongBox", ignoreCase = true)) {
+                return true
+            }
+            curr = curr.cause
+        }
+        return false
+    }
+
     private fun encryptSecret(context: Context, plain: String): String? = synchronized(vaultLock) {
         val plainBytes = plain.toByteArray(StandardCharsets.UTF_8)
+        var forceTee = false
         try {
             for (attempt in 0..1) {
                 try {
                     val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                    cipher.init(Cipher.ENCRYPT_MODE, getOrCreateAesKey(context))
+                    cipher.init(Cipher.ENCRYPT_MODE, getOrCreateAesKey(context, forceTeeFallback = forceTee))
                     val iv = Base64.encodeToString(cipher.iv, Base64.NO_WRAP)
                     val ct = Base64.encodeToString(
                         cipher.doFinal(plainBytes),
@@ -1051,7 +1039,9 @@ object KeystoreVault {
                     )
                     return@synchronized "$iv:$ct"
                 } catch (e: Exception) {
-                    if (attempt == 0 && isPermanentKeyInvalidation(e)) {
+                    val strongBoxErr = isStrongBoxRuntimeError(e)
+                    if (attempt == 0 && (isPermanentKeyInvalidation(e) || strongBoxErr)) {
+                        forceTee = strongBoxErr
                         try {
                             val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
                             ks.deleteEntry(MASTER_KEY_ALIAS)
@@ -1199,7 +1189,6 @@ object KeystoreVault {
             put("autoBlurKeyboard", safe.autoBlurKeyboard)
             put("simulcastSplitEncode", safe.simulcastSplitEncode)
 
-            // Pro Broadcast Overlays
             put("hudTelemetryEnabled", safe.hudTelemetryEnabled)
             put("hudTelemetryCorner", sanitizeOverlayCorner(safe.hudTelemetryCorner, "TOP_LEFT"))
             put("qrOverlayEnabled", safe.qrOverlayEnabled)
@@ -1209,14 +1198,12 @@ object KeystoreVault {
             put("pngTuberCorner", sanitizeOverlayCorner(safe.pngTuberCorner, "BOTTOM_LEFT"))
             put("pngTuberSizePercent", safe.pngTuberSizePercent.coerceIn(12, 30))
 
-            // SolShorts™ Studio Controls
             put("shortsVerticalAnchor", sanitizeShortsVerticalAnchor(safe.shortsVerticalAnchor))
             put("shortsMinimapLoupe", sanitizeShortsMinimapLoupe(safe.shortsMinimapLoupe))
             put("shortsScoreLoupe", sanitizeShortsScoreLoupe(safe.shortsScoreLoupe))
             put("shortsHeaderLayout", safe.shortsHeaderLayout)
             put("shortsCaptureCooler", safe.shortsCaptureCooler)
 
-            // SolShield™ & Vault Lock
             put("solShieldEnabled", safe.solShieldEnabled)
             put("vaultBiometricLockEnabled", safe.vaultBiometricLockEnabled)
         }.toString()
