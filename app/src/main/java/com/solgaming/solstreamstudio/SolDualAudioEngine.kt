@@ -171,7 +171,7 @@ internal class LinearMonoResampler48k(val sourceRateHz: Int) {
 }
 
 /**
- * SolSync™ Zero-Allocation Post-Mix Master Stereo FIFO & Sub-Sample Linear PLL (v1.7.0):
+ * SolSync™ Zero-Allocation Post-Mix Master Stereo FIFO & Sub-Sample Linear PLL:
  * Accepts fixed 480-stereo-frame blocks from the limiter, applies imperceptible ±1 sample
  * linear interpolation (0.104% / 1.8 cents per 960 samples, C0 boundary-continuous across frames),
  * and drains strictly aligned 480-stereo-frame (10 ms) blocks into the AAC encoder.
@@ -291,6 +291,16 @@ class SolDualAudioEngine(private val context: Context) {
     @Volatile var lastMasterLufsDb: Float = -14.0f
         private set
 
+    // Active DSP/Mixer compute-time telemetry (excludes blocking AudioRecord.read() wait; preserved across stop)
+    @Volatile var recentAudioMixMs: Float = 0f
+        private set
+    @Volatile var sessionAvgAudioMixMs: Float = 0f
+        private set
+    @Volatile var sessionPeakAudioMixMs: Float = 0f
+        private set
+    @Volatile var micHalShiftCount: Int = 0
+        private set
+
     @Volatile var micStatusText = "MIC IDLE"
         private set
     @Volatile var routedMicLabel = "Auto (Phone Studio)"
@@ -313,6 +323,7 @@ class SolDualAudioEngine(private val context: Context) {
     @Volatile private var fastBtEscapeReverifyRequested = false
 
     private val cleanupLock = Any()
+    private val halStateLock = Any()
     private val fatalErrorReported = AtomicBoolean(false)
     @Volatile private var activeWorkerBarrier: AudioWorkerBarrier? = null
 
@@ -325,8 +336,9 @@ class SolDualAudioEngine(private val context: Context) {
     private var audioDeviceCallback: AudioDeviceCallback? = null
     private var audioRecordingCallback: AudioManager.AudioRecordingCallback? = null
 
-    // Event-driven live HAL sample-rate & OS-silence states from AudioManager.AudioRecordingCallback
-    @Volatile private var lastLoggedMicHalRate: Int = -1
+    // Thread-safe live HAL sample-rate & 5-minute log throttling state
+    private var lastObservedHalRateHz: Int = -1
+    private var lastHalShiftLogMonoMs: Long = 0L
     @Volatile private var liveCallbackSilenced: Boolean? = null
 
     // State deduplication for [MIC_OK] logging (zero 60-second reopen loops on 16 kHz HAL match locks)
@@ -505,7 +517,14 @@ class SolDualAudioEngine(private val context: Context) {
         lastLoggedMicSessionId = -1
         lastLoggedMicRoute = ""
         lastLoggedMicSilenced = null
-        lastLoggedMicHalRate = -1
+        synchronized(halStateLock) {
+            lastObservedHalRateHz = -1
+            lastHalShiftLogMonoMs = 0L
+        }
+        micHalShiftCount = 0
+        recentAudioMixMs = 0f
+        sessionAvgAudioMixMs = 0f
+        sessionPeakAudioMixMs = 0f
         liveCallbackSilenced = null
         didClearPreferredDeviceForHalRate = false
         micDsp.activeHalSampleRateHz = SAMPLE_RATE
@@ -537,7 +556,7 @@ class SolDualAudioEngine(private val context: Context) {
         }
         micSession = openedMic
         micDsp.activeHalSampleRateHz = openedMic.sampleRateHz
-        lastLoggedMicHalRate = openedMic.sampleRateHz
+        synchronized(halStateLock) { lastObservedHalRateHz = openedMic.sampleRateHz }
         effectiveSpeakerAecActive = computeEffectiveSpeakerAec(
             context,
             activeSpeakerAecEnabled,
@@ -640,26 +659,41 @@ class SolDualAudioEngine(private val context: Context) {
         }
     }
 
+    /**
+     * Hot-switches MicDspProcessor's Auto 16 kHz Air Restorer in 0 ms on every HAL shift,
+     * while throttling [MIC_HAL] log lines to once per 5 minutes so Session Notes stay spotless.
+     */
     private fun applyLiveHalSampleRateUpdate(effectiveHalRateHz: Int) {
         if (effectiveHalRateHz <= 0) return
         micDsp.activeHalSampleRateHz = effectiveHalRateHz
-        val prevRate = lastLoggedMicHalRate
-        if (prevRate > 0 && prevRate != effectiveHalRateHz) {
-            lastLoggedMicHalRate = effectiveHalRateHz
-            if (effectiveHalRateHz in 8000..24000) {
-                DiagnosticsLogger.log(
-                    "MIC_HAL",
-                    "Android audio HAL shifted to ${effectiveHalRateHz} Hz (concurrent voice chat) — Auto 16 kHz Harmonic Air Restorer armed."
-                )
-            } else if (prevRate in 8000..24000 && effectiveHalRateHz >= 44100) {
-                DiagnosticsLogger.log(
-                    "MIC_HAL",
-                    "Android audio HAL restored to ${effectiveHalRateHz} Hz — full native wideband active."
-                )
+        var logMsg: String? = null
+        synchronized(halStateLock) {
+            val prevRate = lastObservedHalRateHz
+            if (prevRate <= 0) {
+                lastObservedHalRateHz = effectiveHalRateHz
+                return
             }
-        } else if (prevRate <= 0) {
-            lastLoggedMicHalRate = effectiveHalRateHz
+            if (prevRate == effectiveHalRateHz) return
+            lastObservedHalRateHz = effectiveHalRateHz
+
+            val shiftedNarrow = effectiveHalRateHz in 8000..24000
+            val restoredWide = (prevRate in 8000..24000) && effectiveHalRateHz >= 44100
+            if (shiftedNarrow || restoredWide) {
+                val shiftNum = micHalShiftCount + 1
+                micHalShiftCount = shiftNum
+                val nowMs = SystemClock.elapsedRealtime()
+                if (shouldLogMicHalShift(nowMs, lastHalShiftLogMonoMs)) {
+                    lastHalShiftLogMonoMs = nowMs
+                    val countNote = if (shiftNum > 1) " (shift #$shiftNum; logs throttled to 5 min)" else ""
+                    logMsg = if (shiftedNarrow) {
+                        "Android audio HAL shifted to ${effectiveHalRateHz} Hz (concurrent voice chat) — Auto 16 kHz Harmonic Air Restorer armed$countNote."
+                    } else {
+                        "Android audio HAL restored to ${effectiveHalRateHz} Hz — full native wideband active$countNote."
+                    }
+                }
+            }
         }
+        logMsg?.let { DiagnosticsLogger.log("MIC_HAL", it) }
     }
 
     /**
@@ -809,7 +843,7 @@ class SolDualAudioEngine(private val context: Context) {
             )
         }
         micDsp.activeHalSampleRateHz = SAMPLE_RATE
-        lastLoggedMicHalRate = -1
+        synchronized(halStateLock) { lastObservedHalRateHz = -1 }
         micStatusText = "MIC STOPPED"
         DiagnosticsLogger.micStatusLabel = micStatusText
     }
@@ -926,6 +960,9 @@ class SolDualAudioEngine(private val context: Context) {
                     intArrayOf(Process.myTid()),
                     FRAME_DURATION_US * 1000L
                 )
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                    try { adpfSession?.setPreferPowerEfficiency(true) } catch (_: Throwable) {}
+                }
             } catch (_: Throwable) {
             }
         }
@@ -1007,22 +1044,31 @@ class SolDualAudioEngine(private val context: Context) {
         var gameRebuildAttempts = 0
         var lastGameSignalMonoMs = sessionStartMonoMs
         var lastDriftCorrectionFrame = 0L
+        var cachedCallMode = AudioManager.MODE_NORMAL
         var wasInPhoneCallInterruption = false
         var postCallSettleUntilMonoMs = 0L
         var consecutiveClutchFrames = 0
         var wasFootstepOn = false
         var wasSubFilterActive = false
 
+        var audioTotalDurNs = 0L
+        var audioTotalFrames = 0L
+        var audioWindowDurNs = 0L
+        var audioWindowFrames = 0
+        var audioPeakNs = 0L
+
         verifyActiveMicConfiguration(micSession, forceLog = true)
         onStatusChanged?.invoke()
 
         try {
             while (isRunning) {
-                val workStartNs = System.nanoTime()
                 val nowMonoMs = SystemClock.elapsedRealtime()
 
-                val callMode = try { audioManager?.mode ?: AudioManager.MODE_NORMAL } catch (_: Exception) { AudioManager.MODE_NORMAL }
-                val inPhoneCall = (callMode == AudioManager.MODE_IN_CALL || callMode == AudioManager.MODE_RINGTONE)
+                // Poll AudioManager call mode at 5 Hz (every 200 ms) — cuts Binder IPC by -95% while keeping instant call mute
+                if ((totalInputFramesProcessed % 20L) == 0L) {
+                    cachedCallMode = try { audioManager?.mode ?: AudioManager.MODE_NORMAL } catch (_: Exception) { AudioManager.MODE_NORMAL }
+                }
+                val inPhoneCall = (cachedCallMode == AudioManager.MODE_IN_CALL || cachedCallMode == AudioManager.MODE_RINGTONE)
                 if (inPhoneCall && !wasInPhoneCallInterruption) {
                     wasInPhoneCallInterruption = true
                     postCallSettleUntilMonoMs = 0L
@@ -1054,7 +1100,7 @@ class SolDualAudioEngine(private val context: Context) {
                     consecutiveExactZeroFrames = 0
                     cachedOsSilencedFlag = null
                     liveCallbackSilenced = null
-                    lastLoggedMicHalRate = -1
+                    synchronized(halStateLock) { lastObservedHalRateHz = -1 }
                     releaseMicSafely()
                     if (!isRunning) break
                     val desiredEffectiveAec = computeEffectiveSpeakerAec(context, activeSpeakerAecEnabled, activeMicDeviceId)
@@ -1073,7 +1119,7 @@ class SolDualAudioEngine(private val context: Context) {
                     if (reopened != null) {
                         micSession = reopened
                         micDsp.activeHalSampleRateHz = reopened.sampleRateHz
-                        lastLoggedMicHalRate = reopened.sampleRateHz
+                        synchronized(halStateLock) { lastObservedHalRateHz = reopened.sampleRateHz }
                         effectiveSpeakerAecActive = computeEffectiveSpeakerAec(
                             context,
                             activeSpeakerAecEnabled,
@@ -1097,7 +1143,7 @@ class SolDualAudioEngine(private val context: Context) {
                     onStatusChanged?.invoke()
                 }
 
-                // 1. Read 10 ms mono 48 kHz 32-bit float frame from microphone
+                // 1. Read 10 ms mono 48 kHz 32-bit float frame from microphone (blocking DMA wait excluded from ADPF work timer)
                 val activeMic = micSession
                 val micRead = if (micHoldSilent) {
                     try { Thread.sleep(10) } catch (_: InterruptedException) { break }
@@ -1219,6 +1265,9 @@ class SolDualAudioEngine(private val context: Context) {
                         cachedOsSilencedFlag = null
                     }
                 }
+
+                // Start active CPU work timer strictly AFTER blocking mic read & recovery (prevents false ADPF CPU boosts!)
+                val dspWorkStartNs = System.nanoTime()
 
                 micDsp.speakerBleedLevel = if (effectiveSpeakerAecActive && !gameStreamMuted) {
                     (rawGameBlastEnv * 1.4f).coerceIn(0f, 1f)
@@ -1618,17 +1667,33 @@ class SolDualAudioEngine(private val context: Context) {
                     }
                 }
 
+                // Report exact active DSP/mixing CPU work duration (never blocking DMA wait) to ADPF & telemetry
+                val dspWorkDurNs = (System.nanoTime() - dspWorkStartNs).coerceAtLeast(1_000L)
+                if (!micHoldSilent && micRead > 0) {
+                    audioTotalDurNs += dspWorkDurNs
+                    audioTotalFrames++
+                    audioWindowDurNs += dspWorkDurNs
+                    audioWindowFrames++
+                    if (dspWorkDurNs > audioPeakNs) audioPeakNs = dspWorkDurNs
+                    if (audioWindowFrames >= 100) {
+                        recentAudioMixMs = (audioWindowDurNs.toDouble() / audioWindowFrames.toDouble() / 1_000_000.0).toFloat()
+                        sessionAvgAudioMixMs = (audioTotalDurNs.toDouble() / audioTotalFrames.toDouble() / 1_000_000.0).toFloat()
+                        sessionPeakAudioMixMs = (audioPeakNs.toDouble() / 1_000_000.0).toFloat()
+                        audioWindowDurNs = 0L
+                        audioWindowFrames = 0
+                    }
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && adpfSession != null) {
+                    try {
+                        adpfSession.reportActualWorkDuration(dspWorkDurNs)
+                    } catch (_: Throwable) {
+                    }
+                }
+
                 val checkIntervalFrames = if (fastBtEscapeReverifyRequested) 50L else 300L
                 if ((totalInputFramesProcessed % checkIntervalFrames) == 0L && !micHoldSilent && isRunning) {
                     fastBtEscapeReverifyRequested = false
                     verifyActiveMicConfiguration(micSession, forceLog = false)
-                }
-
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && adpfSession != null) {
-                    try {
-                        adpfSession.reportActualWorkDuration(System.nanoTime() - workStartNs)
-                    } catch (_: Throwable) {
-                    }
                 }
             }
         } catch (ce: MediaCodec.CodecException) {
@@ -1644,6 +1709,10 @@ class SolDualAudioEngine(private val context: Context) {
                 reportFatalAudioErrorOnce(msg)
             }
         } finally {
+            if (audioTotalFrames > 0L) {
+                sessionAvgAudioMixMs = (audioTotalDurNs.toDouble() / audioTotalFrames.toDouble() / 1_000_000.0).toFloat()
+                sessionPeakAudioMixMs = (audioPeakNs.toDouble() / 1_000_000.0).toFloat()
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 try { adpfSession?.close() } catch (_: Throwable) {}
             }
@@ -1709,7 +1778,7 @@ class SolDualAudioEngine(private val context: Context) {
             }
             val desiredEffectiveAec = computeEffectiveSpeakerAec(context, activeSpeakerAecEnabled, activeMicDeviceId)
             effectiveSpeakerAecActive = desiredEffectiveAec
-            lastLoggedMicHalRate = -1
+            synchronized(halStateLock) { lastObservedHalRateHz = -1 }
             val reopened = buildMicAudioRecord(
                 context = context,
                 requestedSource = fallbackSrc,
@@ -1724,7 +1793,7 @@ class SolDualAudioEngine(private val context: Context) {
             if (reopened != null) {
                 micSession = reopened
                 micDsp.activeHalSampleRateHz = reopened.sampleRateHz
-                lastLoggedMicHalRate = reopened.sampleRateHz
+                synchronized(halStateLock) { lastObservedHalRateHz = reopened.sampleRateHz }
                 effectiveSpeakerAecActive = computeEffectiveSpeakerAec(
                     context,
                     activeSpeakerAecEnabled,
@@ -2048,6 +2117,7 @@ class SolDualAudioEngine(private val context: Context) {
 
         internal const val MAX_TRANSIENT_AAC_RETRIES = 5
         internal const val POST_CALL_SETTLE_DELAY_MS = 1_500L
+        internal const val MIC_HAL_LOG_COOLDOWN_MS = 300_000L // 5-min log throttle (0 ms DSP hot-switch stays active)
         internal const val MIC_RECOVERY_COOLDOWN_MS = 15_000L
         internal const val MIC_RECOVERY_CIRCUIT_BREAKER_COOLDOWN_MS = 60_000L
         internal const val MIC_RECOVERY_READ_ERROR_FRAMES = 30
@@ -2065,6 +2135,15 @@ class SolDualAudioEngine(private val context: Context) {
         internal const val LUFS_MAX_TRIM_DB = 4.0f
         private const val SOFT_KNEE_THRESH = 0.7079458f
         private const val SOFT_KNEE_CEIL = 0.875f
+
+        internal fun shouldLogMicHalShift(
+            nowMonoMs: Long,
+            lastLogMonoMs: Long,
+            cooldownMs: Long = MIC_HAL_LOG_COOLDOWN_MS
+        ): Boolean {
+            if (lastLogMonoMs <= 0L) return true
+            return (nowMonoMs - lastLogMonoMs) >= cooldownMs
+        }
 
         internal fun resolveEffectiveHalSampleRateHz(
             reportedHalRateHz: Int,
