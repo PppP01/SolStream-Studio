@@ -28,9 +28,9 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Live In-Game Floating Pill & Notification Action Router:
- * Handles all 50 real-time Audio DSP, Video Filter, SolShorts™ Loupe, Pro Overlay, Privacy Blur,
- * Scene, Clip, and Screenshot actions cleanly out of SolStreamService.kt.
+ * Live In-Game Floating Pill & Notification Action Router (v1.7.1):
+ * Handles all 50 real-time Audio DSP, SolClarity™ 3.0 Video Filter, SolShorts™ Loupe, Pro Overlay,
+ * Privacy Blur, Scene, Clip, and Screenshot actions cleanly out of SolStreamService.kt.
  */
 internal class SolLiveActionRouter(
     private val context: Context,
@@ -191,21 +191,24 @@ internal class SolLiveActionRouter(
     override fun onCycleVoiceGender() {
         val s = host.getActiveSettings()
         val order = MicDspProcessor.GENDER_PROFILE_ORDER
-        val next = order[(order.indexOf(s.voiceGenderProfile) + 1) % order.size]
+        val curIdx = order.indexOf(s.voiceGenderProfile.trim().uppercase(Locale.US))
+        val next = order[(curIdx + 1) % order.size]
         host.saveAndPushSettings(MicDspProcessor.applyGenderProfileToSettings(s, next))
     }
 
     override fun onCycleVoicePreset() {
         val s = host.getActiveSettings()
         val order = MicDspProcessor.VOICE_PRESET_ORDER
-        val next = order[(order.indexOf(s.voicePreset) + 1) % order.size]
+        val curIdx = order.indexOf(s.voicePreset.trim().uppercase(Locale.US))
+        val next = order[(curIdx + 1) % order.size]
         host.saveAndPushSettings(MicDspProcessor.applyPresetToSettings(s, next))
     }
 
     override fun onCycleNsMode() {
         val s = host.getActiveSettings()
         val order = MicDspProcessor.NOISE_MODE_ORDER
-        val next = order[(order.indexOf(s.noiseSuppressMode) + 1) % order.size]
+        val curIdx = order.indexOf(s.noiseSuppressMode.trim().uppercase(Locale.US))
+        val next = order[(curIdx + 1) % order.size]
         val lvl = if (next != "OFF" && s.rnnoiseLevel == 0) 2 else s.rnnoiseLevel
         host.saveAndPushSettings(s.copy(noiseSuppressMode = next, rnnoiseLevel = lvl))
     }
@@ -299,14 +302,16 @@ internal class SolLiveActionRouter(
     override fun onCycleUpscaler() {
         val s = host.getActiveSettings()
         val order = listOf("BILINEAR", "BICUBIC", "LANCZOS")
-        val next = order[(order.indexOf(s.upscalerMode) + 1) % order.size]
+        val curIdx = order.indexOf(s.upscalerMode.trim().uppercase(Locale.US))
+        val next = order[(curIdx + 1) % order.size]
         host.saveAndPushSettings(s.copy(upscalerMode = next))
     }
 
     override fun onCycleFramingMode() {
         val s = host.getActiveSettings()
         val order = listOf("FIT", "STRETCH", "SMART", "FILL")
-        val next = order[(order.indexOf(s.framingMode) + 1) % order.size]
+        val curIdx = order.indexOf(s.framingMode.trim().uppercase(Locale.US))
+        val next = order[(curIdx + 1) % order.size]
         host.saveAndPushSettings(s.copy(framingMode = next))
     }
 
@@ -371,7 +376,7 @@ internal class SolLiveActionRouter(
             host.saveAndPushSettings(s.copy(overlayImageEnabled = true, overlayPosition = order.first()))
             return
         }
-        val idx = order.indexOf(s.overlayPosition)
+        val idx = order.indexOf(s.overlayPosition.trim().uppercase(Locale.US))
         if (idx in 0 until order.size - 1) {
             host.saveAndPushSettings(s.copy(overlayImageEnabled = true, overlayPosition = order[idx + 1]))
         } else {
@@ -390,7 +395,7 @@ internal class SolLiveActionRouter(
             host.saveAndPushSettings(s.copy(minimapShieldEnabled = true))
         } else {
             val zones = SolStreamService.PRIVACY_BLUR_ZONES
-            val idx = zones.indexOf(s.minimapShieldCorner)
+            val idx = zones.indexOf(s.minimapShieldCorner.trim().uppercase(Locale.US))
             if (idx in 0 until zones.size - 1) {
                 host.saveAndPushSettings(s.copy(minimapShieldCorner = zones[idx + 1]))
             } else {
@@ -408,7 +413,7 @@ internal class SolLiveActionRouter(
     override fun onCycleShortsAnchor() {
         val s = host.getActiveSettings()
         val order = KeystoreVault.SHORTS_ANCHOR_ORDER
-        val curIdx = order.indexOf(s.shortsVerticalAnchor.uppercase(Locale.US))
+        val curIdx = order.indexOf(s.shortsVerticalAnchor.trim().uppercase(Locale.US))
         val next = order[(curIdx + 1) % order.size]
         host.saveAndPushSettings(s.copy(shortsVerticalAnchor = next))
     }
@@ -416,7 +421,7 @@ internal class SolLiveActionRouter(
     override fun onCycleShortsMinimapLoupe() {
         val s = host.getActiveSettings()
         val order = KeystoreVault.SHORTS_MINIMAP_LOUPE_ORDER
-        val curIdx = order.indexOf(s.shortsMinimapLoupe.uppercase(Locale.US))
+        val curIdx = order.indexOf(s.shortsMinimapLoupe.trim().uppercase(Locale.US))
         val next = order[(curIdx + 1) % order.size]
         if (!next.equals("OFF", ignoreCase = true)) {
             host.getVideoPipeline()?.setLoupesPaused(false)
@@ -427,7 +432,7 @@ internal class SolLiveActionRouter(
     override fun onCycleShortsScoreLoupe() {
         val s = host.getActiveSettings()
         val order = KeystoreVault.SHORTS_SCORE_LOUPE_ORDER
-        val curIdx = order.indexOf(s.shortsScoreLoupe.uppercase(Locale.US))
+        val curIdx = order.indexOf(s.shortsScoreLoupe.trim().uppercase(Locale.US))
         val next = order[(curIdx + 1) % order.size]
         if (!next.equals("OFF", ignoreCase = true)) {
             host.getVideoPipeline()?.setLoupesPaused(false)
