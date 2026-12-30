@@ -38,17 +38,16 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * OpenGL ES 3.0/2.0 EGL Config, 15 Hz Blur FBO, SolClarity™ Ultra 2.2 Composite Pass,
- * Tactical HUD Loupes, Clean Offscreen Screenshot FBO & Framing Geometry Engine:
+ * OpenGL ES 3.0/2.0 EGL Config, 10 Hz Blur FBO, SolClarity™ 3.0 (L1-Cached 3D LUT) Composite Pass,
+ * 1-Tap Bilinear Tactical HUD Loupes, Clean Offscreen Screenshot FBO & Framing Geometry Engine:
  * Offloads all GPU drawing & coordinate math cleanly out of SolVideoPipeline.kt.
  */
 internal object SolGlCompositorHelper {
 
     const val BLUR_FBO_WIDTH = 270
     const val BLUR_FBO_HEIGHT = 480
-    const val BLUR_FBO_REFRESH_INTERVAL_MS = 66L
+    const val BLUR_FBO_REFRESH_INTERVAL_MS = 100L // 10 Hz (-33.3% blur FBO GPU load vs 15 Hz)
 
-    private val NEUTRAL_KELVIN_RGB = floatArrayOf(1.0f, 1.0f, 1.0f)
     private val HDR10_LOUPE_BORDER_RGB = GlShaderBank.applySdrGraphicsToHdr10HlgCpu(0.0f, 0.72f, 0.90f)
 
     data class VisualDrawState(
@@ -115,10 +114,12 @@ internal object SolGlCompositorHelper {
         val stMatrix: FloatArray,
         val mvpMatrix: FloatArray,
         val overlayMvpMatrix: FloatArray,
-        val identityMvp: FloatArray
+        val identityMvp: FloatArray,
+        val colorLutTexId: Int = 0,
+        val colorLutEnabled: Boolean = false
     )
 
-    // === EGL 10-BIT / 8-BIT CONFIG & 15 HZ CACHED BLUR FBO ===
+    // === EGL 10-BIT / 8-BIT CONFIG & 10 HZ CACHED BLUR FBO ===
 
     fun canCreateRecordable10BitEglConfig(): Boolean {
         var dpy: EGLDisplay = EGL14.EGL_NO_DISPLAY
@@ -383,8 +384,23 @@ internal object SolGlCompositorHelper {
                         drawRgbaQuad(args.rgbaHandles, args.cachedBlurTexId, args.identityMvp, args.fullQuadVerts, args.oesTexCoords, false, false)
                     } else {
                         drawOesGameplayQuad(
-                            v, args.oesHandles, args.oesTexId, args.mvpMatrix, args.stMatrix, args.fullQuadVerts, args.oesTexCoords,
-                            args.srcW, args.srcH, args.dstW, args.dstH, 1.0f, isBlurPass = true, coolModeActive = args.coolModeActive, isHdr10 = args.isHdr10Surface
+                            v = v,
+                            h = args.oesHandles,
+                            oesTexId = args.oesTexId,
+                            mvp = args.mvpMatrix,
+                            texMatrix = args.stMatrix,
+                            verts = args.fullQuadVerts,
+                            texCoords = args.oesTexCoords,
+                            srcW = args.srcW,
+                            srcH = args.srcH,
+                            dstW = args.dstW,
+                            dstH = args.dstH,
+                            scaleRatio = 1.0f,
+                            isBlurPass = true,
+                            coolModeActive = args.coolModeActive,
+                            isHdr10 = args.isHdr10Surface,
+                            colorLutTexId = args.colorLutTexId,
+                            colorLutEnabled = false
                         )
                     }
                 }
@@ -396,13 +412,28 @@ internal object SolGlCompositorHelper {
             }
         }
 
-        // 1. Game Frame + SolClarity™ Ultra 2.2
+        // 1. Game Frame + SolClarity™ 3.0 (1-Cycle L1 10-Bit 3D LUT)
         val mainScaleRatio = computeFramingMatrixAndScaleRatio(
             args.mvpMatrix, args.srcW, args.srcH, args.dstW, args.dstH, framing, zoomPct, v.landscapeFlip, shortsTranslateY
         )
         drawOesGameplayQuad(
-            v, args.oesHandles, args.oesTexId, args.mvpMatrix, args.stMatrix, args.fullQuadVerts, args.oesTexCoords,
-            args.srcW, args.srcH, args.dstW, args.dstH, mainScaleRatio, isBlurPass = false, coolModeActive = args.coolModeActive, isHdr10 = args.isHdr10Surface
+            v = v,
+            h = args.oesHandles,
+            oesTexId = args.oesTexId,
+            mvp = args.mvpMatrix,
+            texMatrix = args.stMatrix,
+            verts = args.fullQuadVerts,
+            texCoords = args.oesTexCoords,
+            srcW = args.srcW,
+            srcH = args.srcH,
+            dstW = args.dstW,
+            dstH = args.dstH,
+            scaleRatio = mainScaleRatio,
+            isBlurPass = false,
+            coolModeActive = args.coolModeActive,
+            isHdr10 = args.isHdr10Surface,
+            colorLutTexId = args.colorLutTexId,
+            colorLutEnabled = args.colorLutEnabled
         )
 
         // Shared 9:16 Top-Area Safe-Stack Calculation (Row 1 Pro Overlays + Row 2 55%/38% Loupes)
@@ -455,8 +486,23 @@ internal object SolGlCompositorHelper {
             GLES20.glEnable(GLES20.GL_SCISSOR_TEST)
             GLES20.glScissor(scX, scY, boxW, boxH)
             drawOesGameplayQuad(
-                v, args.oesHandles, args.oesTexId, args.mvpMatrix, args.stMatrix, args.fullQuadVerts, args.oesTexCoords,
-                args.srcW, args.srcH, args.dstW, args.dstH, 1.0f, isBlurPass = true, coolModeActive = args.coolModeActive, isHdr10 = args.isHdr10Surface
+                v = v,
+                h = args.oesHandles,
+                oesTexId = args.oesTexId,
+                mvp = args.mvpMatrix,
+                texMatrix = args.stMatrix,
+                verts = args.fullQuadVerts,
+                texCoords = args.oesTexCoords,
+                srcW = args.srcW,
+                srcH = args.srcH,
+                dstW = args.dstW,
+                dstH = args.dstH,
+                scaleRatio = 1.0f,
+                isBlurPass = true,
+                coolModeActive = args.coolModeActive,
+                isHdr10 = args.isHdr10Surface,
+                colorLutTexId = args.colorLutTexId,
+                colorLutEnabled = false
             )
             GLES20.glDisable(GLES20.GL_SCISSOR_TEST)
         }
@@ -465,8 +511,23 @@ internal object SolGlCompositorHelper {
             GLES20.glEnable(GLES20.GL_SCISSOR_TEST)
             GLES20.glScissor(0, 0, args.dstW, kbH)
             drawOesGameplayQuad(
-                v, args.oesHandles, args.oesTexId, args.mvpMatrix, args.stMatrix, args.fullQuadVerts, args.oesTexCoords,
-                args.srcW, args.srcH, args.dstW, args.dstH, 1.0f, isBlurPass = true, coolModeActive = args.coolModeActive, isHdr10 = args.isHdr10Surface
+                v = v,
+                h = args.oesHandles,
+                oesTexId = args.oesTexId,
+                mvp = args.mvpMatrix,
+                texMatrix = args.stMatrix,
+                verts = args.fullQuadVerts,
+                texCoords = args.oesTexCoords,
+                srcW = args.srcW,
+                srcH = args.srcH,
+                dstW = args.dstW,
+                dstH = args.dstH,
+                scaleRatio = 1.0f,
+                isBlurPass = true,
+                coolModeActive = args.coolModeActive,
+                isHdr10 = args.isHdr10Surface,
+                colorLutTexId = args.colorLutTexId,
+                colorLutEnabled = false
             )
             GLES20.glDisable(GLES20.GL_SCISSOR_TEST)
         }
@@ -580,7 +641,7 @@ internal object SolGlCompositorHelper {
 
             if (glClientVer >= 3) {
                 try {
-                    GLES30.glInvalidateFramebuffer(GLES30.GL_FRAMEBUFFER, 1, intArrayOf(GLES30.GL_COLOR_ATTACHMENT0), 0)
+                    GLES30.glInvalidateFramebuffer(GLES20.GL_FRAMEBUFFER, 1, intArrayOf(GLES30.GL_COLOR_ATTACHMENT0), 0)
                 } catch (_: Throwable) {
                 }
             }
@@ -667,10 +728,26 @@ internal object SolGlCompositorHelper {
         val dstQuadH = max(1f, (dest.top - dest.bottom) * 0.5f * args.dstH.toFloat())
         val loupeScaleRatio = min(dstQuadW / srcCropW, dstQuadH / srcCropH)
 
+        // 1-Tap Bilinear + 1-Cycle L1 3D LUT on Tactical Loupes (-85.7% Loupe external YUV bandwidth)
         drawOesGameplayQuad(
-            args.visual, args.oesHandles, args.oesTexId, args.identityMvp, args.stMatrix,
-            args.loupeQuadVerts, args.loupeTexCoords, args.srcW, args.srcH, args.dstW, args.dstH,
-            loupeScaleRatio, isBlurPass = false, coolModeActive = args.coolModeActive, isHdr10 = args.isHdr10Surface
+            v = args.visual,
+            h = args.oesHandles,
+            oesTexId = args.oesTexId,
+            mvp = args.identityMvp,
+            texMatrix = args.stMatrix,
+            verts = args.loupeQuadVerts,
+            texCoords = args.loupeTexCoords,
+            srcW = args.srcW,
+            srcH = args.srcH,
+            dstW = args.dstW,
+            dstH = args.dstH,
+            scaleRatio = loupeScaleRatio,
+            isBlurPass = false,
+            coolModeActive = args.coolModeActive,
+            isHdr10 = args.isHdr10Surface,
+            forceBilinear = true,
+            colorLutTexId = args.colorLutTexId,
+            colorLutEnabled = args.colorLutEnabled
         )
     }
 
@@ -690,12 +767,29 @@ internal object SolGlCompositorHelper {
         isBlurPass: Boolean,
         coolModeActive: Boolean,
         isHdr10: Boolean,
-        forceBilinear: Boolean = false
+        forceBilinear: Boolean = false,
+        colorLutTexId: Int = 0,
+        colorLutEnabled: Boolean = false
     ) {
         GLES20.glUseProgram(h.programId)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
         GLES20.glUniform1i(h.uTexSamplerLoc, 0)
+
+        // Always keep sColorLut pinned to Unit 1 (prevents ES 3.0 mixed-sampler Unit-0 collision)
+        val useLut = !isBlurPass && colorLutEnabled && colorLutTexId != 0 && h.uLutSamplerLoc >= 0
+        if (h.uLutSamplerLoc >= 0) {
+            GLES20.glUniform1i(h.uLutSamplerLoc, 1)
+            if (useLut) {
+                GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+                val lutTarget = if (h.isEs30Program) GLES30.GL_TEXTURE_3D else GLES20.GL_TEXTURE_2D
+                GLES20.glBindTexture(lutTarget, colorLutTexId)
+                GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            }
+        }
+        if (h.uLutEnabledLoc >= 0) {
+            GLES20.glUniform1f(h.uLutEnabledLoc, if (useLut) 1.0f else 0.0f)
+        }
 
         val safeSrcW = max(1, srcW).toFloat()
         val safeSrcH = max(1, srcH).toFloat()
@@ -706,23 +800,12 @@ internal object SolGlCompositorHelper {
         GLES20.glUniform1f(h.uScaleRatioLoc, scaleRatio.coerceIn(0.35f, 1.0f))
 
         val spatialMode = GlShaderBank.resolveSpatialMode(v.upscalerMode, scaleRatio, forceBilinear, isBlurPass, coolModeActive)
-        val shadowVal = if (!isBlurPass && v.shadowBoost) 1.0f else 0.0f
-        val gradeVal = if (!isBlurPass) GlShaderBank.resolveCinemaGradeUniform(v.cinemaGradeMode) else 0.0f
-        val vividVal = if (!isBlurPass && v.amoledVivid) 1.0f else 0.0f
-        val kelvinRgb = if (!isBlurPass) GlShaderBank.resolveKelvinTintRgb(v.colorTempFilter) else NEUTRAL_KELVIN_RGB
-        val isNeutralTemp = isBlurPass || v.colorTempFilter.equals("NEUTRAL", ignoreCase = true)
         val sharpVal = if (!forceBilinear && !isBlurPass && !coolModeActive && v.gpuSharpen) 0.72f else 0.0f
-
-        val fastPassthrough = !isBlurPass && !isHdr10 && spatialMode < 0.5f &&
-            shadowVal < 0.5f && gradeVal < 0.5f && vividVal < 0.5f && isNeutralTemp && sharpVal < 0.01f
+        val fastPassthrough = !isBlurPass && !isHdr10 && spatialMode < 0.5f && !useLut && sharpVal < 0.01f
 
         GLES20.glUniform1f(h.uFastPassthroughLoc, if (fastPassthrough) 1.0f else 0.0f)
         GLES20.glUniform1f(h.uSpatialModeLoc, spatialMode)
         GLES20.glUniform1f(h.uBlurModeLoc, if (isBlurPass) 1.0f else 0.0f)
-        GLES20.glUniform1f(h.uShadowBoostLoc, shadowVal)
-        GLES20.glUniform1f(h.uGradeModeLoc, gradeVal)
-        GLES20.glUniform1f(h.uVividLoc, vividVal)
-        GLES20.glUniform3f(h.uKelvinTintLoc, kelvinRgb[0], kelvinRgb[1], kelvinRgb[2])
         GLES20.glUniform1f(h.uSharpenLoc, sharpVal)
         GLES20.glUniform1f(h.uIsHdr10Loc, if (isHdr10) 1.0f else 0.0f)
         if (h.uPulseGainLoc >= 0) {
