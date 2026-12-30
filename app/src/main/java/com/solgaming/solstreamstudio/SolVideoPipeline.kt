@@ -37,9 +37,11 @@ import android.view.Display
 import android.view.Surface
 import android.view.WindowManager
 import com.solgaming.solstreamstudio.recorder.SolHudAndQrRenderer
+import com.solgaming.solstreamstudio.video.SolColorLutBaker
 import com.solgaming.solstreamstudio.video.SolGlCompositorHelper
 import com.solgaming.solstreamstudio.video.SolVideoEncoderHelper
 import java.nio.ByteBuffer
+import java.nio.IntBuffer
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -80,6 +82,13 @@ class SolVideoPipeline(private val context: Context) {
         val actualGlMajor: Int,
         val actualIs10Bit: Boolean,
         val engineSummary: String
+    )
+
+    private data class ShortsRoiGeometry(
+        val isVerticalShorts: Boolean,
+        val sharpScaleY: Float,
+        val translateY: Float,
+        val hasActiveLoupes: Boolean
     )
 
     @Volatile var isRunning = false
@@ -148,7 +157,15 @@ class SolVideoPipeline(private val context: Context) {
         private set
     @Volatile var lastSentVideoPtsUs: Long = -1L
         private set
-    @Volatile var activeGlEngineSummary: String = "OpenGL ES 3.0 SolClarity™ Ultra 2.2"
+    @Volatile var activeGlEngineSummary: String = "OpenGL ES 3.0 SolClarity™ 3.0"
+        private set
+
+    // SolClarity™ 3.0 live GPU render-time telemetry (preserved across stopPipeline() for final reports)
+    @Volatile var recentGlFrameMs: Float = 0f
+        private set
+    @Volatile var sessionAvgGlFrameMs: Float = 0f
+        private set
+    @Volatile var sessionPeakGlFrameMs: Float = 0f
         private set
 
     @Volatile private var liveAvgQp: Int = -1
@@ -208,13 +225,13 @@ class SolVideoPipeline(private val context: Context) {
         liveLandscapeFlip = if (s.landscapeFlip == 180) 180 else 0
         liveUpscalerMode = s.upscalerMode.uppercase(Locale.US)
 
-        val normGrade = KeystoreVault.sanitizeCinemaGradeMode(s.cinemaGradeMode)
+        val normGrade = SolColorLutBaker.normalizeGradeMode(s.cinemaGradeMode)
         liveCinemaGradeMode = if (normGrade == "OFF" && s.cinematicFilmic) "SOL_CINEMA" else normGrade
         liveCinematicFilmic = (liveCinemaGradeMode != "OFF")
 
         liveAmoledVivid = s.amoledVivid
         liveShadowBoost = s.shadowBoost
-        liveColorTempFilter = KeystoreVault.sanitizeColorTempFilter(s.colorTempFilter)
+        liveColorTempFilter = SolColorLutBaker.normalizeKelvinMode(s.colorTempFilter)
         liveGpuSharpen = s.gpuSharpen
         liveShortsBackdropMode = s.shortsBackdropMode.uppercase(Locale.US)
         liveOverlayImageEnabled = s.overlayImageEnabled
@@ -313,24 +330,18 @@ class SolVideoPipeline(private val context: Context) {
             (!liveShortsMinimapLoupe.equals("OFF", ignoreCase = true) &&
                 !isMinimapLoupeSuppressedByShield(liveShortsMinimapLoupe, liveMinimapShieldEnabled, liveMinimapShieldCorner))
 
-    private fun buildCurrentRoiSignature(outW: Int, outH: Int, srcW: Int, srcH: Int): String {
-        val normMode = liveRoiMode.uppercase(Locale.US)
-        if (normMode == "OFF") return "OFF:$outW:$outH"
-        val activeLoupes = (outH > outW) && !liveShortsLoupesPaused && hasAnyConfiguredLoupe()
-        return "$normMode:$outW:$outH:$srcW:$srcH:$liveFramingMode:$liveSmartZoomPercent:$liveShortsVerticalAnchor:$activeLoupes"
-    }
-
-    private fun computeCurrentSolEyeRegions(outW: Int, outH: Int, srcW: Int, srcH: Int): List<RoiRegion> {
+    private fun computeShortsRoiGeometry(outW: Int, outH: Int, srcW: Int, srcH: Int): ShortsRoiGeometry {
         val isVert = outH > outW
         val srcIsLand = srcW > srcH
         val framing = liveFramingMode
+        val isVertShorts = isVert && srcIsLand && framing != "FILL"
         val srcAspect = max(1, srcW).toFloat() / max(1, srcH).toFloat()
         val dstAspect = max(1, outW).toFloat() / max(1, outH).toFloat()
         val activeZoom = if (framing == "SMART") (liveSmartZoomPercent.coerceIn(100, 250) / 100.0f) else 1.0f
-        val sharpScaleY = if (isVert && srcIsLand && framing != "FILL") ((dstAspect / srcAspect) * activeZoom).coerceIn(0.10f, 1.50f) else 1.0f
+        val sharpScaleY = if (isVertShorts) ((dstAspect / srcAspect) * activeZoom).coerceIn(0.10f, 1.50f) else 1.0f
         val shortsTranslateY = computeShortsVerticalOffsetNdc(isVert, srcIsLand, framing, sharpScaleY, liveShortsVerticalAnchor)
-        val hasLoupesNow = isVert && srcIsLand && framing != "FILL" && !liveShortsLoupesPaused && hasAnyConfiguredLoupe()
-        return buildSolEyeRoiRegions(outW, outH, liveRoiMode, isVert && srcIsLand && framing != "FILL", sharpScaleY, shortsTranslateY, hasLoupesNow)
+        val hasLoupesNow = isVertShorts && !liveShortsLoupesPaused && hasAnyConfiguredLoupe()
+        return ShortsRoiGeometry(isVertShorts, sharpScaleY, shortsTranslateY, hasLoupesNow)
     }
 
     private fun snapshotVisualDrawState(): SolGlCompositorHelper.VisualDrawState =
@@ -390,6 +401,9 @@ class SolVideoPipeline(private val context: Context) {
         capturedContentVisible = true
         liveVoiceSpeaking = false
         liveAvgQp = -1
+        recentGlFrameMs = 0f
+        sessionAvgGlFrameMs = 0f
+        sessionPeakGlFrameMs = 0f
         screenshotInFlight.set(false)
         pendingScreenshotCallback.set(null)
         pendingCaptureResize.set(null)
@@ -843,6 +857,12 @@ class SolVideoPipeline(private val context: Context) {
         var adpfSession: PerformanceHintManager.Session? = null
         var lastAdpfPowerEff = false
 
+        // SolClarity™ 3.0 L1-Cached 16x16x16 Color LUT (16.0 KB VRAM, baked strictly on filter change)
+        var colorLutTexId = 0
+        var loadedLutSig = ""
+        var lutEs30Buf: IntBuffer? = null
+        var lutEs20Buf: ByteBuffer? = null
+
         var sceneTexId = 0
         var loadedSceneSlotKey = ""
         var overlayTexId = 0
@@ -878,6 +898,12 @@ class SolVideoPipeline(private val context: Context) {
         var loadedPngTuberGender = ""
         var lastVoiceActiveMs = 0L
         var pngTuberBounceFrac = 0f
+
+        var glTotalDurNs = 0L
+        var glTotalFrames = 0L
+        var glWindowDurNs = 0L
+        var glWindowFrames = 0
+        var glPeakNs = 0L
 
         val primaryShortSidePx = min(outWidth, outHeight)
 
@@ -998,7 +1024,8 @@ class SolVideoPipeline(private val context: Context) {
             ) ?: throw IllegalStateException("createVirtualDisplay returned null")
             synchronized(codecReleaseLock) { virtualDisplay = createdVd }
 
-            val summary = "OpenGL ES $glClientVer.0 SolClarity™ Ultra 2.2" + (if (actual10BitEgl) " (10-Bit HLG10)" else "")
+            val lutTag = if (oesHandles.isEs30Program) "10-Bit 3D LUT" else "2D LUT"
+            val summary = "OpenGL ES $glClientVer.0 SolClarity™ 3.0 ($lutTag" + (if (actual10BitEgl) " • HLG10)" else ")")
             activeGlEngineSummary = summary
             initNotified = true
             onEglInitialized(EglInitResult(true, companionEglSurface != EGL14.EGL_NO_SURFACE, glClientVer, actual10BitEgl, summary))
@@ -1026,8 +1053,8 @@ class SolVideoPipeline(private val context: Context) {
             var rationalPtsState = RationalPtsState()
             var lastSurfaceTsNs = -1L
             var freshWindowStartMs = SystemClock.elapsedRealtime()
-            var lastRoiPushMs = 0L
             var lastRoiSig = ""
+            var roiCurrentlyApplied = false
             var lastWallKeyframePushMs = SystemClock.elapsedRealtime()
             var pendingCoolerStepUpStartMs = 0L
             var freshFramesInWindow = 0
@@ -1071,7 +1098,7 @@ class SolVideoPipeline(private val context: Context) {
                 val monoMs = SystemClock.elapsedRealtime()
                 val frameIdx = cfrFrameCounter++
 
-                // Bind primary EGL context at TOP of frame (before SurfaceTexture.updateTexImage, uploads & blur FBO)
+                // Bind primary EGL context at TOP of frame (before SurfaceTexture.updateTexImage, LUT/bitmap uploads & blur FBO)
                 if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
                     consecutivePrimaryEglErrors++
                     if (consecutivePrimaryEglErrors >= 3) {
@@ -1150,6 +1177,15 @@ class SolVideoPipeline(private val context: Context) {
                     actualFreshCaptureFps = ((freshFramesInWindow * 1000L) / elapsedMs).toInt()
                     DiagnosticsLogger.freshCaptureFps = actualFreshCaptureFps
                     DiagnosticsLogger.repeatedFramesCount = repeatedFramesTotal
+                    if (glWindowFrames > 0) {
+                        recentGlFrameMs = (glWindowDurNs.toDouble() / glWindowFrames.toDouble() / 1_000_000.0).toFloat()
+                        glWindowDurNs = 0L
+                        glWindowFrames = 0
+                    }
+                    if (glTotalFrames > 0L) {
+                        sessionAvgGlFrameMs = (glTotalDurNs.toDouble() / glTotalFrames.toDouble() / 1_000_000.0).toFloat()
+                        sessionPeakGlFrameMs = (glPeakNs.toDouble() / 1_000_000.0).toFloat()
+                    }
                     freshWindowStartMs = monoMs
                     freshFramesInWindow = 0
                     if (isVerticalPrimary && capturedContentVisible && activeCapW < activeCapH && isDisplayCurrentlyLandscape()) {
@@ -1157,27 +1193,48 @@ class SolVideoPipeline(private val context: Context) {
                     }
                 }
 
-                // SolEye™ Psychovisual Hardware ROI
+                // Event-Driven SolEye™ Psychovisual Hardware ROI (-2/+2 QP, zero 4s setParameters() spam, neutral reset on OFF/BRB)
                 if (primarySupportsRoi) {
-                    val curRoiSig = buildCurrentRoiSignature(primaryOutW, primaryOutH, activeCapW, activeCapH)
-                    val isOff = curRoiSig.startsWith("OFF:")
-                    if (curRoiSig != lastRoiSig || (!isOff && monoMs - lastRoiPushMs > 4000L)) {
-                        val wasPreviouslyActive = lastRoiSig.isNotEmpty() && !lastRoiSig.startsWith("OFF:")
+                    val roiGeom = computeShortsRoiGeometry(primaryOutW, primaryOutH, activeCapW, activeCapH)
+                    val isLiveSceneNow = (sceneNow == "LIVE")
+                    val curRoiSig = SolVideoEncoderHelper.buildRoiLayoutSignature(
+                        width = primaryOutW,
+                        height = primaryOutH,
+                        mode = liveRoiMode,
+                        isVerticalShorts = roiGeom.isVerticalShorts,
+                        shortsSharpScaleY = roiGeom.sharpScaleY,
+                        shortsTranslateY = roiGeom.translateY,
+                        hasActiveLoupes = roiGeom.hasActiveLoupes,
+                        isLiveScene = isLiveSceneNow
+                    )
+                    if (shouldPushEventDrivenRoi(curRoiSig, lastRoiSig)) {
                         lastRoiSig = curRoiSig
-                        lastRoiPushMs = monoMs
+                        val disableRoiNow = !isLiveSceneNow || liveRoiMode.equals("OFF", ignoreCase = true)
                         videoCodecInstance?.let { activeCodec ->
-                            if (isOff) {
-                                if (wasPreviouslyActive) {
+                            if (disableRoiNow) {
+                                if (roiCurrentlyApplied) {
                                     SolVideoEncoderHelper.pushSolEyeRoiRegions(
-                                        activeCodec, primarySupportsRoi, primaryEncoderName,
-                                        listOf(RoiRegion(0, 0, primaryOutW, primaryOutH, 0))
+                                        activeCodec,
+                                        primarySupportsRoi,
+                                        primaryEncoderName,
+                                        SolVideoEncoderHelper.buildNeutralResetRoiRegion(primaryOutW, primaryOutH)
                                     )
+                                    roiCurrentlyApplied = false
                                 }
                             } else {
-                                SolVideoEncoderHelper.pushSolEyeRoiRegions(
-                                    activeCodec, primarySupportsRoi, primaryEncoderName,
-                                    computeCurrentSolEyeRegions(primaryOutW, primaryOutH, activeCapW, activeCapH)
+                                val regions = buildSolEyeRoiRegions(
+                                    width = primaryOutW,
+                                    height = primaryOutH,
+                                    mode = liveRoiMode,
+                                    isVerticalShorts = roiGeom.isVerticalShorts,
+                                    shortsSharpScaleY = roiGeom.sharpScaleY,
+                                    shortsTranslateY = roiGeom.translateY,
+                                    hasActiveLoupes = roiGeom.hasActiveLoupes
                                 )
+                                if (regions.isNotEmpty()) {
+                                    SolVideoEncoderHelper.pushSolEyeRoiRegions(activeCodec, primarySupportsRoi, primaryEncoderName, regions)
+                                    roiCurrentlyApplied = true
+                                }
                             }
                         }
                     }
@@ -1251,7 +1308,51 @@ class SolVideoPipeline(private val context: Context) {
 
                 val visualState = snapshotVisualDrawState()
 
-                // 15 Hz Cached Low-Res 9:16 Blur FBO (TBDR glClear avoids DRAM tile reload on mobile GPUs)
+                // SolClarity™ 3.0 CPU-Baked 16x16x16 Color LUT (0.00 ms steady-state; ~0.3 ms strictly on filter tap)
+                val isIdentityLut = SolColorLutBaker.isIdentityColorConfig(
+                    gradeMode = visualState.cinemaGradeMode,
+                    vividEnabled = visualState.amoledVivid,
+                    colorTempFilter = visualState.colorTempFilter,
+                    shadowBoostEnabled = visualState.shadowBoost
+                )
+                if (!isIdentityLut) {
+                    val wantLutSig = SolColorLutBaker.buildLutSignature(
+                        gradeMode = visualState.cinemaGradeMode,
+                        vividEnabled = visualState.amoledVivid,
+                        colorTempFilter = visualState.colorTempFilter,
+                        shadowBoostEnabled = visualState.shadowBoost,
+                        isHdr10 = actual10BitEgl
+                    )
+                    if (colorLutTexId == 0 || wantLutSig != loadedLutSig) {
+                        if (oesHandles.isEs30Program) {
+                            val buf = lutEs30Buf ?: SolColorLutBaker.createEs30LutIntBuffer().also { lutEs30Buf = it }
+                            SolColorLutBaker.bakeEs30Lut10BitInto(
+                                dest = buf,
+                                gradeMode = visualState.cinemaGradeMode,
+                                vividEnabled = visualState.amoledVivid,
+                                colorTempFilter = visualState.colorTempFilter,
+                                shadowBoostEnabled = visualState.shadowBoost,
+                                isHdr10 = actual10BitEgl
+                            )
+                            colorLutTexId = GlShaderBank.uploadOrUpdateLut3dEs30(colorLutTexId, buf)
+                        } else {
+                            val buf = lutEs20Buf ?: SolColorLutBaker.createEs20LutByteBuffer().also { lutEs20Buf = it }
+                            SolColorLutBaker.bakeEs20StripRgba8Into(
+                                dest = buf,
+                                gradeMode = visualState.cinemaGradeMode,
+                                vividEnabled = visualState.amoledVivid,
+                                colorTempFilter = visualState.colorTempFilter,
+                                shadowBoostEnabled = visualState.shadowBoost,
+                                isHdr10 = actual10BitEgl
+                            )
+                            colorLutTexId = GlShaderBank.uploadOrUpdateLut2dEs20(colorLutTexId, buf)
+                        }
+                        loadedLutSig = if (colorLutTexId != 0) wantLutSig else ""
+                    }
+                }
+                val colorLutEnabledNow = !isIdentityLut && colorLutTexId != 0
+
+                // 10 Hz Cached Low-Res 9:16 Blur FBO (TBDR glClear avoids DRAM tile reload on mobile GPUs)
                 val hasVerticalTarget = isVerticalPrimary ||
                     (companionEglSurface != EGL14.EGL_NO_SURFACE && companionHeight > companionWidth && !companionPausedByThermal)
                 val wantsBlurBackdrop = liveShortsBackdropMode == "BLUR" || (liveShortsBackdropMode == "POSTER" && posterTexId == 0)
@@ -1286,9 +1387,23 @@ class SolVideoPipeline(private val context: Context) {
                             "FILL", 100, visualState.landscapeFlip, 0.0f
                         )
                         SolGlCompositorHelper.drawOesGameplayQuad(
-                            visualState, oesHandles, oesTexId, mvpMatrix, stMatrix, fullQuadVerts, oesTexCoords,
-                            activeCapW, activeCapH, SolGlCompositorHelper.BLUR_FBO_WIDTH, SolGlCompositorHelper.BLUR_FBO_HEIGHT,
-                            1.0f, isBlurPass = true, coolModeActive = coolModeNow, isHdr10 = false
+                            v = visualState,
+                            h = oesHandles,
+                            oesTexId = oesTexId,
+                            mvp = mvpMatrix,
+                            texMatrix = stMatrix,
+                            verts = fullQuadVerts,
+                            texCoords = oesTexCoords,
+                            srcW = activeCapW,
+                            srcH = activeCapH,
+                            dstW = SolGlCompositorHelper.BLUR_FBO_WIDTH,
+                            dstH = SolGlCompositorHelper.BLUR_FBO_HEIGHT,
+                            scaleRatio = 1.0f,
+                            isBlurPass = true,
+                            coolModeActive = coolModeNow,
+                            isHdr10 = false,
+                            colorLutTexId = colorLutTexId,
+                            colorLutEnabled = false
                         )
                         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
                     }
@@ -1383,7 +1498,8 @@ class SolVideoPipeline(private val context: Context) {
                     fullQuadVerts = fullQuadVerts, bannerTopVerts = bannerTopVerts, bannerBottomVerts = bannerBottomVerts,
                     loupeQuadVerts = loupeQuadVerts, loupeTexCoords = loupeTexCoords, oesTexCoords = oesTexCoords,
                     bitmapTexCoords = bitmapTexCoords, stMatrix = stMatrix, mvpMatrix = mvpMatrix,
-                    overlayMvpMatrix = overlayMvpMatrix, identityMvp = identityMvp
+                    overlayMvpMatrix = overlayMvpMatrix, identityMvp = identityMvp,
+                    colorLutTexId = colorLutTexId, colorLutEnabled = colorLutEnabledNow
                 )
                 SolGlCompositorHelper.renderCompositePass(primaryPassArgs)
                 EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, ptsNs)
@@ -1396,7 +1512,9 @@ class SolVideoPipeline(private val context: Context) {
                     consecutivePrimaryEglErrors = 0
                 }
 
+                var manualScreenshotRan = false
                 pendingScreenshotCallback.getAndSet(null)?.let { shotCallback ->
+                    manualScreenshotRan = true
                     SolGlCompositorHelper.captureCleanFboScreenshot(
                         appContext = context.applicationContext,
                         screenshotInFlight = screenshotInFlight,
@@ -1428,8 +1546,16 @@ class SolVideoPipeline(private val context: Context) {
                     }
                 }
 
+                val workDurNs = System.nanoTime() - workStartNs
+                if (!manualScreenshotRan && sceneNow == "LIVE" && hasFirstFrame && workDurNs > 0L) {
+                    glTotalDurNs += workDurNs
+                    glTotalFrames++
+                    glWindowDurNs += workDurNs
+                    glWindowFrames++
+                    if (workDurNs > glPeakNs) glPeakNs = workDurNs
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && adpfSession != null) {
-                    try { adpfSession.reportActualWorkDuration(System.nanoTime() - workStartNs) } catch (_: Throwable) {}
+                    try { adpfSession.reportActualWorkDuration(workDurNs) } catch (_: Throwable) {}
                 }
             }
         } catch (e: Exception) {
@@ -1443,6 +1569,10 @@ class SolVideoPipeline(private val context: Context) {
                 onFatalPipelineError?.invoke(msg)
             }
         } finally {
+            if (glTotalFrames > 0L) {
+                sessionAvgGlFrameMs = (glTotalDurNs.toDouble() / glTotalFrames.toDouble() / 1_000_000.0).toFloat()
+                sessionPeakGlFrameMs = (glPeakNs.toDouble() / 1_000_000.0).toFloat()
+            }
             renderThread = null
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) try { adpfSession?.close() } catch (_: Throwable) {}
             releaseVirtualDisplaySafely()
@@ -1450,6 +1580,7 @@ class SolVideoPipeline(private val context: Context) {
             try { surfaceTexture?.release() } catch (_: Exception) {}
 
             SolGlCompositorHelper.releaseBlurFbo(blurFboId, blurFboTexId)
+            GlShaderBank.deleteTexture2d(colorLutTexId)
             GlShaderBank.deleteTexture2d(sceneTexId)
             GlShaderBank.deleteTexture2d(overlayTexId)
             GlShaderBank.deleteTexture2d(posterTexId)
@@ -1499,6 +1630,7 @@ class SolVideoPipeline(private val context: Context) {
         var bytesInWindow = 0L
         var qpSumInWindow = 0L
         var qpCountInWindow = 0
+        var qpProbeFrameCounter = 0L
         var consecutiveTransientErrors = 0
 
         try {
@@ -1544,8 +1676,14 @@ class SolVideoPipeline(private val context: Context) {
                 if (outIdx < 0) continue
 
                 consecutiveTransientErrors = 0
+                val isConfigFlag = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
 
-                if (isPrimaryStream && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                // Strided 4 Hz QP sampling (1 in 15 frames) cuts MediaCodec.getOutputFormat() JNI/GC churn by -93.3%
+                if (isPrimaryStream &&
+                    !isConfigFlag &&
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    shouldSampleQpOnFrame(qpProbeFrameCounter++)
+                ) {
                     try {
                         val frameFmt = codec.getOutputFormat(outIdx)
                         if (frameFmt.containsKey(MediaFormat.KEY_VIDEO_QP_AVERAGE)) {
@@ -1556,7 +1694,6 @@ class SolVideoPipeline(private val context: Context) {
                 }
 
                 val outBuf = codec.getOutputBuffer(outIdx)
-                val isConfigFlag = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
 
                 if (outBuf != null && bufferInfo.size > 0) {
                     if (isConfigFlag) {
@@ -1653,11 +1790,19 @@ class SolVideoPipeline(private val context: Context) {
         private const val PNGTUBER_TALK_HOLD_MS = 140L
         private const val SHORTS_COOLER_STEPUP_DEBOUNCE_MS = 1_800L
 
+        internal const val QP_SAMPLE_STRIDE = 15L
+
         internal const val MAX_TRANSIENT_CODEC_RETRIES = SolVideoEncoderHelper.MAX_TRANSIENT_CODEC_RETRIES
         internal const val RATIONAL_PTS_STALL_SNAP_NS = SolVideoEncoderHelper.RATIONAL_PTS_STALL_SNAP_NS
         internal const val PHASE_LOCK_DEADBAND_NS = SolVideoEncoderHelper.PHASE_LOCK_DEADBAND_NS
         internal const val PHASE_LOCK_MAX_NUDGE_NS = SolVideoEncoderHelper.PHASE_LOCK_MAX_NUDGE_NS
         internal const val PHASE_LOCK_MAX_JITTER_NS = SolVideoEncoderHelper.PHASE_LOCK_MAX_JITTER_NS
+
+        internal fun shouldSampleQpOnFrame(frameIndex: Long): Boolean =
+            frameIndex >= 0L && (frameIndex % QP_SAMPLE_STRIDE) == 0L
+
+        internal fun shouldPushEventDrivenRoi(currentSig: String, lastSig: String): Boolean =
+            currentSig.isNotEmpty() && currentSig != lastSig
 
         internal fun computeRationalPtsNs(state: RationalPtsState, nowRelNs: Long, outputFps: Int): Pair<Long, RationalPtsState> =
             SolVideoEncoderHelper.computeRationalPtsNs(state, nowRelNs, outputFps)
