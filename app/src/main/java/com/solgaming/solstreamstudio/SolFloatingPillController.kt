@@ -127,7 +127,7 @@ internal interface PillActions {
 }
 
 /**
- * Self-contained 3-tab Accessibility Ghost Floating Pill (v1.7.0), IME Keyboard Blur detector,
+ * Self-contained 3-tab Accessibility Ghost Floating Pill (v1.7.1), IME Keyboard Blur detector,
  * Ghost Touch-Through mode (FLAG_NOT_TOUCHABLE + notification restore), and Over-Game Reconnect Banner.
  */
 internal class SolFloatingPillController(
@@ -183,7 +183,7 @@ internal class SolFloatingPillController(
     private var btnOvDucking: TextView? = null
     private var btnOvMicRoute: TextView? = null
 
-    // Tab 1 (Video, SolClarity™ Ultra 2.2, SolShorts™ Studio & Pro Overlays) live buttons
+    // Tab 1 (Video, SolClarity™ 3.0, SolShorts™ Studio & Pro Overlays) live buttons
     private var btnOvSceneSelect: TextView? = null
     private var btnOvUpscaler: TextView? = null
     private var btnOvFraming: TextView? = null
@@ -544,7 +544,7 @@ internal class SolFloatingPillController(
         btnOvMicRoute = makePillMiniBtn("Mic:Phone Studio", "#38BDF8") { actions.onCycleMicHardware() }
         audioPane.addView(makeAlignedGridRow(btnOvBlastTamer!!, btnOvDucking!!, btnOvMicRoute!!))
 
-        // === TAB 1: 🎬 VIDEO, SOLCLARITY™ ULTRA 2.2, SOLSHORTS™ STUDIO, PRO OVERLAYS & DUAL PRIVACY BLUR ===
+        // === TAB 1: 🎬 VIDEO, SOLCLARITY™ 3.0 (3D LUT), SOLSHORTS™ STUDIO, PRO OVERLAYS & DUAL PRIVACY BLUR ===
         val videoPane = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
@@ -576,7 +576,7 @@ internal class SolFloatingPillController(
         shortsStudioSection = shortsSection
         videoPane.addView(shortsSection)
 
-        videoPane.addView(makePillSectionMicroHeader("SOLCLARITY™ ULTRA 2.2 FILTERS"))
+        videoPane.addView(makePillSectionMicroHeader("SOLCLARITY™ 3.0 (3D LUT) FILTERS"))
         btnOvFilmic = makePillMiniBtn("Grade:OFF", "#94A3B8") { actions.onToggleCinematicFilmic() }
         btnOvVivid = makePillMiniBtn("Vivid:OFF", "#94A3B8") { actions.onToggleAmoledVivid() }
         btnOvShadowBoost = makePillMiniBtn("Shadow+:OFF", "#94A3B8") { actions.onToggleShadowBoost() }
@@ -980,14 +980,15 @@ internal class SolFloatingPillController(
         )
         stylePillControlBtn(btnOvMicRoute, "Mic:${snap.shortMicPillLabel}", isOn = false, isSelector = true)
 
-        // Tab 1 (Video, SolClarity™ Ultra 2.2, SolShorts™ Studio & Pro Overlays)
+        // Tab 1 (Video, SolClarity™ 3.0, SolShorts™ Studio & Pro Overlays)
         stylePillControlBtn(btnOvUpscaler, "Scale:${s.upscalerMode}", isOn = s.upscalerMode != "BILINEAR", isSelector = true)
         stylePillControlBtn(btnOvFraming, "Frame:${s.framingMode}", isOn = s.framingMode != "FIT", isSelector = true)
         stylePillControlBtn(btnOvZoom, "Zoom:${s.smartZoomPercent}%", isOn = s.framingMode == "SMART" && s.smartZoomPercent > 100, isSelector = true)
 
-        val resolvedGrade = KeystoreVault.sanitizeCinemaGradeMode(
-            snap.cinemaGradeMode.ifBlank { if (s.cinematicFilmic) "SOL_CINEMA" else "OFF" }
-        )
+        val rawGrade = snap.cinemaGradeMode.ifBlank {
+            s.cinemaGradeMode.ifBlank { if (s.cinematicFilmic) "SOL_CINEMA" else "OFF" }
+        }
+        val resolvedGrade = KeystoreVault.sanitizeCinemaGradeMode(rawGrade)
         val gradeTag = formatCompactCinemaGradeTag(resolvedGrade)
         stylePillControlBtn(btnOvFilmic, gradeTag, isOn = (resolvedGrade != "OFF"), isSelector = true)
 
@@ -1358,6 +1359,8 @@ internal class SolFloatingPillController(
             when (KeystoreVault.sanitizeCinemaGradeMode(mode)) {
                 "SOL_CINEMA" -> "Grade:CINE"
                 "BLOCKBUSTER" -> "Grade:RRR"
+                "ANIME_KANTI" -> "Grade:ANIME"
+                "APSARA_GLOW" -> "Grade:GLOW"
                 "ESPORTS" -> "Grade:ESPT"
                 else -> "Grade:OFF"
             }
