@@ -29,7 +29,6 @@ import com.solgaming.solstreamstudio.StreamSettings
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
-import kotlin.math.min
 
 /**
  * Pure Dashboard Settings Step/Cycle Engine, Tier-Customization Detector & System Intent Teleporters:
@@ -265,13 +264,14 @@ internal object DashboardSettingsHelper {
 
     fun computeNextUpscaler(settings: StreamSettings): StreamSettings {
         val order = listOf("BILINEAR", "BICUBIC", "LANCZOS")
-        val next = order[(order.indexOf(settings.upscalerMode) + 1) % order.size]
-        return settings.copy(upscalerMode = next)
+        val curIdx = order.indexOf(settings.upscalerMode.trim().uppercase(Locale.US)).let { if (it < 0) 0 else it }
+        return settings.copy(upscalerMode = order[(curIdx + 1) % order.size])
     }
 
     fun computeNextSmartZoom(settings: StreamSettings): StreamSettings {
         val zooms = SolStreamService.SMART_ZOOM_STEPS
-        val next = zooms[(zooms.indexOf(settings.smartZoomPercent) + 1) % zooms.size]
+        val curIdx = zooms.indexOf(settings.smartZoomPercent)
+        val next = zooms[(curIdx + 1) % zooms.size]
         val nextFraming = if (next > 100) "SMART" else settings.framingMode
         return settings.copy(framingMode = nextFraming, smartZoomPercent = next)
     }
@@ -303,7 +303,7 @@ internal object DashboardSettingsHelper {
         if (!settings.overlayImageEnabled) {
             return settings.copy(overlayImageEnabled = true, overlayPosition = order.first())
         }
-        val idx = order.indexOf(settings.overlayPosition)
+        val idx = order.indexOf(settings.overlayPosition.trim().uppercase(Locale.US))
         return if (idx in 0 until order.size - 1) {
             settings.copy(overlayImageEnabled = true, overlayPosition = order[idx + 1])
         } else {
@@ -313,8 +313,8 @@ internal object DashboardSettingsHelper {
 
     fun computeNextShortsBackdrop(settings: StreamSettings): StreamSettings {
         val order = listOf("BLUR", "DARK", "POSTER")
-        val next = order[(order.indexOf(settings.shortsBackdropMode) + 1) % order.size]
-        return settings.copy(shortsBackdropMode = next)
+        val curIdx = order.indexOf(settings.shortsBackdropMode.trim().uppercase(Locale.US)).let { if (it < 0) 0 else it }
+        return settings.copy(shortsBackdropMode = order[(curIdx + 1) % order.size])
     }
 
     fun computeNextMinimapShield(settings: StreamSettings): StreamSettings {
@@ -322,7 +322,7 @@ internal object DashboardSettingsHelper {
             return settings.copy(minimapShieldEnabled = true, minimapShieldCorner = "TOP_RIGHT")
         }
         val zones = SolStreamService.PRIVACY_BLUR_ZONES
-        val idx = zones.indexOf(settings.minimapShieldCorner)
+        val idx = zones.indexOf(settings.minimapShieldCorner.trim().uppercase(Locale.US))
         return if (idx in 0 until zones.size - 1) {
             settings.copy(minimapShieldEnabled = true, minimapShieldCorner = zones[idx + 1])
         } else {
@@ -332,14 +332,14 @@ internal object DashboardSettingsHelper {
 
     fun computeNextGlEngine(settings: StreamSettings): StreamSettings {
         val order = listOf("AUTO", "ES30", "ES20")
-        val next = order[(order.indexOf(settings.glEngineMode) + 1) % order.size]
-        return settings.copy(glEngineMode = next)
+        val curIdx = order.indexOf(settings.glEngineMode.trim().uppercase(Locale.US)).let { if (it < 0) 0 else it }
+        return settings.copy(glEngineMode = order[(curIdx + 1) % order.size])
     }
 
     fun computeNextRoiMode(settings: StreamSettings): StreamSettings {
         val order = listOf("AUTO", "CENTER", "HUD", "OFF")
-        val next = order[(order.indexOf(settings.roiMode) + 1) % order.size]
-        return settings.copy(roiMode = next)
+        val curIdx = order.indexOf(settings.roiMode.trim().uppercase(Locale.US)).let { if (it < 0) 0 else it }
+        return settings.copy(roiMode = order[(curIdx + 1) % order.size])
     }
 
     fun computeNextKeyframeInterval(settings: StreamSettings): SettingChangeResult {
@@ -370,7 +370,7 @@ internal object DashboardSettingsHelper {
 
     fun nextCornerInOrder(currentCorner: String): String {
         val order = SolStreamService.CORNER_POSITION_ORDER
-        val idx = order.indexOf(currentCorner.uppercase(Locale.US))
+        val idx = order.indexOf(currentCorner.trim().uppercase(Locale.US))
         return order[(idx + 1) % order.size]
     }
 
@@ -382,19 +382,19 @@ internal object DashboardSettingsHelper {
 
     fun computeNextShortsAnchor(settings: StreamSettings): StreamSettings {
         val order = KeystoreVault.SHORTS_ANCHOR_ORDER
-        val curIdx = order.indexOf(settings.shortsVerticalAnchor.uppercase(Locale.US)).let { if (it < 0) 0 else it }
+        val curIdx = order.indexOf(settings.shortsVerticalAnchor.trim().uppercase(Locale.US)).let { if (it < 0) 0 else it }
         return settings.copy(shortsVerticalAnchor = order[(curIdx + 1) % order.size])
     }
 
     fun computeNextShortsMinimapLoupe(settings: StreamSettings): StreamSettings {
         val order = KeystoreVault.SHORTS_MINIMAP_LOUPE_ORDER
-        val curIdx = order.indexOf(settings.shortsMinimapLoupe.uppercase(Locale.US)).let { if (it < 0) 0 else it }
+        val curIdx = order.indexOf(settings.shortsMinimapLoupe.trim().uppercase(Locale.US)).let { if (it < 0) 0 else it }
         return settings.copy(shortsMinimapLoupe = order[(curIdx + 1) % order.size])
     }
 
     fun computeNextShortsScoreLoupe(settings: StreamSettings): StreamSettings {
         val order = KeystoreVault.SHORTS_SCORE_LOUPE_ORDER
-        val curIdx = order.indexOf(settings.shortsScoreLoupe.uppercase(Locale.US)).let { if (it < 0) 0 else it }
+        val curIdx = order.indexOf(settings.shortsScoreLoupe.trim().uppercase(Locale.US)).let { if (it < 0) 0 else it }
         return settings.copy(shortsScoreLoupe = order[(curIdx + 1) % order.size])
     }
 
@@ -425,13 +425,15 @@ internal object DashboardSettingsHelper {
 
     fun computeNextVoicePreset(settings: StreamSettings): StreamSettings {
         val order = MicDspProcessor.VOICE_PRESET_ORDER
-        val next = order[(order.indexOf(settings.voicePreset) + 1) % order.size]
+        val curIdx = order.indexOf(settings.voicePreset.trim().uppercase(Locale.US))
+        val next = order[(curIdx + 1) % order.size]
         return MicDspProcessor.applyPresetToSettings(settings, next)
     }
 
     fun computeNextNoiseSuppressMode(settings: StreamSettings): StreamSettings {
         val order = MicDspProcessor.NOISE_MODE_ORDER
-        val next = order[(order.indexOf(settings.noiseSuppressMode) + 1) % order.size]
+        val curIdx = order.indexOf(settings.noiseSuppressMode.trim().uppercase(Locale.US))
+        val next = order[(curIdx + 1) % order.size]
         val nextLvl = if (next != "OFF" && settings.rnnoiseLevel == 0) 2 else settings.rnnoiseLevel
         return settings.copy(noiseSuppressMode = next, rnnoiseLevel = nextLvl)
     }
